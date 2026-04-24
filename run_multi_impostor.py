@@ -1,9 +1,9 @@
 """Phase 2+ pipeline — train, analyse, and evaluate on all 5 impostors.
 
-Implements the full flowchart algorithm from the book (Shulman &
-Anteby): MsBERT → (μ, Σ) heads → Gaussian N(μ, Σ) → noise injection on
-target → JSD separator → batch-level 0/1 score → k-batch chunk averaging
-→ smoothing → DTW alignment → Isolation Forest. Produces eight
+Implements the flowchart algorithm from the book (Shulman & Anteby),
+post-empirical-ablation: MsBERT → (μ, Σ) heads → Gaussian N(μ, Σ) →
+JSD separator → batch-level 0/1 score → k-batch chunk averaging →
+smoothing → DTW alignment → Isolation Forest. Produces seven
 diagnostic plots in ``results/multi/``:
 
     01_loss_curve.png           — balanced contrastive training
@@ -14,7 +14,14 @@ diagnostic plots in ``results/multi/``:
     06_per_author_accuracy.png  — per-author recovery rate
     07_dtw_signal.png           — 4-panel Shakespeare-style signal trace
                                   (per-batch / k-avg chunk / smoothed / DTW+IF)
-    08_sigma_sweep.png          — sensitivity of accuracy to noise sigma
+
+NOTE on noise injection: an earlier version included always-on Sen2Pro
+noise injection at inference (NOISE_SIGMA > 0). A sensitivity sweep on
+sigma ∈ {0, 0.05, 0.1, 0.2} showed monotonic accuracy degradation on
+this corpus (84.0 → 80.0 → 65.3 → 54.0 %). We therefore removed noise
+injection from the main flow. The inject_noise() and
+embed_target_with_noise() helpers remain in the codebase for future
+targeted robustness experiments (Phase 4).
 
 Uses a two-unit structure per Algorithm 2 of Volkovich-Avros 2025:
 * "batch"  = 50 tokens   — the atomic unit MsBERT processes
@@ -49,9 +56,9 @@ from data import load_corpus
 from distances import jsd_gaussian
 from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
-from model import GaussianMsBERT, inject_noise
+from model import GaussianMsBERT
 from preprocessing import chunk_tokens, group_batches_to_chunks, pad_and_mask
-from profiles import AuthorProfile, build_profile, embed_target_with_noise
+from profiles import AuthorProfile, build_profile
 from utils import (
     BATCHES_PER_CHUNK, CHUNK_SIZE, MODEL_NAME, set_seed, setup_logging,
 )
@@ -60,14 +67,13 @@ from utils import (
 # ==========================
 # Tunable hyperparameters
 # ==========================
-EPOCHS = 5               # rolled back from 3 — noise injection needs more training
+EPOCHS = 5               # rolled back from 3 — stable training budget
 TRAIN_BATCH_SIZE = 8
 LEARNING_RATE = 2e-5
 PAIRS_PER_AUTHOR = 100   # balanced: 100 pos + 100 neg per author => 1000 total
-NOISE_SIGMA = 0.1        # Sen2Pro inference-time perturbation (book's flowchart)
 SMOOTHING_WINDOW = 5     # moving-avg window for Signal Averaging
 DTW_WINDOW = 10          # Sakoe-Chiba radius for DTW warping band
-NOISE_SIGMA_SWEEP = [0.0, 0.05, 0.1, 0.2]  # sensitivity study (Plot 8)
+FREEZE_VAR_HEAD = False  # set True to ablate: does the variance head actually contribute?
 
 
 # =========================
@@ -259,50 +265,6 @@ def plot_dtw_signal(raw_batch_signal, chunk_signal, smoothed, dtw_cost,
     plt.close(fig)
 
 
-def plot_sigma_sweep(sigmas, accs, per_author_by_sigma, out_path):
-    """Overall + per-author accuracy as a function of noise sigma.
-
-    The left panel shows how overall held-out accuracy changes with the
-    Sen2Pro noise injection level. The right panel breaks it down by
-    author — classes that are close in JSD (e.g. mishnah_berakhot /
-    pirkei_avot) show steeper degradation under noise than well-separated
-    ones (ben_sira).
-    """
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
-
-    # Left — overall accuracy curve
-    ax1.plot(sigmas, accs, marker="o", lw=2.5, color="#1f77b4", ms=10)
-    for s, a in zip(sigmas, accs):
-        ax1.annotate(f"{a*100:.1f}%", (s, a), textcoords="offset points",
-                     xytext=(0, 10), ha="center", fontsize=10)
-    ax1.set_xlabel(r"Noise injection $\sigma$")
-    ax1.set_ylabel("Overall held-out accuracy")
-    ax1.set_title("Sensitivity to noise injection strength")
-    ax1.set_ylim(0, 1.05)
-    ax1.grid(True, alpha=0.3, ls="--")
-    chance = 1.0 / len(next(iter(per_author_by_sigma.values())))
-    ax1.axhline(chance, color="gray", ls=":", lw=1,
-                label=f"Chance ({chance*100:.0f}%)")
-    ax1.legend(loc="lower right")
-
-    # Right — per-author accuracy curves
-    authors = list(per_author_by_sigma[sigmas[0]].keys())
-    colors = plt.cm.tab10(np.linspace(0, 1, len(authors)))
-    for auth, c in zip(authors, colors):
-        ax2.plot(sigmas, [per_author_by_sigma[s][auth] for s in sigmas],
-                 marker="o", lw=2, color=c, label=auth)
-    ax2.set_xlabel(r"Noise injection $\sigma$")
-    ax2.set_ylabel("Per-author accuracy")
-    ax2.set_title("Per-author stability under noise")
-    ax2.set_ylim(0, 1.05)
-    ax2.grid(True, alpha=0.3, ls="--")
-    ax2.legend(loc="lower left", fontsize=9)
-
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=120)
-    plt.close(fig)
-
-
 # =========================
 # Pipeline helpers
 # =========================
@@ -356,37 +318,42 @@ def attribute_test_chunks(
     profiles: List[AuthorProfile],
     model, tokenizer, device, chunk_size: int,
     logger,
-    noise_sigma: float = NOISE_SIGMA,
 ):
-    """For each test chunk, find nearest profile by JSD; tally results.
+    """For each test chunk, find the nearest profile by JSD; tally results.
 
-    Target chunks go through `embed_target_with_noise` (Sen2Pro-style
-    inference-time noise) — this is the `Noise Injection` box in the
-    flowchart, always-on during inference.
+    Plain deterministic forward pass — no noise injection. (The earlier
+    Sen2Pro-style always-on perturbation was removed from the main flow
+    after a sensitivity sweep showed monotonic accuracy degradation.)
     """
     profile_names = [p.name for p in profiles]
     name_to_idx = {n: i for i, n in enumerate(profile_names)}
     y_true, y_pred = [], []
 
+    pad_id = tokenizer.pad_token_id or 0
+    model.eval()
+
     for author, chunks in test_chunks_by_author.items():
         if not chunks:
             logger.warning("%s has no test chunks, skipping", author)
             continue
-        mus, vars_ = embed_target_with_noise(
-            chunks, model, tokenizer, device, chunk_size,
-            noise_sigma=noise_sigma,
-        )
-        for i in range(len(chunks)):
-            dists = []
-            for prof in profiles:
-                d = jsd_gaussian(
-                    mus[i].unsqueeze(0), vars_[i].unsqueeze(0),
-                    prof.mu.unsqueeze(0), prof.var.unsqueeze(0),
-                ).item()
-                dists.append(d)
-            pred_idx = int(np.argmin(dists))
-            y_true.append(name_to_idx[author])
-            y_pred.append(pred_idx)
+        with torch.no_grad():
+            for ch in chunks:
+                pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
+                ids = pm["input_ids"].unsqueeze(0).to(device)
+                mask = pm["attention_mask"].unsqueeze(0).to(device)
+                mu, var = model(ids, mask)
+                mu_cpu = mu.squeeze(0).cpu()
+                var_cpu = var.squeeze(0).cpu()
+                dists = [
+                    jsd_gaussian(
+                        mu_cpu.unsqueeze(0), var_cpu.unsqueeze(0),
+                        prof.mu.unsqueeze(0), prof.var.unsqueeze(0),
+                    ).item()
+                    for prof in profiles
+                ]
+                pred_idx = int(np.argmin(dists))
+                y_true.append(name_to_idx[author])
+                y_pred.append(pred_idx)
 
     return np.array(y_true), np.array(y_pred), profile_names
 
@@ -402,10 +369,32 @@ def main():
         except AttributeError:
             pass
 
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument(
+        "--freeze-var", action="store_true",
+        help="Ablation: freeze the variance head at its random init. "
+             "If accuracy is unchanged from the non-frozen run, the "
+             "Gaussian representation is collapsing to point-vector behavior.",
+    )
+    ap.add_argument(
+        "--results-dir", default=None,
+        help="Override output dir. Useful for side-by-side ablation runs "
+             "(e.g. --results-dir results/frozen_var).",
+    )
+    args = ap.parse_args()
+
+    freeze_var = args.freeze_var or FREEZE_VAR_HEAD
+
     logger = setup_logging()
     set_seed()
-    results = Path("results/multi")
+    out_subdir = args.results_dir or (
+        "results/multi_frozen_var" if freeze_var else "results/multi"
+    )
+    results = Path(out_subdir)
     results.mkdir(parents=True, exist_ok=True)
+    logger.info("Output dir: %s", results)
+    logger.info("freeze_var=%s", freeze_var)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("Using device: %s", device)
@@ -431,6 +420,21 @@ def main():
     logger.info("=" * 68)
     model = GaussianMsBERT().to(device)
 
+    if freeze_var:
+        # Ablation path: freeze the variance head entirely. It keeps its random
+        # initialization and no gradient updates it. If held-out accuracy is
+        # unchanged vs. the trainable variant, the variance head isn't
+        # contributing useful information — the model has collapsed to
+        # effectively point-vector behavior wrapped in JSD.
+        for p in model.var_head.parameters():
+            p.requires_grad = False
+        n_frozen = sum(p.numel() for p in model.var_head.parameters())
+        n_total = sum(p.numel() for p in model.parameters())
+        logger.info(
+            "ABLATION: var_head frozen at init — %d of %d params frozen (%.1f%%)",
+            n_frozen, n_total, 100 * n_frozen / n_total,
+        )
+
     # ---- Step 3: balanced contrastive training
     logger.info("=" * 68)
     logger.info("STEP 3 -- balanced contrastive training (%d pairs/author)",
@@ -444,7 +448,10 @@ def main():
     logger.info("Total training pairs: %d (balanced across %d authors)",
                 len(dataset), len(train_chunks))
     loader = DataLoader(dataset, batch_size=TRAIN_BATCH_SIZE, shuffle=True)
-    optimizer = optim.AdamW(model.parameters(), lr=LEARNING_RATE)
+    optimizer = optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=LEARNING_RATE,
+    )
     criterion = JSDContrastiveLoss(margin=1.0)
 
     epoch_losses = []
@@ -522,7 +529,7 @@ def main():
     logger.info("STEP 7 -- held-out test chunk attribution")
     logger.info("=" * 68)
     y_true, y_pred, profile_names = attribute_test_chunks(
-        test_chunks, profiles, model, tokenizer, device, CHUNK_SIZE, logger
+        test_chunks, profiles, model, tokenizer, device, CHUNK_SIZE, logger,
     )
     overall_acc = float((y_true == y_pred).mean())
     per_author = {}
@@ -552,32 +559,62 @@ def main():
     logger.info("STEP 8 -- Shakespeare signal (batch score -> k=%d chunk mean)",
                 BATCHES_PER_CHUNK)
     logger.info("=" * 68)
-    auth_a = profiles[0]  # ben_sira
-    auth_b = profiles[1]  # pirkei_avot
-    test_a = test_chunks[auth_a.name]
-    test_b = test_chunks[auth_b.name]
 
-    # We need at least (7 + 7 + 7) * k batches for a clean 3-chunk splice demo.
-    # Each chunk in the *signal* consumes k batches.
-    batches_per_segment = 7 * BATCHES_PER_CHUNK
-    if len(test_a) >= 2 * batches_per_segment and len(test_b) >= batches_per_segment:
+    # Auto-pick the two impostors with the most total batches (train+test).
+    # This demo is ILLUSTRATIVE — not a train/test evaluation — so using
+    # train batches is fine and doesn't leak anything (no training decisions
+    # depend on this plot). We just need enough material for a clean
+    # 7-chunk / 7-chunk / 7-chunk = 21-chunk splice, i.e. 105 batches each.
+    batches_per_segment = 7 * BATCHES_PER_CHUNK   # 35
+    need_a = 2 * batches_per_segment              # 70 for the two outer segments
+    need_b = batches_per_segment                  # 35 for the middle segment
+
+    prof_by_name = {p.name: p for p in profiles}
+    all_batches = {
+        name: train_chunks[name] + test_chunks[name]
+        for name in prof_by_name
+    }
+    # Rank authors by total-batch count, descending.
+    ranked = sorted(
+        all_batches.items(), key=lambda kv: len(kv[1]), reverse=True
+    )
+    # Pick the pair: the largest as A (needs 70 batches), second-largest as B (35).
+    auth_a_name, batches_a = ranked[0]
+    auth_b_name, batches_b = ranked[1]
+    auth_a = prof_by_name[auth_a_name]
+    auth_b = prof_by_name[auth_b_name]
+    logger.info("Splice demo pair: A=%s (%d batches)  B=%s (%d batches)",
+                auth_a_name, len(batches_a), auth_b_name, len(batches_b))
+
+    if len(batches_a) >= need_a and len(batches_b) >= need_b:
         # Splice structure in BATCH indices:
-        # [0 .. 7k)         = ben_sira
-        # [7k .. 14k)       = pirkei_avot (the splice)
-        # [14k .. 21k)      = ben_sira
+        # [0 .. 35)    = auth_a
+        # [35 .. 70)   = auth_b (the splice — "foreign" material)
+        # [70 .. 105)  = auth_a
         splice_batches = (
-            test_a[:batches_per_segment]
-            + test_b[:batches_per_segment]
-            + test_a[batches_per_segment:2 * batches_per_segment]
+            batches_a[:batches_per_segment]
+            + batches_b[:batches_per_segment]
+            + batches_a[batches_per_segment:2 * batches_per_segment]
         )
         splice_batch_range = (batches_per_segment, 2 * batches_per_segment)
-        splice_chunk_range = (7, 14)  # k=5: 35..70 batches -> 7..14 chunks
+        splice_chunk_range = (7, 14)  # 35..70 batches -> chunks 7..14 at k=5
         n_batches = len(splice_batches)
 
-        mus_n, vars_n = embed_target_with_noise(
-            splice_batches, model, tokenizer, device, CHUNK_SIZE,
-            noise_sigma=NOISE_SIGMA,
-        )
+        # Plain deterministic forward — no noise injection in the main flow
+        pad_id = tokenizer.pad_token_id or 0
+        model.eval()
+        mus_list = []
+        vars_list = []
+        with torch.no_grad():
+            for ch in splice_batches:
+                pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
+                ids = pm["input_ids"].unsqueeze(0).to(device)
+                mask = pm["attention_mask"].unsqueeze(0).to(device)
+                mu, var = model(ids, mask)
+                mus_list.append(mu.squeeze(0).cpu())
+                vars_list.append(var.squeeze(0).cpu())
+        mus_n = torch.stack(mus_list)
+        vars_n = torch.stack(vars_list)
 
         # Per-batch binary score: 0 if closer to auth_a, 1 if closer to auth_b
         raw_batch_signal = np.zeros(n_batches, dtype=float)
@@ -628,36 +665,11 @@ def main():
         logger.info("Saved %s", results / "07_dtw_signal.png")
     else:
         logger.warning(
-            "Not enough test batches for the k=%d splice demo "
-            "(need %d per segment, have a=%d b=%d). Skipping plot 07.",
-            BATCHES_PER_CHUNK, batches_per_segment, len(test_a), len(test_b),
+            "Even the two largest impostors are too small for the k=%d splice "
+            "demo (need a>=%d b>=%d, have a=%d b=%d). Skipping plot 07.",
+            BATCHES_PER_CHUNK, need_a, need_b,
+            len(batches_a), len(batches_b),
         )
-
-    # ---- Step 9: Noise sigma sensitivity sweep (Plot 8)
-    logger.info("=" * 68)
-    logger.info("STEP 9 -- noise sigma sensitivity sweep: %s",
-                NOISE_SIGMA_SWEEP)
-    logger.info("=" * 68)
-    accs_by_sigma: List[float] = []
-    per_author_by_sigma: Dict[float, Dict[str, float]] = {}
-    for sig in NOISE_SIGMA_SWEEP:
-        yt, yp, _ = attribute_test_chunks(
-            test_chunks, profiles, model, tokenizer, device, CHUNK_SIZE,
-            logger, noise_sigma=sig,
-        )
-        acc = float((yt == yp).mean())
-        accs_by_sigma.append(acc)
-        per_author_by_sigma[sig] = {}
-        for idx, name in enumerate(profile_names):
-            mask = yt == idx
-            per_author_by_sigma[sig][name] = (
-                float((yp[mask] == idx).mean()) if mask.sum() > 0 else 0.0
-            )
-        logger.info("  sigma=%.2f -> overall acc = %.3f", sig, acc)
-
-    plot_sigma_sweep(NOISE_SIGMA_SWEEP, accs_by_sigma, per_author_by_sigma,
-                     results / "08_sigma_sweep.png")
-    logger.info("Saved %s", results / "08_sigma_sweep.png")
 
     # ---- Summary
     logger.info("=" * 68)
@@ -666,9 +678,11 @@ def main():
                 "(chance = %.1f%%)",
                 overall_acc * 100, 100 / len(profile_names))
     logger.info("Flow: MsBERT -> (mu, sigma^2) -> N(mu, Sigma) -> "
-                "noise injection (sigma=%.2f) -> JSD -> signal -> "
-                "smoothing (w=%d) -> DTW (band=%d) -> Isolation Forest",
-                NOISE_SIGMA, SMOOTHING_WINDOW, DTW_WINDOW)
+                "JSD -> signal -> smoothing (w=%d) -> DTW (band=%d) "
+                "-> Isolation Forest",
+                SMOOTHING_WINDOW, DTW_WINDOW)
+    if freeze_var:
+        logger.info("ABLATION MODE: var_head was frozen at init")
     logger.info("=" * 68)
 
 
