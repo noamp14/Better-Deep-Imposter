@@ -1,14 +1,17 @@
-"""Phase 2 kickoff — train + analyse on all 5 impostors.
+"""Phase 2+ pipeline — train, analyse, and evaluate on all 5 impostors.
 
-Scales the Phase 0 two-author pipeline to the full impostor set and
-produces six diagnostic plots in `results/multi/`:
+Implements the full flowchart algorithm from the book (Shulman &
+Anteby): MsBERT → (μ, Σ) heads → Gaussian N(μ, Σ) → noise injection on
+target → JSD separator → signal → smoothing → DTW alignment →
+Isolation Forest. Produces seven diagnostic plots in ``results/multi/``:
 
     01_loss_curve.png           — balanced contrastive training
     02_jsd_heatmap.png          — N x N inter-profile divergences
     03_dendrogram.png           — hierarchical clustering of impostors
     04_multi_pca.png            — all chunks + profile centroids
     05_confusion_matrix.png     — predicted vs. actual on held-out test
-    06_per_author_accuracy.png  — bar chart of per-author recovery rate
+    06_per_author_accuracy.png  — per-author recovery rate
+    07_dtw_signal.png           — NEW: raw/smoothed/DTW-aligned signal trace
 
 Uses the manifest-implied split: first 80% of each impostor's chunks are
 training data, last 20% are held-out test. Never touches Torah chunks —
@@ -29,6 +32,7 @@ from matplotlib.colors import ListedColormap
 from scipy.cluster.hierarchy import dendrogram, linkage
 from scipy.spatial.distance import squareform
 from sklearn.decomposition import PCA
+from sklearn.ensemble import IsolationForest
 from sklearn.metrics import confusion_matrix
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
@@ -36,20 +40,24 @@ from transformers import AutoTokenizer
 from config import IMPOSTOR_BOOKS, TRAIN_FRACTION
 from data import load_corpus
 from distances import jsd_gaussian
+from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
-from model import GaussianMsBERT
+from model import GaussianMsBERT, inject_noise
 from preprocessing import chunk_tokens, pad_and_mask
-from profiles import AuthorProfile, build_profile
+from profiles import AuthorProfile, build_profile, embed_target_with_noise
 from utils import CHUNK_SIZE, MODEL_NAME, set_seed, setup_logging
 
 
 # ==========================
 # Tunable hyperparameters
 # ==========================
-EPOCHS = 5
+EPOCHS = 3
 TRAIN_BATCH_SIZE = 8
 LEARNING_RATE = 2e-5
 PAIRS_PER_AUTHOR = 100   # balanced: 100 pos + 100 neg per author => 1000 total
+NOISE_SIGMA = 0.1        # Sen2Pro inference-time perturbation (book's flowchart)
+SMOOTHING_WINDOW = 5     # moving-avg window for Signal Averaging
+DTW_WINDOW = 10          # Sakoe-Chiba radius for DTW warping band
 
 
 # =========================
@@ -172,6 +180,46 @@ def plot_per_author_accuracy(per_author, overall, out_path):
     plt.close(fig)
 
 
+def plot_dtw_signal(raw, smoothed, dtw_cost, if_preds, splice_range,
+                    name_a, name_b, out_path):
+    """Three-panel view of the book's pipeline bottom half.
+
+    Top:    raw binary signal (0=closer to A, 1=closer to B).
+    Middle: smoothed signal (moving average).
+    Bottom: DTW per-index cost + Isolation Forest flags (red = flagged).
+    Orange band: ground-truth splice region.
+    """
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
+    n = len(raw)
+    x = np.arange(n)
+
+    ax1.step(x, raw, where="mid", lw=2, color="#1f77b4")
+    ax1.scatter(x, raw, c="#1f77b4", s=40, zorder=3)
+    ax1.axvspan(splice_range[0], splice_range[1], alpha=0.2, color="orange",
+                label=f"Splice (ground truth: {name_b})")
+    ax1.set_ylim(-0.2, 1.2)
+    ax1.set_ylabel(f"Raw signal\n(0={name_a}, 1={name_b})")
+    ax1.set_title("Book pipeline: signal → smoothing → DTW alignment → anomaly")
+    ax1.legend(loc="upper right")
+    ax1.grid(True, alpha=0.3, ls="--")
+
+    ax2.plot(x, smoothed, marker="o", lw=2, color="#2ca02c")
+    ax2.axvspan(splice_range[0], splice_range[1], alpha=0.2, color="orange")
+    ax2.set_ylabel("Smoothed\n(moving avg)")
+    ax2.grid(True, alpha=0.3, ls="--")
+
+    colors = ["#d62728" if p == -1 else "#888888" for p in if_preds]
+    ax3.bar(x, dtw_cost, color=colors)
+    ax3.axvspan(splice_range[0], splice_range[1], alpha=0.2, color="orange")
+    ax3.set_xlabel("Chunk index")
+    ax3.set_ylabel("DTW per-index cost\n(red = IF-flagged)")
+    ax3.grid(True, alpha=0.3, ls="--")
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
 # =========================
 # Pipeline helpers
 # =========================
@@ -225,8 +273,14 @@ def attribute_test_chunks(
     profiles: List[AuthorProfile],
     model, tokenizer, device, chunk_size: int,
     logger,
+    noise_sigma: float = NOISE_SIGMA,
 ):
-    """For each test chunk, find nearest profile by JSD; tally results."""
+    """For each test chunk, find nearest profile by JSD; tally results.
+
+    Target chunks go through `embed_target_with_noise` (Sen2Pro-style
+    inference-time noise) — this is the `Noise Injection` box in the
+    flowchart, always-on during inference.
+    """
     profile_names = [p.name for p in profiles]
     name_to_idx = {n: i for i, n in enumerate(profile_names)}
     y_true, y_pred = [], []
@@ -235,7 +289,10 @@ def attribute_test_chunks(
         if not chunks:
             logger.warning("%s has no test chunks, skipping", author)
             continue
-        mus, vars_ = embed_chunks_list(chunks, model, tokenizer, device, chunk_size)
+        mus, vars_ = embed_target_with_noise(
+            chunks, model, tokenizer, device, chunk_size,
+            noise_sigma=noise_sigma,
+        )
         for i in range(len(chunks)):
             dists = []
             for prof in profiles:
@@ -406,12 +463,73 @@ def main():
     logger.info("Saved %s", results / "05_confusion_matrix.png")
     logger.info("Saved %s", results / "06_per_author_accuracy.png")
 
+    # ---- Step 8: DTW signal demonstration (book's flowchart bottom half)
+    logger.info("=" * 68)
+    logger.info("STEP 8 -- DTW alignment + Isolation Forest on synthetic splice")
+    logger.info("=" * 68)
+    # Build a canonical synthetic target: first impostor's test chunks,
+    # then a splice of the second impostor's, then back to the first.
+    # This mirrors the Phase 0 synthetic-redaction validation but uses
+    # the full book pipeline (noise, signal averaging, DTW, IF).
+    auth_a = profiles[0]  # typically ben_sira
+    auth_b = profiles[1]  # typically pirkei_avot
+    test_a = test_chunks[auth_a.name]
+    test_b = test_chunks[auth_b.name]
+    if len(test_a) >= 14 and len(test_b) >= 7:
+        splice_chunks = test_a[:7] + test_b[:7] + test_a[7:14]
+        splice_range = (7, 14)
+        mus_n, vars_n = embed_target_with_noise(
+            splice_chunks, model, tokenizer, device, CHUNK_SIZE,
+            noise_sigma=NOISE_SIGMA,
+        )
+        # Binary signal via the S_{i,j} separator: 0 if closer to A, 1 if closer to B
+        raw_signal = np.zeros(len(splice_chunks), dtype=float)
+        for i in range(len(splice_chunks)):
+            d_a = jsd_gaussian(
+                mus_n[i].unsqueeze(0), vars_n[i].unsqueeze(0),
+                auth_a.mu.unsqueeze(0), auth_a.var.unsqueeze(0),
+            ).item()
+            d_b = jsd_gaussian(
+                mus_n[i].unsqueeze(0), vars_n[i].unsqueeze(0),
+                auth_b.mu.unsqueeze(0), auth_b.var.unsqueeze(0),
+            ).item()
+            raw_signal[i] = 1.0 if d_a > d_b else 0.0
+
+        smoothed = smooth_signal(raw_signal, window=SMOOTHING_WINDOW)
+        # Align against "pure author A" reference (all zeros)
+        per_idx_cost, total_dtw = align_with_dtw(
+            smoothed, reference=np.zeros_like(smoothed),
+            window_size=DTW_WINDOW,
+        )
+        # Isolation Forest on the DTW per-index cost
+        if_clf = IsolationForest(random_state=42, contamination=0.3)
+        if_preds = if_clf.fit_predict(per_idx_cost.reshape(-1, 1))
+        flagged_idx = [i for i, p in enumerate(if_preds) if p == -1]
+
+        logger.info("Raw signal     : %s", raw_signal.astype(int).tolist())
+        logger.info("Smoothed signal: %s", np.round(smoothed, 2).tolist())
+        logger.info("DTW total dist : %.3f", total_dtw)
+        logger.info("IF-flagged idx : %s (ground truth: %d-%d)",
+                    flagged_idx, splice_range[0], splice_range[1] - 1)
+
+        plot_dtw_signal(raw_signal, smoothed, per_idx_cost, if_preds,
+                        splice_range, auth_a.name, auth_b.name,
+                        results / "07_dtw_signal.png")
+        logger.info("Saved %s", results / "07_dtw_signal.png")
+    else:
+        logger.warning("Not enough test chunks to build the DTW demo splice — "
+                       "skipping plot 07.")
+
     # ---- Summary
     logger.info("=" * 68)
     logger.info("DONE. All plots saved in %s/", results)
     logger.info("Headline: %.1f%% overall attribution accuracy "
                 "(chance = %.1f%%)",
                 overall_acc * 100, 100 / len(profile_names))
+    logger.info("Flow: MsBERT -> (mu, sigma^2) -> N(mu, Sigma) -> "
+                "noise injection (sigma=%.2f) -> JSD -> signal -> "
+                "smoothing (w=%d) -> DTW (band=%d) -> Isolation Forest",
+                NOISE_SIGMA, SMOOTHING_WINDOW, DTW_WINDOW)
     logger.info("=" * 68)
 
 
