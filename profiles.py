@@ -132,3 +132,46 @@ def build_profile(
         chunk_mus=chunk_mus,
         chunk_vars=chunk_vars,
     )
+
+
+def embed_target_with_noise(
+    chunks: list,
+    model,
+    tokenizer,
+    device: torch.device,
+    chunk_size: int,
+    noise_sigma: float = 0.1,
+    pad_id: int | None = None,
+) -> tuple:
+    """Embed target chunks and inject noise into the mean vectors.
+
+    Implements the `Target Profile -> Noise Injection` branch of the
+    flowchart. Always-on at inference so the JSD comparison sees a
+    perturbed mu — robust classifiers are stable under this, brittle
+    ones flip. Variance is left untouched: the variance head's output
+    is the model's own aleatoric estimate, not a knob to perturb.
+
+    Returns
+    -------
+    (mus_noisy, vars_)
+        Both are torch tensors of shape (n_chunks, hidden) on CPU.
+    """
+    from model import inject_noise  # local import to avoid cycles
+
+    model.eval()
+    if pad_id is None:
+        pad_id = tokenizer.pad_token_id or 0
+
+    mus_noisy = []
+    vars_ = []
+    with torch.no_grad():
+        for ch in chunks:
+            pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
+            ids = pm["input_ids"].unsqueeze(0).to(device)
+            mask = pm["attention_mask"].unsqueeze(0).to(device)
+            mu, var = model(ids, mask)
+            mu_noisy = inject_noise(mu, noise_sigma=noise_sigma)
+            mus_noisy.append(mu_noisy.squeeze(0).cpu())
+            vars_.append(var.squeeze(0).cpu())
+
+    return torch.stack(mus_noisy), torch.stack(vars_)

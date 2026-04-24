@@ -122,3 +122,38 @@ def mc_embed(
     epistemic = mu_stack.var(dim=0)
     total_var = aleatoric + epistemic
     return mu_final, aleatoric, epistemic, total_var
+
+
+def inject_noise(
+    mu: torch.Tensor,
+    noise_sigma: float = 0.1,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Sen2Pro-style noise injection: mu' = mu + eta, eta ~ N(0, sigma^2 I).
+
+    Applied at inference time to every target embedding *before* it is
+    compared against the author profiles via JSD. The sigma is a scalar
+    isotropic perturbation (same std across all embedding dims) and acts
+    as a regulariser of the latent space — a brittle classifier that
+    relies on a single dim will flip under perturbation, a robust one
+    will not.
+
+    Parameters
+    ----------
+    mu :
+        Batch of mean vectors, shape (batch, hidden) or (hidden,).
+    noise_sigma :
+        Isotropic std of the injected Gaussian noise. 0 disables noise.
+    generator :
+        Optional torch Generator for reproducibility in tests/ablations.
+        If None, uses the default global RNG (seeded via utils.set_seed).
+
+    Returns
+    -------
+    mu' of the same shape as `mu`. The variance tensor is NOT modified
+    here; callers pass the original `var` straight through to JSD.
+    """
+    if noise_sigma <= 0.0:
+        return mu
+    eta = torch.randn(mu.shape, generator=generator, device=mu.device) * noise_sigma
+    return mu + eta
