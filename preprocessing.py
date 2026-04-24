@@ -42,6 +42,40 @@ def chunk_tokens(tokens: List[int], chunk_size: int) -> List[List[int]]:
     return [tokens[i * chunk_size:(i + 1) * chunk_size] for i in range(n_full)]
 
 
+def group_batches_to_chunks(batches: list, k: int) -> list:
+    """Group consecutive batches into chunks of k batches each.
+
+    Shakespeare-paper two-unit structure: the signal is constructed by
+    grouping every k consecutive batches and averaging their per-batch
+    scores. This helper handles the grouping; the averaging happens at
+    the caller (signal construction) because the per-batch scores are
+    only known after the JSD comparison.
+
+    Parameters
+    ----------
+    batches :
+        A list of arbitrary per-batch items (scores, embeddings, indices,
+        etc.). Type-agnostic — any ordered sequence works.
+    k :
+        Number of batches per chunk (typically 5 in our setup).
+
+    Returns
+    -------
+    List of chunks. Each chunk is a list of k items, taken contiguously
+    from `batches`. Any trailing partial chunk is dropped, matching the
+    Shakespeare paper's Eq. (1) which omits the short final segment.
+
+    Examples
+    --------
+    >>> group_batches_to_chunks([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], k=3)
+    [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+    """
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    n_chunks = len(batches) // k
+    return [batches[i * k : (i + 1) * k] for i in range(n_chunks)]
+
+
 def pad_and_mask(
     chunk: List[int],
     chunk_size: int,

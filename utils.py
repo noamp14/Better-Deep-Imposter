@@ -24,6 +24,15 @@ MC_SAMPLES: int = 30                         # MC Dropout forward passes per emb
 HIDDEN_SIZE: int = 768                       # MsBERT hidden dim (override if model changes)
 HEBREW_DIACRITICS: str = r"[\u0591-\u05C7]"  # Niqqud + Teamim Unicode block
 
+# Shakespeare-paper two-unit structure (Algorithm 2, Vol­kovich-Avros 2025):
+# * "batch"  = the atomic tokenizer unit that MsBERT processes      (L tokens)
+# * "chunk"  = k consecutive batches averaged into a signal sample  (k * L tokens)
+# Training and profile construction use batches (max data volume).
+# Signal generation averages k batch scores into one scalar per chunk,
+# producing a continuous signal in {0, 1/k, 2/k, ..., 1}.
+BATCHES_PER_CHUNK: int = 5                   # k in the Shakespeare paper notation
+CHUNK_TOKEN_LEN: int = CHUNK_SIZE * BATCHES_PER_CHUNK  # 250 tokens per signal chunk
+
 
 def set_seed(seed: int = DEFAULT_SEED) -> None:
     """Seed every RNG the project touches so results are reproducible.
