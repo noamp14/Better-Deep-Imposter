@@ -2,8 +2,9 @@
 
 Implements the full flowchart algorithm from the book (Shulman &
 Anteby): MsBERT → (μ, Σ) heads → Gaussian N(μ, Σ) → noise injection on
-target → JSD separator → signal → smoothing → DTW alignment →
-Isolation Forest. Produces seven diagnostic plots in ``results/multi/``:
+target → JSD separator → batch-level 0/1 score → k-batch chunk averaging
+→ smoothing → DTW alignment → Isolation Forest. Produces eight
+diagnostic plots in ``results/multi/``:
 
     01_loss_curve.png           — balanced contrastive training
     02_jsd_heatmap.png          — N x N inter-profile divergences
@@ -11,11 +12,17 @@ Isolation Forest. Produces seven diagnostic plots in ``results/multi/``:
     04_multi_pca.png            — all chunks + profile centroids
     05_confusion_matrix.png     — predicted vs. actual on held-out test
     06_per_author_accuracy.png  — per-author recovery rate
-    07_dtw_signal.png           — NEW: raw/smoothed/DTW-aligned signal trace
+    07_dtw_signal.png           — 4-panel Shakespeare-style signal trace
+                                  (per-batch / k-avg chunk / smoothed / DTW+IF)
+    08_sigma_sweep.png          — sensitivity of accuracy to noise sigma
 
-Uses the manifest-implied split: first 80% of each impostor's chunks are
-training data, last 20% are held-out test. Never touches Torah chunks —
-that's Phase 4.
+Uses a two-unit structure per Algorithm 2 of Volkovich-Avros 2025:
+* "batch"  = 50 tokens   — the atomic unit MsBERT processes
+* "chunk"  = k=5 batches = 250 tokens — one signal sample
+
+Contrastive training and profile construction operate on batches (for
+maximum data volume). The signal is a k=5 moving group-mean over the
+batch-level 0/1 scores, giving continuous values in {0, 0.2, ..., 1}.
 """
 
 from __future__ import annotations
@@ -43,21 +50,24 @@ from distances import jsd_gaussian
 from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
 from model import GaussianMsBERT, inject_noise
-from preprocessing import chunk_tokens, pad_and_mask
+from preprocessing import chunk_tokens, group_batches_to_chunks, pad_and_mask
 from profiles import AuthorProfile, build_profile, embed_target_with_noise
-from utils import CHUNK_SIZE, MODEL_NAME, set_seed, setup_logging
+from utils import (
+    BATCHES_PER_CHUNK, CHUNK_SIZE, MODEL_NAME, set_seed, setup_logging,
+)
 
 
 # ==========================
 # Tunable hyperparameters
 # ==========================
-EPOCHS = 3
+EPOCHS = 5               # rolled back from 3 — noise injection needs more training
 TRAIN_BATCH_SIZE = 8
 LEARNING_RATE = 2e-5
 PAIRS_PER_AUTHOR = 100   # balanced: 100 pos + 100 neg per author => 1000 total
 NOISE_SIGMA = 0.1        # Sen2Pro inference-time perturbation (book's flowchart)
 SMOOTHING_WINDOW = 5     # moving-avg window for Signal Averaging
 DTW_WINDOW = 10          # Sakoe-Chiba radius for DTW warping band
+NOISE_SIGMA_SWEEP = [0.0, 0.05, 0.1, 0.2]  # sensitivity study (Plot 8)
 
 
 # =========================
@@ -180,40 +190,113 @@ def plot_per_author_accuracy(per_author, overall, out_path):
     plt.close(fig)
 
 
-def plot_dtw_signal(raw, smoothed, dtw_cost, if_preds, splice_range,
-                    name_a, name_b, out_path):
-    """Three-panel view of the book's pipeline bottom half.
+def plot_dtw_signal(raw_batch_signal, chunk_signal, smoothed, dtw_cost,
+                    if_preds, splice_batch_range, splice_chunk_range,
+                    name_a, name_b, k, out_path):
+    """Four-panel Shakespeare-style signal view (Algorithm 2 of the paper).
 
-    Top:    raw binary signal (0=closer to A, 1=closer to B).
-    Middle: smoothed signal (moving average).
-    Bottom: DTW per-index cost + Isolation Forest flags (red = flagged).
-    Orange band: ground-truth splice region.
+    Panel 1: Per-batch binary score (0/1), the atomic pair-vote.
+    Panel 2: Chunk-level signal = mean of k=5 batch scores, continuous in [0,1].
+    Panel 3: Smoothed chunk signal (moving average).
+    Panel 4: DTW per-index cost with Isolation Forest flags.
+
+    The orange band marks the ground-truth splice region — in batch indices
+    for the top panel, chunk indices for the rest.
     """
-    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 8), sharex=True)
-    n = len(raw)
-    x = np.arange(n)
+    fig, (ax1, ax2, ax3, ax4) = plt.subplots(
+        4, 1, figsize=(10, 10),
+        gridspec_kw={"height_ratios": [1.2, 1, 1, 1]},
+    )
+    n_b = len(raw_batch_signal)
+    n_c = len(chunk_signal)
+    x_b = np.arange(n_b)
+    x_c = np.arange(n_c)
 
-    ax1.step(x, raw, where="mid", lw=2, color="#1f77b4")
-    ax1.scatter(x, raw, c="#1f77b4", s=40, zorder=3)
-    ax1.axvspan(splice_range[0], splice_range[1], alpha=0.2, color="orange",
+    # Panel 1 — per-batch binary
+    ax1.step(x_b, raw_batch_signal, where="mid", lw=1.5, color="#1f77b4")
+    ax1.scatter(x_b, raw_batch_signal, c="#1f77b4", s=25, zorder=3)
+    ax1.axvspan(splice_batch_range[0], splice_batch_range[1],
+                alpha=0.2, color="orange",
                 label=f"Splice (ground truth: {name_b})")
     ax1.set_ylim(-0.2, 1.2)
-    ax1.set_ylabel(f"Raw signal\n(0={name_a}, 1={name_b})")
-    ax1.set_title("Book pipeline: signal → smoothing → DTW alignment → anomaly")
-    ax1.legend(loc="upper right")
+    ax1.set_ylabel(f"Per-batch score\n(0={name_a}, 1={name_b})")
+    ax1.set_xlim(-0.5, n_b - 0.5)
+    ax1.set_title(f"Shakespeare-style signal (L=50 batch, k={k} chunk)")
+    ax1.legend(loc="upper right", fontsize=9)
     ax1.grid(True, alpha=0.3, ls="--")
+    ax1.set_xlabel("Batch index", fontsize=9)
 
-    ax2.plot(x, smoothed, marker="o", lw=2, color="#2ca02c")
-    ax2.axvspan(splice_range[0], splice_range[1], alpha=0.2, color="orange")
-    ax2.set_ylabel("Smoothed\n(moving avg)")
+    # Panel 2 — chunk signal = mean of k batch scores
+    ax2.plot(x_c, chunk_signal, marker="o", lw=2, color="#9467bd")
+    ax2.axvspan(splice_chunk_range[0], splice_chunk_range[1],
+                alpha=0.2, color="orange")
+    ax2.set_ylim(-0.1, 1.1)
+    ax2.set_ylabel(f"Chunk signal\n(mean of {k} batches)")
+    ax2.set_xlim(-0.5, n_c - 0.5)
     ax2.grid(True, alpha=0.3, ls="--")
 
-    colors = ["#d62728" if p == -1 else "#888888" for p in if_preds]
-    ax3.bar(x, dtw_cost, color=colors)
-    ax3.axvspan(splice_range[0], splice_range[1], alpha=0.2, color="orange")
-    ax3.set_xlabel("Chunk index")
-    ax3.set_ylabel("DTW per-index cost\n(red = IF-flagged)")
+    # Panel 3 — smoothed chunk signal
+    ax3.plot(x_c, smoothed, marker="o", lw=2, color="#2ca02c")
+    ax3.axvspan(splice_chunk_range[0], splice_chunk_range[1],
+                alpha=0.2, color="orange")
+    ax3.set_ylim(-0.1, 1.1)
+    ax3.set_ylabel("Smoothed\n(moving avg)")
+    ax3.set_xlim(-0.5, n_c - 0.5)
     ax3.grid(True, alpha=0.3, ls="--")
+
+    # Panel 4 — DTW cost with IF flags
+    colors = ["#d62728" if p == -1 else "#888888" for p in if_preds]
+    ax4.bar(x_c, dtw_cost, color=colors)
+    ax4.axvspan(splice_chunk_range[0], splice_chunk_range[1],
+                alpha=0.2, color="orange")
+    ax4.set_xlabel("Chunk index")
+    ax4.set_ylabel("DTW per-index cost\n(red = IF-flagged)")
+    ax4.set_xlim(-0.5, n_c - 0.5)
+    ax4.grid(True, alpha=0.3, ls="--")
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
+def plot_sigma_sweep(sigmas, accs, per_author_by_sigma, out_path):
+    """Overall + per-author accuracy as a function of noise sigma.
+
+    The left panel shows how overall held-out accuracy changes with the
+    Sen2Pro noise injection level. The right panel breaks it down by
+    author — classes that are close in JSD (e.g. mishnah_berakhot /
+    pirkei_avot) show steeper degradation under noise than well-separated
+    ones (ben_sira).
+    """
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+
+    # Left — overall accuracy curve
+    ax1.plot(sigmas, accs, marker="o", lw=2.5, color="#1f77b4", ms=10)
+    for s, a in zip(sigmas, accs):
+        ax1.annotate(f"{a*100:.1f}%", (s, a), textcoords="offset points",
+                     xytext=(0, 10), ha="center", fontsize=10)
+    ax1.set_xlabel(r"Noise injection $\sigma$")
+    ax1.set_ylabel("Overall held-out accuracy")
+    ax1.set_title("Sensitivity to noise injection strength")
+    ax1.set_ylim(0, 1.05)
+    ax1.grid(True, alpha=0.3, ls="--")
+    chance = 1.0 / len(next(iter(per_author_by_sigma.values())))
+    ax1.axhline(chance, color="gray", ls=":", lw=1,
+                label=f"Chance ({chance*100:.0f}%)")
+    ax1.legend(loc="lower right")
+
+    # Right — per-author accuracy curves
+    authors = list(per_author_by_sigma[sigmas[0]].keys())
+    colors = plt.cm.tab10(np.linspace(0, 1, len(authors)))
+    for auth, c in zip(authors, colors):
+        ax2.plot(sigmas, [per_author_by_sigma[s][auth] for s in sigmas],
+                 marker="o", lw=2, color=c, label=auth)
+    ax2.set_xlabel(r"Noise injection $\sigma$")
+    ax2.set_ylabel("Per-author accuracy")
+    ax2.set_title("Per-author stability under noise")
+    ax2.set_ylim(0, 1.05)
+    ax2.grid(True, alpha=0.3, ls="--")
+    ax2.legend(loc="lower left", fontsize=9)
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
@@ -463,28 +546,42 @@ def main():
     logger.info("Saved %s", results / "05_confusion_matrix.png")
     logger.info("Saved %s", results / "06_per_author_accuracy.png")
 
-    # ---- Step 8: DTW signal demonstration (book's flowchart bottom half)
+    # ---- Step 8: Shakespeare-style signal construction (Algorithm 2)
+    # ---- Two-unit structure: score at batch level, average into chunks of k=5
     logger.info("=" * 68)
-    logger.info("STEP 8 -- DTW alignment + Isolation Forest on synthetic splice")
+    logger.info("STEP 8 -- Shakespeare signal (batch score -> k=%d chunk mean)",
+                BATCHES_PER_CHUNK)
     logger.info("=" * 68)
-    # Build a canonical synthetic target: first impostor's test chunks,
-    # then a splice of the second impostor's, then back to the first.
-    # This mirrors the Phase 0 synthetic-redaction validation but uses
-    # the full book pipeline (noise, signal averaging, DTW, IF).
-    auth_a = profiles[0]  # typically ben_sira
-    auth_b = profiles[1]  # typically pirkei_avot
+    auth_a = profiles[0]  # ben_sira
+    auth_b = profiles[1]  # pirkei_avot
     test_a = test_chunks[auth_a.name]
     test_b = test_chunks[auth_b.name]
-    if len(test_a) >= 14 and len(test_b) >= 7:
-        splice_chunks = test_a[:7] + test_b[:7] + test_a[7:14]
-        splice_range = (7, 14)
+
+    # We need at least (7 + 7 + 7) * k batches for a clean 3-chunk splice demo.
+    # Each chunk in the *signal* consumes k batches.
+    batches_per_segment = 7 * BATCHES_PER_CHUNK
+    if len(test_a) >= 2 * batches_per_segment and len(test_b) >= batches_per_segment:
+        # Splice structure in BATCH indices:
+        # [0 .. 7k)         = ben_sira
+        # [7k .. 14k)       = pirkei_avot (the splice)
+        # [14k .. 21k)      = ben_sira
+        splice_batches = (
+            test_a[:batches_per_segment]
+            + test_b[:batches_per_segment]
+            + test_a[batches_per_segment:2 * batches_per_segment]
+        )
+        splice_batch_range = (batches_per_segment, 2 * batches_per_segment)
+        splice_chunk_range = (7, 14)  # k=5: 35..70 batches -> 7..14 chunks
+        n_batches = len(splice_batches)
+
         mus_n, vars_n = embed_target_with_noise(
-            splice_chunks, model, tokenizer, device, CHUNK_SIZE,
+            splice_batches, model, tokenizer, device, CHUNK_SIZE,
             noise_sigma=NOISE_SIGMA,
         )
-        # Binary signal via the S_{i,j} separator: 0 if closer to A, 1 if closer to B
-        raw_signal = np.zeros(len(splice_chunks), dtype=float)
-        for i in range(len(splice_chunks)):
+
+        # Per-batch binary score: 0 if closer to auth_a, 1 if closer to auth_b
+        raw_batch_signal = np.zeros(n_batches, dtype=float)
+        for i in range(n_batches):
             d_a = jsd_gaussian(
                 mus_n[i].unsqueeze(0), vars_n[i].unsqueeze(0),
                 auth_a.mu.unsqueeze(0), auth_a.var.unsqueeze(0),
@@ -493,32 +590,74 @@ def main():
                 mus_n[i].unsqueeze(0), vars_n[i].unsqueeze(0),
                 auth_b.mu.unsqueeze(0), auth_b.var.unsqueeze(0),
             ).item()
-            raw_signal[i] = 1.0 if d_a > d_b else 0.0
+            raw_batch_signal[i] = 1.0 if d_a > d_b else 0.0
 
-        smoothed = smooth_signal(raw_signal, window=SMOOTHING_WINDOW)
-        # Align against "pure author A" reference (all zeros)
+        # Group batches into chunks of k, then average each chunk's batches
+        batch_groups = group_batches_to_chunks(
+            raw_batch_signal.tolist(), BATCHES_PER_CHUNK
+        )
+        chunk_signal = np.array([np.mean(g) for g in batch_groups], dtype=float)
+
+        smoothed = smooth_signal(chunk_signal, window=SMOOTHING_WINDOW)
         per_idx_cost, total_dtw = align_with_dtw(
             smoothed, reference=np.zeros_like(smoothed),
             window_size=DTW_WINDOW,
         )
-        # Isolation Forest on the DTW per-index cost
         if_clf = IsolationForest(random_state=42, contamination=0.3)
         if_preds = if_clf.fit_predict(per_idx_cost.reshape(-1, 1))
         flagged_idx = [i for i, p in enumerate(if_preds) if p == -1]
 
-        logger.info("Raw signal     : %s", raw_signal.astype(int).tolist())
-        logger.info("Smoothed signal: %s", np.round(smoothed, 2).tolist())
+        logger.info("Total batches: %d -> %d chunks (k=%d)",
+                    n_batches, len(chunk_signal), BATCHES_PER_CHUNK)
+        logger.info("Per-batch raw  : %s",
+                    raw_batch_signal.astype(int).tolist())
+        logger.info("Chunk signal   : %s",
+                    np.round(chunk_signal, 2).tolist())
+        logger.info("Smoothed       : %s", np.round(smoothed, 2).tolist())
         logger.info("DTW total dist : %.3f", total_dtw)
-        logger.info("IF-flagged idx : %s (ground truth: %d-%d)",
-                    flagged_idx, splice_range[0], splice_range[1] - 1)
+        logger.info("IF-flagged idx : %s  (ground-truth chunks: %d..%d)",
+                    flagged_idx,
+                    splice_chunk_range[0], splice_chunk_range[1] - 1)
 
-        plot_dtw_signal(raw_signal, smoothed, per_idx_cost, if_preds,
-                        splice_range, auth_a.name, auth_b.name,
-                        results / "07_dtw_signal.png")
+        plot_dtw_signal(
+            raw_batch_signal, chunk_signal, smoothed, per_idx_cost, if_preds,
+            splice_batch_range, splice_chunk_range,
+            auth_a.name, auth_b.name, BATCHES_PER_CHUNK,
+            results / "07_dtw_signal.png",
+        )
         logger.info("Saved %s", results / "07_dtw_signal.png")
     else:
-        logger.warning("Not enough test chunks to build the DTW demo splice — "
-                       "skipping plot 07.")
+        logger.warning(
+            "Not enough test batches for the k=%d splice demo "
+            "(need %d per segment, have a=%d b=%d). Skipping plot 07.",
+            BATCHES_PER_CHUNK, batches_per_segment, len(test_a), len(test_b),
+        )
+
+    # ---- Step 9: Noise sigma sensitivity sweep (Plot 8)
+    logger.info("=" * 68)
+    logger.info("STEP 9 -- noise sigma sensitivity sweep: %s",
+                NOISE_SIGMA_SWEEP)
+    logger.info("=" * 68)
+    accs_by_sigma: List[float] = []
+    per_author_by_sigma: Dict[float, Dict[str, float]] = {}
+    for sig in NOISE_SIGMA_SWEEP:
+        yt, yp, _ = attribute_test_chunks(
+            test_chunks, profiles, model, tokenizer, device, CHUNK_SIZE,
+            logger, noise_sigma=sig,
+        )
+        acc = float((yt == yp).mean())
+        accs_by_sigma.append(acc)
+        per_author_by_sigma[sig] = {}
+        for idx, name in enumerate(profile_names):
+            mask = yt == idx
+            per_author_by_sigma[sig][name] = (
+                float((yp[mask] == idx).mean()) if mask.sum() > 0 else 0.0
+            )
+        logger.info("  sigma=%.2f -> overall acc = %.3f", sig, acc)
+
+    plot_sigma_sweep(NOISE_SIGMA_SWEEP, accs_by_sigma, per_author_by_sigma,
+                     results / "08_sigma_sweep.png")
+    logger.info("Saved %s", results / "08_sigma_sweep.png")
 
     # ---- Summary
     logger.info("=" * 68)
