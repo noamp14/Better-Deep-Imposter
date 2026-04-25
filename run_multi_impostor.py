@@ -3,18 +3,19 @@
 Implements the flowchart algorithm from the book (Shulman & Anteby),
 post-empirical-ablation: MsBERT → (μ, Σ) heads → Gaussian N(μ, Σ) →
 JSD separator → batch-level 0/1 score → k-batch chunk averaging →
-smoothing → DTW alignment → Isolation Forest. Produces nine
-diagnostic plots in ``results/multi/``:
+smoothing → DTW alignment → Isolation Forest. Produces plots in
+``results/multi/``:
 
     01_loss_curve.png                    — balanced contrastive training
     02_jsd_heatmap.png                   — N x N inter-profile divergences
     04_multi_pca.png                     — impostor book distribution (PCA)
     05_confusion_matrix.png              — predicted vs. actual on held-out test
-    07_dtw_signal.png                    — 4-panel splice-demo signal trace
+    07_dtw_signal.png                    — splice-demo chunk signal
     10_torah_jsd_traces.png              — JSD trace vs each impostor
     11_torah_per_book_summary.png        — bar chart, mean JSD per book per impostor
-    12_torah_outlier_heatmap.png         — book × position min-JSD heatmap
-    13_torah_shakespeare_signal.png      — whole-Torah one-vs-rest pipeline
+    13_torah_signal.png                  — whole-Torah one-vs-rest chunk signal
+
+    pairs/pair_XX_A_vs_B.png (×10)      — per-pair Torah chunk signal
 
 NOTE on noise injection: an earlier version included always-on Sen2Pro
 noise injection at inference (NOISE_SIGMA > 0). A sensitivity sweep on
@@ -161,61 +162,25 @@ def plot_confusion(cm, names, out_path):
     plt.close(fig)
 
 
-def plot_dtw_signal(raw_batch_signal, chunk_signal, if_scores,
-                    splice_batch_range, splice_chunk_range,
-                    name_a, name_b, k, out_path,
-                    ood_mask_batch=None):
-    """Simplified 3-panel signal view for the splice demo.
-
-    Panel 1: Per-batch binary dots (no step lines). OOD batches shown gray.
-    Panel 2: Chunk-level signal (mean of k batches).
-    Panel 3: Isolation Forest anomaly score per chunk (lower = more anomalous).
-
-    Smoothing and DTW still happen internally before IF; they're just not
-    shown as separate panels anymore.
-    """
-    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 7.5))
-    n_b = len(raw_batch_signal)
+def plot_dtw_signal(chunk_signal, splice_chunk_range,
+                    name_a, name_b, k, out_path):
+    """Single-panel chunk signal view for the splice demo."""
+    fig, ax = plt.subplots(figsize=(10, 3.5))
     n_c = len(chunk_signal)
-    x_b = np.arange(n_b)
     x_c = np.arange(n_c)
 
-    # Panel 1 — per-batch dots only
-    if ood_mask_batch is not None:
-        inlier = ~ood_mask_batch
-        ax1.scatter(x_b[inlier], raw_batch_signal[inlier],
-                    c="#1f77b4", s=30, zorder=3, label="Classified")
-        ax1.scatter(x_b[ood_mask_batch], raw_batch_signal[ood_mask_batch],
-                    c="#cccccc", s=30, zorder=3, marker="x", label="Original (OOD)")
-    else:
-        ax1.scatter(x_b, raw_batch_signal, c="#1f77b4", s=30, zorder=3)
-    ax1.axvspan(splice_batch_range[0], splice_batch_range[1],
-                alpha=0.2, color="orange",
-                label=f"Splice (ground truth: {name_b})")
-    ax1.set_ylim(-0.2, 1.2)
-    ax1.set_ylabel(f"Per-batch score\n(0={name_a}, 1={name_b})")
-    ax1.set_xlim(-0.5, n_b - 0.5)
-    ax1.set_title(f"Pair signal: {name_a} vs {name_b}  (L=50 batch, k={k} chunk)")
-    ax1.legend(loc="upper right", fontsize=9)
-    ax1.grid(True, alpha=0.3, ls="--")
-
-    # Panel 2 — chunk signal
-    ax2.plot(x_c, chunk_signal, marker="o", lw=2, color="#9467bd")
-    ax2.axvspan(splice_chunk_range[0], splice_chunk_range[1],
-                alpha=0.2, color="orange")
-    ax2.set_ylim(-0.1, 1.1)
-    ax2.set_ylabel(f"Chunk signal\n(mean of {k} batches)")
-    ax2.set_xlim(-0.5, n_c - 0.5)
-    ax2.grid(True, alpha=0.3, ls="--")
-
-    # Panel 3 — Isolation Forest anomaly score
-    ax3.bar(x_c, if_scores, color="#2ca02c", alpha=0.7)
-    ax3.axvspan(splice_chunk_range[0], splice_chunk_range[1],
-                alpha=0.2, color="orange")
-    ax3.set_xlabel("Chunk index")
-    ax3.set_ylabel("IF anomaly score\n(lower = more anomalous)")
-    ax3.set_xlim(-0.5, n_c - 0.5)
-    ax3.grid(True, alpha=0.3, ls="--")
+    ax.plot(x_c, chunk_signal, marker="o", lw=2, color="#9467bd")
+    ax.axvspan(splice_chunk_range[0], splice_chunk_range[1],
+               alpha=0.2, color="orange",
+               label=f"Splice (ground truth: {name_b})")
+    ax.set_ylim(-0.1, 1.1)
+    ax.set_ylabel(f"Chunk signal (mean of {k} batches)\n"
+                  f"0 = {name_a}  |  1 = {name_b}")
+    ax.set_xlabel("Chunk index")
+    ax.set_xlim(-0.5, n_c - 0.5)
+    ax.set_title(f"Separator signal: {name_a} vs {name_b}")
+    ax.legend(loc="upper right", fontsize=9)
+    ax.grid(True, alpha=0.3, ls="--")
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
@@ -223,72 +188,38 @@ def plot_dtw_signal(raw_batch_signal, chunk_signal, if_scores,
 
 
 def plot_pair_torah(
-    raw_batch_signal, chunk_signal, if_scores,
-    ood_mask_batch, book_boundaries, book_names,
-    name_a, name_b, k, jsd_threshold, out_path,
+    chunk_signal, book_boundaries, book_names,
+    name_a, name_b, k, jsd_threshold, n_ood, n_total, out_path,
 ):
-    """3-panel Torah analysis for one impostor pair (A vs B).
+    """Single-panel chunk signal for one impostor pair across the Torah.
 
-    Panel 1: Per-batch dots (blue = classified, gray x = original/OOD).
-    Panel 2: Chunk signal (k-batch average, continuous in [0,1]).
-    Panel 3: Isolation Forest anomaly score (lower = more anomalous,
-             detects regions where the Torah deviates from the expected
-             pair-based pattern).
-
-    Vertical gray lines mark Torah book boundaries.
+    Shows how Torah chunks distribute between impostors A and B.
+    0 = closer to A, 1 = closer to B. Vertical lines = book boundaries.
     """
-    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(13, 8))
-    n_b = len(raw_batch_signal)
+    fig, ax = plt.subplots(figsize=(13, 3.5))
     n_c = len(chunk_signal)
-    x_b = np.arange(n_b)
-    x_c = np.arange(n_c)
     chunk_boundaries = [b // k for b in book_boundaries]
 
-    # Panel 1 — per-batch dots
-    inlier = ~ood_mask_batch
-    n_ood = int(ood_mask_batch.sum())
-    n_inlier = int(inlier.sum())
-    ax1.scatter(x_b[inlier], raw_batch_signal[inlier],
-                c="#1f77b4", s=12, zorder=3, alpha=0.6,
-                label=f"Classified ({n_inlier})")
-    if n_ood > 0:
-        ax1.scatter(x_b[ood_mask_batch], raw_batch_signal[ood_mask_batch],
-                    c="#cccccc", s=12, zorder=3, marker="x", alpha=0.6,
-                    label=f"Original/OOD ({n_ood}, JSD > {jsd_threshold:.4f})")
-    for b in book_boundaries[1:-1]:
-        ax1.axvline(b, color="gray", lw=0.7, alpha=0.7)
-    ax1.set_ylim(-0.2, 1.2)
-    ax1.set_ylabel(f"Per-batch\n(0={name_a}\n1={name_b})")
-    ax1.set_xlim(0, n_b)
-    ax1.set_title(f"Torah pair analysis: {name_a} vs {name_b}  |  "
-                  f"JSD threshold = {jsd_threshold:.4f}  |  "
-                  f"{n_ood}/{n_b} batches marked as original")
-    ax1.legend(loc="upper right", fontsize=8)
+    ax.plot(np.arange(n_c), chunk_signal, lw=1, color="#9467bd")
+    for b in chunk_boundaries[1:-1]:
+        ax.axvline(b, color="gray", lw=0.7, alpha=0.7)
+    ax.set_ylim(-0.1, 1.1)
+    ax.set_ylabel(f"Chunk signal (mean of {k} batches)\n"
+                  f"0 = {name_a}  |  1 = {name_b}")
+    ax.set_xlim(0, n_c)
+    ax.set_xlabel("Chunk index across the Torah")
+    ax.set_title(f"Separator: {name_a} vs {name_b}  |  "
+                 f"JSD threshold = {jsd_threshold:.4f}  |  "
+                 f"{n_ood}/{n_total} batches OOD")
+    ax.grid(True, alpha=0.3, ls="--")
 
     # Book labels at top
-    midpoints = [(book_boundaries[i] + book_boundaries[i+1]) / 2
-                 for i in range(len(book_boundaries) - 1)]
-    ax1.set_xticks(midpoints)
-    ax1.set_xticklabels(book_names, fontsize=9)
-    ax1.xaxis.set_ticks_position("top")
-
-    # Panel 2 — chunk signal
-    ax2.plot(x_c, chunk_signal, lw=1, color="#9467bd")
-    for b in chunk_boundaries[1:-1]:
-        ax2.axvline(b, color="gray", lw=0.7, alpha=0.7)
-    ax2.set_ylim(-0.1, 1.1)
-    ax2.set_ylabel(f"Chunk signal\n(mean of {k} batches)")
-    ax2.set_xlim(0, n_c)
-    ax2.grid(True, alpha=0.3, ls="--")
-
-    # Panel 3 — IF anomaly score
-    ax3.bar(x_c, if_scores, color="#2ca02c", alpha=0.7, width=1)
-    for b in chunk_boundaries[1:-1]:
-        ax3.axvline(b, color="gray", lw=0.7, alpha=0.7)
-    ax3.set_xlabel("Chunk index across the Torah")
-    ax3.set_ylabel("IF anomaly score\n(lower = more anomalous)")
-    ax3.set_xlim(0, n_c)
-    ax3.grid(True, alpha=0.3, ls="--")
+    midpoints = [(chunk_boundaries[i] + chunk_boundaries[i+1]) / 2
+                 for i in range(len(chunk_boundaries) - 1)]
+    ax2 = ax.twiny()
+    ax2.set_xlim(ax.get_xlim())
+    ax2.set_xticks(midpoints)
+    ax2.set_xticklabels(book_names, fontsize=9)
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
@@ -519,114 +450,46 @@ def plot_torah_per_book_jsd_summary(
     plt.close(fig)
 
 
-# ----- Plot 4: Outlier heatmap (min-JSD across impostors) ---------------
-def plot_torah_outlier_heatmap(
-    per_book_jsd, book_names, out_path, n_cols=80,
-):
-    """Heatmap of book × position-bin, color = min JSD across impostors.
-
-    Hot cells = batches that look like NOTHING in our impostor set. These
-    are stylistic outliers worth investigating.
-    """
-    n_b = len(book_names)
-    grid = np.zeros((n_b, n_cols))
-    for i, book in enumerate(book_names):
-        min_jsd = per_book_jsd[book].min(axis=1)  # shape (n_batches,)
-        n = len(min_jsd)
-        edges = np.linspace(0, n, n_cols + 1, dtype=int)
-        for c in range(n_cols):
-            seg = min_jsd[edges[c]:edges[c+1]]
-            grid[i, c] = seg.mean() if len(seg) else np.nan
-
-    fig, ax = plt.subplots(figsize=(13, 5.2))
-    im = ax.imshow(grid, aspect="auto", cmap="magma_r", interpolation="nearest")
-    ax.set_yticks(range(n_b))
-    ax.set_yticklabels(book_names, fontsize=10)
-    ax.set_xlabel("Position in book (binned, left=start, right=end)")
-    ax.set_title(
-        "Plot 12 — Torah outlier heatmap (mean min-JSD across impostors)\n"
-        "Each cell = one position-bin in one book; color = min JSD to the closest impostor among the 5. "
-        "Bright/dark cells flag stylistic outliers — passages that look unlike ANY of our reference texts. "
-        "These are candidates for further investigation in Phase 4.",
-        fontsize=11, loc='left', pad=12,
-    )
-    fig.colorbar(im, ax=ax, label="min JSD across the 5 impostors")
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=120)
-    plt.close(fig)
-
-
-# ----- Plot 5: Whole-Torah Shakespeare-style signal (one-vs-rest) -------
-def plot_torah_shakespeare_signal(
+# ----- Torah signal (one-vs-rest, chunk-level only) -------
+def plot_torah_signal(
     full_jsd, book_boundaries, book_names, profile_names,
-    target_idx, k, smoothing_window, dtw_window, out_path,
+    target_idx, k, out_path,
 ):
-    """One-vs-rest signal across the whole Torah.
+    """Single-panel chunk signal across the whole Torah (one-vs-rest).
 
     For each batch: 0 if nearest profile == target, 1 otherwise.
-    Group into k-batch chunks, average, smooth, DTW vs zeros, IF outliers.
-    Visually: 4 panels stacked (raw / chunk / smoothed / DTW+IF) with
-    book boundaries marked.
+    Group into k-batch chunks and average. Shows stylistic variation
+    across books as a continuous signal.
     """
     target_name = profile_names[target_idx]
     nearest = full_jsd.argmin(axis=1)
     raw_signal = (nearest != target_idx).astype(float)
 
-    # k-batch grouping → smooth → DTW → IF (internal computation)
     grouped = group_batches_to_chunks(raw_signal.tolist(), k)
     chunk_signal = np.array([np.mean(g) for g in grouped])
-    smoothed = smooth_signal(chunk_signal, window=smoothing_window)
-    per_idx_cost, _ = align_with_dtw(
-        smoothed, reference=np.zeros_like(smoothed), window_size=dtw_window,
-    )
-    if_clf = IsolationForest(random_state=42, contamination=0.1)
-    if_clf.fit(per_idx_cost.reshape(-1, 1))
-    if_scores = if_clf.score_samples(per_idx_cost.reshape(-1, 1))
-
-    # Convert book_boundaries (in batches) to chunk indices
     chunk_boundaries = [b // k for b in book_boundaries]
 
-    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(13, 8))
-    n_b = len(raw_signal)
+    fig, ax = plt.subplots(figsize=(13, 3.5))
     n_c = len(chunk_signal)
 
-    # Panel 1: per-batch dots
-    ax1.scatter(np.arange(n_b), raw_signal, c="#1f77b4", s=8, alpha=0.4)
-    ax1.set_ylabel(f"Per-batch\n(0={target_name},\n1=other)")
-    ax1.set_ylim(-0.2, 1.2)
-    ax1.set_xlim(0, n_b)
-    for b in book_boundaries[1:-1]:
-        ax1.axvline(b, color="gray", lw=0.7, alpha=0.7)
-    ax1.set_title(
-        f"Plot 13 — Whole-Torah signal (target = {target_name})\n"
-        f"Panel 1: per-batch binary (0={target_name}, 1=other).  "
-        f"Panel 2: k={k} chunk average.  "
-        f"Panel 3: Isolation Forest anomaly score (lower = more anomalous).",
-        fontsize=9.5, loc='left', pad=12,
-    )
+    ax.plot(np.arange(n_c), chunk_signal, lw=1, color="#9467bd")
+    for b in chunk_boundaries[1:-1]:
+        ax.axvline(b, color="gray", lw=0.7, alpha=0.7)
+    ax.set_ylim(-0.1, 1.1)
+    ax.set_ylabel(f"Chunk signal (mean of {k} batches)\n"
+                  f"0 = {target_name}  |  1 = other")
+    ax.set_xlabel("Chunk index across the Torah")
+    ax.set_xlim(0, n_c)
+    ax.set_title(f"Torah signal (target = {target_name})")
+    ax.grid(True, alpha=0.3, ls="--")
+
     # Book labels at top
-    ax1.set_xticks([(book_boundaries[i] + book_boundaries[i+1]) / 2
-                    for i in range(len(book_boundaries) - 1)])
-    ax1.set_xticklabels(book_names, fontsize=9)
-    ax1.xaxis.set_ticks_position("top")
-
-    # Panel 2: chunk signal
-    ax2.plot(np.arange(n_c), chunk_signal, lw=1, color="#9467bd")
-    ax2.set_ylabel(f"Chunk signal\n(mean of {k} batches)")
-    ax2.set_ylim(-0.1, 1.1)
-    ax2.set_xlim(0, n_c)
-    for b in chunk_boundaries[1:-1]:
-        ax2.axvline(b, color="gray", lw=0.7, alpha=0.7)
-    ax2.grid(True, alpha=0.3, ls="--")
-
-    # Panel 3: IF anomaly score
-    ax3.bar(np.arange(n_c), if_scores, color="#2ca02c", alpha=0.7, width=1)
-    ax3.set_ylabel("IF anomaly score\n(lower = more anomalous)")
-    ax3.set_xlim(0, n_c)
-    for b in chunk_boundaries[1:-1]:
-        ax3.axvline(b, color="gray", lw=0.7, alpha=0.7)
-    ax3.set_xlabel("Chunk index across the Torah")
-    ax3.grid(True, alpha=0.3, ls="--")
+    midpoints = [(chunk_boundaries[i] + chunk_boundaries[i+1]) / 2
+                 for i in range(len(chunk_boundaries) - 1)]
+    ax2 = ax.twiny()
+    ax2.set_xlim(ax.get_xlim())
+    ax2.set_xticks(midpoints)
+    ax2.set_xticklabels(book_names, fontsize=9)
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
@@ -924,8 +787,7 @@ def main():
                     splice_chunk_range[0], splice_chunk_range[1] - 1)
 
         plot_dtw_signal(
-            raw_batch_signal, chunk_signal, if_scores,
-            splice_batch_range, splice_chunk_range,
+            chunk_signal, splice_chunk_range,
             auth_a.name, auth_b.name, BATCHES_PER_CHUNK,
             results / "07_dtw_signal.png",
         )
@@ -1000,22 +862,15 @@ def main():
     )
     logger.info("Saved %s", results / "11_torah_per_book_summary.png")
 
-    plot_torah_outlier_heatmap(
-        per_book_jsd, book_names,
-        results / "12_torah_outlier_heatmap.png",
-    )
-    logger.info("Saved %s", results / "12_torah_outlier_heatmap.png")
-
-    # For Plot 13, target = ben_sira (most stylistically distant from
-    # the rest, so the one-vs-rest signal is most informative).
+    # Torah signal — one-vs-rest, target = ben_sira
     target_idx = profile_names.index("ben_sira") if "ben_sira" in profile_names else 0
-    plot_torah_shakespeare_signal(
+    plot_torah_signal(
         full_jsd, book_boundaries, book_names, profile_names,
-        target_idx, BATCHES_PER_CHUNK, SMOOTHING_WINDOW, DTW_WINDOW,
-        results / "13_torah_shakespeare_signal.png",
+        target_idx, BATCHES_PER_CHUNK,
+        results / "13_torah_signal.png",
     )
     logger.info("Saved %s (target=%s)",
-                results / "13_torah_shakespeare_signal.png",
+                results / "13_torah_signal.png",
                 profile_names[target_idx])
 
     # ---- Step 10: 10-pair tournament (C(5,2) = 10 binary classifiers)
@@ -1204,22 +1059,15 @@ def main():
         raw_batch_signal = (torah_jsd_a > torah_jsd_b).astype(float)
         # OOD batches keep their score for the signal but are marked in the plot
 
-        # Group → smooth → DTW → IF anomaly scores
+        # Group → chunk signal (internal: smooth → DTW → IF still runs for logging)
         grouped = group_batches_to_chunks(raw_batch_signal.tolist(), BATCHES_PER_CHUNK)
         chunk_signal = np.array([np.mean(g) for g in grouped])
-        smoothed = smooth_signal(chunk_signal, window=SMOOTHING_WINDOW)
-        per_idx_cost, _ = align_with_dtw(
-            smoothed, reference=np.zeros_like(smoothed), window_size=DTW_WINDOW,
-        )
-        if_clf = IsolationForest(random_state=42, contamination=0.1)
-        if_clf.fit(per_idx_cost.reshape(-1, 1))
-        if_scores = if_clf.score_samples(per_idx_cost.reshape(-1, 1))
 
-        # Plot
+        # Plot — single panel chunk signal
         plot_pair_torah(
-            raw_batch_signal, chunk_signal, if_scores,
-            ood_mask, book_boundaries, book_names,
+            chunk_signal, book_boundaries, book_names,
             name_a, name_b, BATCHES_PER_CHUNK, jsd_threshold,
+            n_ood, n_torah,
             pair_results_dir / f"pair_{pair_idx+1:02d}_{name_a}_vs_{name_b}.png",
         )
         logger.info("    Saved pair_%02d_%s_vs_%s.png",
