@@ -3,17 +3,21 @@
 Implements the flowchart algorithm from the book (Shulman & Anteby),
 post-empirical-ablation: MsBERT → (μ, Σ) heads → Gaussian N(μ, Σ) →
 JSD separator → batch-level 0/1 score → k-batch chunk averaging →
-smoothing → DTW alignment → Isolation Forest. Produces seven
+smoothing → DTW alignment → Isolation Forest. Produces twelve
 diagnostic plots in ``results/multi/``:
 
-    01_loss_curve.png           — balanced contrastive training
-    02_jsd_heatmap.png          — N x N inter-profile divergences
-    03_dendrogram.png           — hierarchical clustering of impostors
-    04_multi_pca.png            — all chunks + profile centroids
-    05_confusion_matrix.png     — predicted vs. actual on held-out test
-    06_per_author_accuracy.png  — per-author recovery rate
-    07_dtw_signal.png           — 4-panel Shakespeare-style signal trace
-                                  (per-batch / k-avg chunk / smoothed / DTW+IF)
+    01_loss_curve.png                    — balanced contrastive training
+    02_jsd_heatmap.png                   — N x N inter-profile divergences
+    03_dendrogram.png                    — hierarchical clustering of impostors
+    04_multi_pca.png                     — all chunks + profile centroids
+    05_confusion_matrix.png              — predicted vs. actual on held-out test
+    06_per_author_accuracy.png           — per-author recovery rate
+    07_dtw_signal.png                    — 4-panel splice-demo signal trace
+    09_torah_attribution_timeline.png    — nearest-impostor ribbon per book
+    10_torah_jsd_traces.png              — JSD trace vs each impostor
+    11_torah_per_book_summary.png        — bar chart, mean JSD per book per impostor
+    12_torah_outlier_heatmap.png         — book × position min-JSD heatmap
+    13_torah_shakespeare_signal.png      — whole-Torah one-vs-rest pipeline
 
 NOTE on noise injection: an earlier version included always-on Sen2Pro
 noise injection at inference (NOISE_SIGMA > 0). A sensitivity sweep on
@@ -51,7 +55,7 @@ from sklearn.metrics import confusion_matrix
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
-from config import IMPOSTOR_BOOKS, TRAIN_FRACTION
+from config import IMPOSTOR_BOOKS, TARGET_BOOKS, TRAIN_FRACTION
 from data import load_corpus
 from distances import jsd_gaussian
 from dtw_signal import align_with_dtw, smooth_signal
@@ -356,6 +360,306 @@ def attribute_test_chunks(
                 y_pred.append(pred_idx)
 
     return np.array(y_true), np.array(y_pred), profile_names
+
+
+# ===========================================================
+# Torah analysis (Phase 3 preview): compute JSDs of every Torah
+# batch against every impostor profile, then five views of that
+# matrix. Five plots, all driven by one (n_batches x 5) matrix.
+# ===========================================================
+
+def embed_book_batches(
+    book_name: str,
+    tokenizer,
+    model,
+    device,
+    chunk_size: int,
+    logger,
+):
+    """Tokenize a Torah book, chunk into batches, return per-batch (mu, var).
+
+    Returns a tuple (mus, vars_, n_batches). The model is run in eval mode
+    with no_grad — no MC dropout, no noise injection, plain deterministic
+    forward. We need consistent embeddings to compare against the profile
+    centroids that were also built deterministically.
+    """
+    text = load_corpus(f"corpora/{book_name}.txt")
+    tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
+    batches = chunk_tokens(tokens, chunk_size)
+    pad_id = tokenizer.pad_token_id or 0
+    model.eval()
+    mus, vars_ = [], []
+    with torch.no_grad():
+        for ch in batches:
+            pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
+            ids = pm["input_ids"].unsqueeze(0).to(device)
+            mask = pm["attention_mask"].unsqueeze(0).to(device)
+            mu, var = model(ids, mask)
+            mus.append(mu.squeeze(0).cpu())
+            vars_.append(var.squeeze(0).cpu())
+    logger.info("  %-12s -> %d batches embedded", book_name, len(batches))
+    return torch.stack(mus), torch.stack(vars_), len(batches)
+
+
+def torah_jsd_matrix(book_mus, book_vars, profiles):
+    """Build (n_batches x n_profiles) JSD matrix for a single book."""
+    n = book_mus.shape[0]
+    n_p = len(profiles)
+    M = np.zeros((n, n_p), dtype=float)
+    for j, prof in enumerate(profiles):
+        mu_p = prof.mu.unsqueeze(0).expand(n, -1)
+        var_p = prof.var.unsqueeze(0).expand(n, -1)
+        M[:, j] = jsd_gaussian(book_mus, book_vars, mu_p, var_p).numpy()
+    return M
+
+
+# ----- Plot 1: Per-book attribution timeline (categorical color ribbon) -----
+def plot_torah_attribution_timeline(
+    per_book_argmin, profile_names, out_path, max_visual_bins=400,
+):
+    """One subplot per book; each shows nearest-impostor across batches.
+
+    Per-batch argmin can produce 5,000+ ticks per book — too dense to read.
+    We downsample by mode-binning: divide each book into max_visual_bins
+    contiguous groups and take the majority vote per group. This keeps
+    the visual flow without lying about the data (single-batch outliers
+    will still survive if they cluster, get smoothed only if isolated).
+    """
+    book_names = list(per_book_argmin.keys())
+    n_books = len(book_names)
+    cmap = ListedColormap(plt.cm.tab10(np.linspace(0, 1, len(profile_names))))
+
+    fig, axes = plt.subplots(n_books, 1, figsize=(13, 1.6 * n_books + 1),
+                             sharex=False)
+    if n_books == 1:
+        axes = [axes]
+
+    for ax, book in zip(axes, book_names):
+        argmin = per_book_argmin[book]
+        n = len(argmin)
+        # Mode-bin downsampling
+        n_bins = min(max_visual_bins, n)
+        edges = np.linspace(0, n, n_bins + 1, dtype=int)
+        binned = np.zeros(n_bins, dtype=int)
+        for b in range(n_bins):
+            seg = argmin[edges[b]:edges[b+1]]
+            if len(seg):
+                # majority vote
+                vals, counts = np.unique(seg, return_counts=True)
+                binned[b] = int(vals[counts.argmax()])
+        # Render as a 1-row image so the ribbon is solid
+        ax.imshow(binned[np.newaxis, :], aspect="auto", cmap=cmap,
+                  vmin=-0.5, vmax=len(profile_names) - 0.5,
+                  interpolation="nearest")
+        ax.set_yticks([])
+        ax.set_ylabel(book.replace("_", "\n"), rotation=0, ha="right",
+                      va="center", fontsize=10)
+        ax.set_xticks([0, n_bins // 2, n_bins - 1])
+        ax.set_xticklabels([f"0", f"{n // 2}", f"{n}"])
+        ax.set_xlim(-0.5, n_bins - 0.5)
+
+    axes[0].set_title("Torah attribution timeline — nearest impostor per batch")
+    axes[-1].set_xlabel("Batch index in book")
+
+    # Shared legend at the bottom
+    handles = [plt.Rectangle((0, 0), 1, 1, color=cmap(i))
+               for i in range(len(profile_names))]
+    fig.legend(handles, profile_names, loc="lower center",
+               ncol=len(profile_names), bbox_to_anchor=(0.5, -0.01),
+               fontsize=10, frameon=False)
+    fig.tight_layout(rect=[0, 0.04, 1, 1])
+    fig.savefig(out_path, dpi=120, bbox_inches="tight")
+    plt.close(fig)
+
+
+# ----- Plot 2: JSD vs each impostor over the whole Torah ---------------
+def plot_torah_jsd_traces(
+    full_jsd, book_boundaries, book_names, profile_names, out_path,
+):
+    """5 subplots, one per impostor. X = batch through whole Torah."""
+    n_p = len(profile_names)
+    fig, axes = plt.subplots(n_p, 1, figsize=(13, 1.8 * n_p + 1), sharex=True)
+    colors = plt.cm.tab10(np.linspace(0, 1, n_p))
+    n_total = full_jsd.shape[0]
+    x = np.arange(n_total)
+
+    for i, (ax, name, col) in enumerate(zip(axes, profile_names, colors)):
+        ax.plot(x, full_jsd[:, i], lw=0.6, color=col, alpha=0.5)
+        # Add a moving-average overlay so the eye sees structure, not jitter
+        win = max(50, n_total // 200)
+        smoothed = np.convolve(full_jsd[:, i], np.ones(win) / win, mode="same")
+        ax.plot(x, smoothed, lw=1.5, color=col)
+        ax.set_ylabel(f"JSD\n(vs {name})", fontsize=9)
+        ax.grid(True, alpha=0.3, ls="--")
+        # Vertical lines at book boundaries
+        for boundary in book_boundaries[:-1]:
+            ax.axvline(boundary, color="gray", lw=0.7, alpha=0.6)
+
+    # Book-name labels along the top axis
+    midpoints = [(book_boundaries[i] + book_boundaries[i+1]) / 2
+                 for i in range(len(book_boundaries) - 1)]
+    axes[0].set_xticks(midpoints)
+    axes[0].set_xticklabels(book_names, fontsize=9)
+    axes[0].xaxis.set_ticks_position("top")
+    axes[0].xaxis.set_label_position("top")
+
+    axes[0].set_title("Torah → impostors: JSD trace per impostor",
+                      pad=30)
+    axes[-1].set_xlabel("Batch index across the whole Torah")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
+# ----- Plot 3: Mean JSD per book × per impostor -------------------------
+def plot_torah_per_book_jsd_summary(
+    per_book_jsd, book_names, profile_names, out_path,
+):
+    n_b = len(book_names)
+    n_p = len(profile_names)
+    means = np.zeros((n_b, n_p))
+    for i, b in enumerate(book_names):
+        means[i] = per_book_jsd[b].mean(axis=0)
+
+    fig, ax = plt.subplots(figsize=(11, 5.5))
+    width = 0.8 / n_p
+    x = np.arange(n_b)
+    colors = plt.cm.tab10(np.linspace(0, 1, n_p))
+
+    for j, (name, col) in enumerate(zip(profile_names, colors)):
+        offset = (j - (n_p - 1) / 2) * width
+        bars = ax.bar(x + offset, means[:, j], width, label=name,
+                      color=col, edgecolor="white", linewidth=0.5)
+        for bar in bars:
+            ax.text(bar.get_x() + bar.get_width() / 2,
+                    bar.get_height() + 0.0005,
+                    f"{bar.get_height():.3f}",
+                    ha="center", fontsize=7, rotation=90, va="bottom")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(book_names, rotation=15)
+    ax.set_ylabel("Mean JSD (lower = more similar)")
+    ax.set_title("Mean JSD: each Torah book vs each impostor")
+    ax.legend(loc="best", fontsize=9)
+    ax.grid(True, alpha=0.3, ls="--", axis="y")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
+# ----- Plot 4: Outlier heatmap (min-JSD across impostors) ---------------
+def plot_torah_outlier_heatmap(
+    per_book_jsd, book_names, out_path, n_cols=80,
+):
+    """Heatmap of book × position-bin, color = min JSD across impostors.
+
+    Hot cells = batches that look like NOTHING in our impostor set. These
+    are stylistic outliers worth investigating.
+    """
+    n_b = len(book_names)
+    grid = np.zeros((n_b, n_cols))
+    for i, book in enumerate(book_names):
+        min_jsd = per_book_jsd[book].min(axis=1)  # shape (n_batches,)
+        n = len(min_jsd)
+        edges = np.linspace(0, n, n_cols + 1, dtype=int)
+        for c in range(n_cols):
+            seg = min_jsd[edges[c]:edges[c+1]]
+            grid[i, c] = seg.mean() if len(seg) else np.nan
+
+    fig, ax = plt.subplots(figsize=(13, 4.5))
+    im = ax.imshow(grid, aspect="auto", cmap="magma_r", interpolation="nearest")
+    ax.set_yticks(range(n_b))
+    ax.set_yticklabels(book_names, fontsize=10)
+    ax.set_xlabel("Position in book (binned)")
+    ax.set_title("Torah outlier heatmap — mean min-JSD across impostors\n"
+                 "(brighter = stylistic outlier — looks unlike any impostor)")
+    fig.colorbar(im, ax=ax, label="min JSD")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
+# ----- Plot 5: Whole-Torah Shakespeare-style signal (one-vs-rest) -------
+def plot_torah_shakespeare_signal(
+    full_jsd, book_boundaries, book_names, profile_names,
+    target_idx, k, smoothing_window, dtw_window, out_path,
+):
+    """One-vs-rest signal across the whole Torah.
+
+    For each batch: 0 if nearest profile == target, 1 otherwise.
+    Group into k-batch chunks, average, smooth, DTW vs zeros, IF outliers.
+    Visually: 4 panels stacked (raw / chunk / smoothed / DTW+IF) with
+    book boundaries marked.
+    """
+    target_name = profile_names[target_idx]
+    nearest = full_jsd.argmin(axis=1)
+    raw_signal = (nearest != target_idx).astype(float)
+
+    # k-batch grouping
+    grouped = group_batches_to_chunks(raw_signal.tolist(), k)
+    chunk_signal = np.array([np.mean(g) for g in grouped])
+    smoothed = smooth_signal(chunk_signal, window=smoothing_window)
+    per_idx_cost, _ = align_with_dtw(
+        smoothed, reference=np.zeros_like(smoothed), window_size=dtw_window,
+    )
+    if_clf = IsolationForest(random_state=42, contamination=0.1)
+    if_preds = if_clf.fit_predict(per_idx_cost.reshape(-1, 1))
+
+    # Convert book_boundaries (in batches) to chunk indices
+    chunk_boundaries = [b // k for b in book_boundaries]
+
+    fig, axes = plt.subplots(4, 1, figsize=(13, 9),
+                             gridspec_kw={"height_ratios": [1, 1, 1, 1.2]})
+    n_b = len(raw_signal)
+    n_c = len(chunk_signal)
+
+    # Panel 1: per-batch
+    axes[0].step(np.arange(n_b), raw_signal, where="mid", lw=0.4,
+                 color="#1f77b4", alpha=0.5)
+    axes[0].set_ylabel(f"Per-batch\n(0={target_name},\n1=other)")
+    axes[0].set_ylim(-0.2, 1.2)
+    axes[0].set_xlim(0, n_b)
+    for b in book_boundaries[1:-1]:
+        axes[0].axvline(b, color="gray", lw=0.7, alpha=0.7)
+    axes[0].set_title(f"Whole-Torah Shakespeare-style signal — "
+                      f"target = {target_name}")
+
+    # Panel 2: chunk signal
+    axes[1].plot(np.arange(n_c), chunk_signal, lw=1, color="#9467bd")
+    axes[1].set_ylabel(f"Chunk signal\n(mean of {k} batches)")
+    axes[1].set_ylim(-0.1, 1.1)
+    axes[1].set_xlim(0, n_c)
+    for b in chunk_boundaries[1:-1]:
+        axes[1].axvline(b, color="gray", lw=0.7, alpha=0.7)
+
+    # Panel 3: smoothed
+    axes[2].plot(np.arange(n_c), smoothed, lw=1.2, color="#2ca02c")
+    axes[2].set_ylabel("Smoothed\n(moving avg)")
+    axes[2].set_ylim(-0.1, 1.1)
+    axes[2].set_xlim(0, n_c)
+    for b in chunk_boundaries[1:-1]:
+        axes[2].axvline(b, color="gray", lw=0.7, alpha=0.7)
+
+    # Panel 4: DTW cost + IF flags
+    colors = ["#d62728" if p == -1 else "#888888" for p in if_preds]
+    axes[3].bar(np.arange(n_c), per_idx_cost, color=colors, width=1)
+    axes[3].set_ylabel("DTW per-index cost\n(red = IF-flagged)")
+    axes[3].set_xlim(0, n_c)
+    for b in chunk_boundaries[1:-1]:
+        axes[3].axvline(b, color="gray", lw=0.7, alpha=0.7)
+    axes[3].set_xlabel("Chunk index across the Torah")
+
+    # Book-name labels along the top
+    midpoints = [(chunk_boundaries[i] + chunk_boundaries[i+1]) / 2
+                 for i in range(len(chunk_boundaries) - 1)]
+    axes[0].set_xticks([(book_boundaries[i] + book_boundaries[i+1]) / 2
+                        for i in range(len(book_boundaries) - 1)])
+    axes[0].set_xticklabels(book_names, fontsize=9)
+    axes[0].xaxis.set_ticks_position("top")
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
 
 
 # =========================
@@ -670,6 +974,92 @@ def main():
             BATCHES_PER_CHUNK, need_a, need_b,
             len(batches_a), len(batches_b),
         )
+
+    # ---- Step 9: TORAH ANALYSIS — push Genesis..Deuteronomy through the
+    # ---- model, compute JSD to every impostor profile, produce 5 plots.
+    logger.info("=" * 68)
+    logger.info("STEP 9 -- TORAH analysis (5 books vs 5 impostor profiles)")
+    logger.info("=" * 68)
+
+    # Embed every batch of every Torah book
+    book_names = [spec.filename for spec in TARGET_BOOKS]
+    per_book_jsd: Dict[str, np.ndarray] = {}
+    per_book_argmin: Dict[str, np.ndarray] = {}
+    book_lengths: List[int] = []
+
+    logger.info("Embedding Torah batches and computing JSD...")
+    for book in book_names:
+        mus, vars_, n = embed_book_batches(
+            book, tokenizer, model, device, CHUNK_SIZE, logger,
+        )
+        M = torah_jsd_matrix(mus, vars_, profiles)
+        per_book_jsd[book] = M
+        per_book_argmin[book] = M.argmin(axis=1)
+        book_lengths.append(n)
+
+    total_batches = sum(book_lengths)
+    book_boundaries = [0]
+    for ln in book_lengths:
+        book_boundaries.append(book_boundaries[-1] + ln)
+    full_jsd = np.vstack([per_book_jsd[b] for b in book_names])
+    logger.info("Total Torah batches: %d", total_batches)
+
+    # Quick log summary: which impostor each book leans toward on average
+    logger.info("Mean JSD per book (lower = more similar):")
+    for book in book_names:
+        means = per_book_jsd[book].mean(axis=0)
+        ranking = np.argsort(means)
+        ranked_str = ", ".join(
+            f"{profile_names[idx]}={means[idx]:.4f}"
+            for idx in ranking
+        )
+        logger.info("  %-12s %s", book, ranked_str)
+
+    # Distribution of nearest-impostor across the whole Torah
+    all_argmin = full_jsd.argmin(axis=1)
+    bincounts = np.bincount(all_argmin, minlength=len(profile_names))
+    logger.info("Nearest-impostor distribution across all Torah batches:")
+    for idx, name in enumerate(profile_names):
+        pct = 100 * bincounts[idx] / total_batches
+        logger.info("  %-20s %5d batches (%5.2f%%)",
+                    name, bincounts[idx], pct)
+
+    # ---- Generate the 5 Torah plots
+    plot_torah_attribution_timeline(
+        per_book_argmin, profile_names,
+        results / "09_torah_attribution_timeline.png",
+    )
+    logger.info("Saved %s", results / "09_torah_attribution_timeline.png")
+
+    plot_torah_jsd_traces(
+        full_jsd, book_boundaries, book_names, profile_names,
+        results / "10_torah_jsd_traces.png",
+    )
+    logger.info("Saved %s", results / "10_torah_jsd_traces.png")
+
+    plot_torah_per_book_jsd_summary(
+        per_book_jsd, book_names, profile_names,
+        results / "11_torah_per_book_summary.png",
+    )
+    logger.info("Saved %s", results / "11_torah_per_book_summary.png")
+
+    plot_torah_outlier_heatmap(
+        per_book_jsd, book_names,
+        results / "12_torah_outlier_heatmap.png",
+    )
+    logger.info("Saved %s", results / "12_torah_outlier_heatmap.png")
+
+    # For Plot 13, target = ben_sira (most stylistically distant from
+    # the rest, so the one-vs-rest signal is most informative).
+    target_idx = profile_names.index("ben_sira") if "ben_sira" in profile_names else 0
+    plot_torah_shakespeare_signal(
+        full_jsd, book_boundaries, book_names, profile_names,
+        target_idx, BATCHES_PER_CHUNK, SMOOTHING_WINDOW, DTW_WINDOW,
+        results / "13_torah_shakespeare_signal.png",
+    )
+    logger.info("Saved %s (target=%s)",
+                results / "13_torah_shakespeare_signal.png",
+                profile_names[target_idx])
 
     # ---- Summary
     logger.info("=" * 68)
