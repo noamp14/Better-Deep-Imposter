@@ -124,6 +124,51 @@ def mc_embed(
     return mu_final, aleatoric, epistemic, total_var
 
 
+class PairHead(nn.Module):
+    """Lightweight pair-specific projection head for the 10-pair tournament.
+
+    Shares the frozen BERT backbone from GaussianMsBERT. Each pair (A, B)
+    of impostors gets its own PairHead, which projects the [CLS] hidden
+    state into a pair-optimized Gaussian embedding space.
+
+    Architecture: two Linear(768→768) layers + Softplus on the var side.
+    Only ~1.2M parameters per head (vs ~110M in the full BERT backbone),
+    so training 10 of these is fast (~3 min total on GPU).
+
+    Usage::
+
+        backbone = model.bert  # shared, frozen
+        pair_head = PairHead().to(device)
+        # ...
+        cls = backbone(input_ids, attention_mask).last_hidden_state[:, 0, :]
+        mu, var = pair_head(cls)
+    """
+
+    def __init__(self, hidden_size: int = 768):
+        super().__init__()
+        self.mu_head = nn.Linear(hidden_size, hidden_size)
+        self.var_head = nn.Linear(hidden_size, hidden_size)
+        self.softplus = nn.Softplus()
+
+    def forward(
+        self, cls_hidden: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Project [CLS] hidden state into (mu, var) pair.
+
+        Parameters
+        ----------
+        cls_hidden : shape (batch, hidden_size)
+            The [CLS] output from the shared BERT backbone.
+
+        Returns
+        -------
+        (mu, var) each of shape (batch, hidden_size).
+        """
+        mu = self.mu_head(cls_hidden)
+        var = self.softplus(self.var_head(cls_hidden)) + VAR_FLOOR
+        return mu, var
+
+
 def inject_noise(
     mu: torch.Tensor,
     noise_sigma: float = 0.1,

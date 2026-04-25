@@ -3,17 +3,14 @@
 Implements the flowchart algorithm from the book (Shulman & Anteby),
 post-empirical-ablation: MsBERT → (μ, Σ) heads → Gaussian N(μ, Σ) →
 JSD separator → batch-level 0/1 score → k-batch chunk averaging →
-smoothing → DTW alignment → Isolation Forest. Produces twelve
+smoothing → DTW alignment → Isolation Forest. Produces nine
 diagnostic plots in ``results/multi/``:
 
     01_loss_curve.png                    — balanced contrastive training
     02_jsd_heatmap.png                   — N x N inter-profile divergences
-    03_dendrogram.png                    — hierarchical clustering of impostors
-    04_multi_pca.png                     — all chunks + profile centroids
+    04_multi_pca.png                     — impostor book distribution (PCA)
     05_confusion_matrix.png              — predicted vs. actual on held-out test
-    06_per_author_accuracy.png           — per-author recovery rate
     07_dtw_signal.png                    — 4-panel splice-demo signal trace
-    09_torah_attribution_timeline.png    — nearest-impostor ribbon per book
     10_torah_jsd_traces.png              — JSD trace vs each impostor
     11_torah_per_book_summary.png        — bar chart, mean JSD per book per impostor
     12_torah_outlier_heatmap.png         — book × position min-JSD heatmap
@@ -39,16 +36,14 @@ batch-level 0/1 scores, giving continuous values in {0, 0.2, ..., 1}.
 from __future__ import annotations
 
 import sys
+from itertools import combinations
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.optim as optim
-from matplotlib.colors import ListedColormap
-from scipy.cluster.hierarchy import dendrogram, linkage
-from scipy.spatial.distance import squareform
 from sklearn.decomposition import PCA
 from sklearn.ensemble import IsolationForest
 from sklearn.metrics import confusion_matrix
@@ -60,7 +55,7 @@ from data import load_corpus
 from distances import jsd_gaussian
 from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
-from model import GaussianMsBERT
+from model import GaussianMsBERT, PairHead
 from preprocessing import chunk_tokens, group_batches_to_chunks, pad_and_mask
 from profiles import AuthorProfile, build_profile
 from utils import (
@@ -117,22 +112,6 @@ def plot_jsd_heatmap(dist_matrix, names, out_path):
     plt.close(fig)
 
 
-def plot_dendrogram(dist_matrix, names, out_path):
-    """Hierarchical clustering view — which authors cluster together?"""
-    # scipy expects a condensed upper-triangle 1D array
-    condensed = squareform(dist_matrix, checks=False)
-    Z = linkage(condensed, method="average")
-
-    fig, ax = plt.subplots(figsize=(9, 5))
-    dendrogram(Z, labels=names, ax=ax, leaf_rotation=25,
-               color_threshold=0.7 * Z[:, 2].max())
-    ax.set_title("Hierarchical clustering of impostor profiles (JSD, average linkage)")
-    ax.set_ylabel("JSD distance")
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=120)
-    plt.close(fig)
-
-
 def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
     fig, ax = plt.subplots(figsize=(10, 7))
     colors = plt.cm.tab10(np.linspace(0, 1, len(profiles)))
@@ -143,9 +122,14 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
                    alpha=0.45, label=prof.name)
         ax.plot(*centroid_2d, "*", ms=22, color=color,
                 markeredgecolor="black", markeredgewidth=1.2)
-    ax.set_title("All 5 impostors in shared PCA space (stars = profile centroids)")
-    ax.set_xlabel(f"PC1 ({pca.explained_variance_ratio_[0]*100:.1f}%)")
-    ax.set_ylabel(f"PC2 ({pca.explained_variance_ratio_[1]*100:.1f}%)")
+    ax.set_title("Impostor book distribution\n"
+                 "(stars = profile centroids; dots = individual chunks)")
+    ax.set_xlabel(
+        f"Stylistic axis 1  ({pca.explained_variance_ratio_[0]*100:.1f}% of variance)"
+    )
+    ax.set_ylabel(
+        f"Stylistic axis 2  ({pca.explained_variance_ratio_[1]*100:.1f}% of variance)"
+    )
     ax.legend(loc="best", fontsize=9)
     ax.grid(True, alpha=0.3, ls="--")
     fig.tight_layout()
@@ -177,66 +161,45 @@ def plot_confusion(cm, names, out_path):
     plt.close(fig)
 
 
-def plot_per_author_accuracy(per_author, overall, out_path):
-    names = list(per_author.keys())
-    vals = [per_author[n] for n in names]
-    fig, ax = plt.subplots(figsize=(9, 5))
-    colors = plt.cm.tab10(np.linspace(0, 1, len(names)))
-    bars = ax.bar(names, vals, color=colors)
-    for bar, v in zip(bars, vals):
-        ax.text(bar.get_x() + bar.get_width() / 2, v + 0.01,
-                f"{v*100:.1f}%", ha="center", fontsize=10)
-    ax.axhline(overall, color="black", ls="--", lw=1,
-               label=f"Overall: {overall*100:.1f}%")
-    ax.axhline(1 / len(names), color="gray", ls=":", lw=1,
-               label=f"Chance ({100/len(names):.0f}%)")
-    ax.set_ylim(0, 1.1)
-    ax.set_ylabel("Held-out chunk accuracy")
-    ax.set_title("Per-author attribution accuracy on test set")
-    ax.legend(loc="lower right")
-    plt.setp(ax.get_xticklabels(), rotation=25, ha="right")
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=120)
-    plt.close(fig)
+def plot_dtw_signal(raw_batch_signal, chunk_signal, if_scores,
+                    splice_batch_range, splice_chunk_range,
+                    name_a, name_b, k, out_path,
+                    ood_mask_batch=None):
+    """Simplified 3-panel signal view for the splice demo.
 
+    Panel 1: Per-batch binary dots (no step lines). OOD batches shown gray.
+    Panel 2: Chunk-level signal (mean of k batches).
+    Panel 3: Isolation Forest anomaly score per chunk (lower = more anomalous).
 
-def plot_dtw_signal(raw_batch_signal, chunk_signal, smoothed, dtw_cost,
-                    if_preds, splice_batch_range, splice_chunk_range,
-                    name_a, name_b, k, out_path):
-    """Four-panel Shakespeare-style signal view (Algorithm 2 of the paper).
-
-    Panel 1: Per-batch binary score (0/1), the atomic pair-vote.
-    Panel 2: Chunk-level signal = mean of k=5 batch scores, continuous in [0,1].
-    Panel 3: Smoothed chunk signal (moving average).
-    Panel 4: DTW per-index cost with Isolation Forest flags.
-
-    The orange band marks the ground-truth splice region — in batch indices
-    for the top panel, chunk indices for the rest.
+    Smoothing and DTW still happen internally before IF; they're just not
+    shown as separate panels anymore.
     """
-    fig, (ax1, ax2, ax3, ax4) = plt.subplots(
-        4, 1, figsize=(10, 10),
-        gridspec_kw={"height_ratios": [1.2, 1, 1, 1]},
-    )
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 7.5))
     n_b = len(raw_batch_signal)
     n_c = len(chunk_signal)
     x_b = np.arange(n_b)
     x_c = np.arange(n_c)
 
-    # Panel 1 — per-batch binary
-    ax1.step(x_b, raw_batch_signal, where="mid", lw=1.5, color="#1f77b4")
-    ax1.scatter(x_b, raw_batch_signal, c="#1f77b4", s=25, zorder=3)
+    # Panel 1 — per-batch dots only
+    if ood_mask_batch is not None:
+        inlier = ~ood_mask_batch
+        ax1.scatter(x_b[inlier], raw_batch_signal[inlier],
+                    c="#1f77b4", s=30, zorder=3, label="Classified")
+        ax1.scatter(x_b[ood_mask_batch], raw_batch_signal[ood_mask_batch],
+                    c="#cccccc", s=30, zorder=3, marker="x", label="Original (OOD)")
+    else:
+        ax1.scatter(x_b, raw_batch_signal, c="#1f77b4", s=30, zorder=3)
     ax1.axvspan(splice_batch_range[0], splice_batch_range[1],
                 alpha=0.2, color="orange",
                 label=f"Splice (ground truth: {name_b})")
     ax1.set_ylim(-0.2, 1.2)
     ax1.set_ylabel(f"Per-batch score\n(0={name_a}, 1={name_b})")
     ax1.set_xlim(-0.5, n_b - 0.5)
-    ax1.set_title(f"Shakespeare-style signal (L=50 batch, k={k} chunk)")
+    ax1.set_title(f"Pair signal: {name_a} vs {name_b}  (L=50 batch, k={k} chunk)")
     ax1.legend(loc="upper right", fontsize=9)
     ax1.grid(True, alpha=0.3, ls="--")
-    ax1.set_xlabel("Batch index", fontsize=9)
 
-    # Panel 2 — chunk signal = mean of k batch scores
+    # Panel 2 — chunk signal
     ax2.plot(x_c, chunk_signal, marker="o", lw=2, color="#9467bd")
     ax2.axvspan(splice_chunk_range[0], splice_chunk_range[1],
                 alpha=0.2, color="orange")
@@ -245,24 +208,87 @@ def plot_dtw_signal(raw_batch_signal, chunk_signal, smoothed, dtw_cost,
     ax2.set_xlim(-0.5, n_c - 0.5)
     ax2.grid(True, alpha=0.3, ls="--")
 
-    # Panel 3 — smoothed chunk signal
-    ax3.plot(x_c, smoothed, marker="o", lw=2, color="#2ca02c")
+    # Panel 3 — Isolation Forest anomaly score
+    ax3.bar(x_c, if_scores, color="#2ca02c", alpha=0.7)
     ax3.axvspan(splice_chunk_range[0], splice_chunk_range[1],
                 alpha=0.2, color="orange")
-    ax3.set_ylim(-0.1, 1.1)
-    ax3.set_ylabel("Smoothed\n(moving avg)")
+    ax3.set_xlabel("Chunk index")
+    ax3.set_ylabel("IF anomaly score\n(lower = more anomalous)")
     ax3.set_xlim(-0.5, n_c - 0.5)
     ax3.grid(True, alpha=0.3, ls="--")
 
-    # Panel 4 — DTW cost with IF flags
-    colors = ["#d62728" if p == -1 else "#888888" for p in if_preds]
-    ax4.bar(x_c, dtw_cost, color=colors)
-    ax4.axvspan(splice_chunk_range[0], splice_chunk_range[1],
-                alpha=0.2, color="orange")
-    ax4.set_xlabel("Chunk index")
-    ax4.set_ylabel("DTW per-index cost\n(red = IF-flagged)")
-    ax4.set_xlim(-0.5, n_c - 0.5)
-    ax4.grid(True, alpha=0.3, ls="--")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+
+
+def plot_pair_torah(
+    raw_batch_signal, chunk_signal, if_scores,
+    ood_mask_batch, book_boundaries, book_names,
+    name_a, name_b, k, jsd_threshold, out_path,
+):
+    """3-panel Torah analysis for one impostor pair (A vs B).
+
+    Panel 1: Per-batch dots (blue = classified, gray x = original/OOD).
+    Panel 2: Chunk signal (k-batch average, continuous in [0,1]).
+    Panel 3: Isolation Forest anomaly score (lower = more anomalous,
+             detects regions where the Torah deviates from the expected
+             pair-based pattern).
+
+    Vertical gray lines mark Torah book boundaries.
+    """
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(13, 8))
+    n_b = len(raw_batch_signal)
+    n_c = len(chunk_signal)
+    x_b = np.arange(n_b)
+    x_c = np.arange(n_c)
+    chunk_boundaries = [b // k for b in book_boundaries]
+
+    # Panel 1 — per-batch dots
+    inlier = ~ood_mask_batch
+    n_ood = int(ood_mask_batch.sum())
+    n_inlier = int(inlier.sum())
+    ax1.scatter(x_b[inlier], raw_batch_signal[inlier],
+                c="#1f77b4", s=12, zorder=3, alpha=0.6,
+                label=f"Classified ({n_inlier})")
+    if n_ood > 0:
+        ax1.scatter(x_b[ood_mask_batch], raw_batch_signal[ood_mask_batch],
+                    c="#cccccc", s=12, zorder=3, marker="x", alpha=0.6,
+                    label=f"Original/OOD ({n_ood}, JSD > {jsd_threshold:.4f})")
+    for b in book_boundaries[1:-1]:
+        ax1.axvline(b, color="gray", lw=0.7, alpha=0.7)
+    ax1.set_ylim(-0.2, 1.2)
+    ax1.set_ylabel(f"Per-batch\n(0={name_a}\n1={name_b})")
+    ax1.set_xlim(0, n_b)
+    ax1.set_title(f"Torah pair analysis: {name_a} vs {name_b}  |  "
+                  f"JSD threshold = {jsd_threshold:.4f}  |  "
+                  f"{n_ood}/{n_b} batches marked as original")
+    ax1.legend(loc="upper right", fontsize=8)
+
+    # Book labels at top
+    midpoints = [(book_boundaries[i] + book_boundaries[i+1]) / 2
+                 for i in range(len(book_boundaries) - 1)]
+    ax1.set_xticks(midpoints)
+    ax1.set_xticklabels(book_names, fontsize=9)
+    ax1.xaxis.set_ticks_position("top")
+
+    # Panel 2 — chunk signal
+    ax2.plot(x_c, chunk_signal, lw=1, color="#9467bd")
+    for b in chunk_boundaries[1:-1]:
+        ax2.axvline(b, color="gray", lw=0.7, alpha=0.7)
+    ax2.set_ylim(-0.1, 1.1)
+    ax2.set_ylabel(f"Chunk signal\n(mean of {k} batches)")
+    ax2.set_xlim(0, n_c)
+    ax2.grid(True, alpha=0.3, ls="--")
+
+    # Panel 3 — IF anomaly score
+    ax3.bar(x_c, if_scores, color="#2ca02c", alpha=0.7, width=1)
+    for b in chunk_boundaries[1:-1]:
+        ax3.axvline(b, color="gray", lw=0.7, alpha=0.7)
+    ax3.set_xlabel("Chunk index across the Torah")
+    ax3.set_ylabel("IF anomaly score\n(lower = more anomalous)")
+    ax3.set_xlim(0, n_c)
+    ax3.grid(True, alpha=0.3, ls="--")
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
@@ -413,65 +439,6 @@ def torah_jsd_matrix(book_mus, book_vars, profiles):
     return M
 
 
-# ----- Plot 1: Per-book attribution timeline (categorical color ribbon) -----
-def plot_torah_attribution_timeline(
-    per_book_argmin, profile_names, out_path, max_visual_bins=400,
-):
-    """One subplot per book; each shows nearest-impostor across batches.
-
-    Per-batch argmin can produce 5,000+ ticks per book — too dense to read.
-    We downsample by mode-binning: divide each book into max_visual_bins
-    contiguous groups and take the majority vote per group. This keeps
-    the visual flow without lying about the data (single-batch outliers
-    will still survive if they cluster, get smoothed only if isolated).
-    """
-    book_names = list(per_book_argmin.keys())
-    n_books = len(book_names)
-    cmap = ListedColormap(plt.cm.tab10(np.linspace(0, 1, len(profile_names))))
-
-    fig, axes = plt.subplots(n_books, 1, figsize=(13, 1.6 * n_books + 1),
-                             sharex=False)
-    if n_books == 1:
-        axes = [axes]
-
-    for ax, book in zip(axes, book_names):
-        argmin = per_book_argmin[book]
-        n = len(argmin)
-        # Mode-bin downsampling
-        n_bins = min(max_visual_bins, n)
-        edges = np.linspace(0, n, n_bins + 1, dtype=int)
-        binned = np.zeros(n_bins, dtype=int)
-        for b in range(n_bins):
-            seg = argmin[edges[b]:edges[b+1]]
-            if len(seg):
-                # majority vote
-                vals, counts = np.unique(seg, return_counts=True)
-                binned[b] = int(vals[counts.argmax()])
-        # Render as a 1-row image so the ribbon is solid
-        ax.imshow(binned[np.newaxis, :], aspect="auto", cmap=cmap,
-                  vmin=-0.5, vmax=len(profile_names) - 0.5,
-                  interpolation="nearest")
-        ax.set_yticks([])
-        ax.set_ylabel(book.replace("_", "\n"), rotation=0, ha="right",
-                      va="center", fontsize=10)
-        ax.set_xticks([0, n_bins // 2, n_bins - 1])
-        ax.set_xticklabels([f"0", f"{n // 2}", f"{n}"])
-        ax.set_xlim(-0.5, n_bins - 0.5)
-
-    axes[0].set_title("Torah attribution timeline — nearest impostor per batch")
-    axes[-1].set_xlabel("Batch index in book")
-
-    # Shared legend at the bottom
-    handles = [plt.Rectangle((0, 0), 1, 1, color=cmap(i))
-               for i in range(len(profile_names))]
-    fig.legend(handles, profile_names, loc="lower center",
-               ncol=len(profile_names), bbox_to_anchor=(0.5, -0.01),
-               fontsize=10, frameon=False)
-    fig.tight_layout(rect=[0, 0.04, 1, 1])
-    fig.savefig(out_path, dpi=120, bbox_inches="tight")
-    plt.close(fig)
-
-
 # ----- Plot 2: JSD vs each impostor over the whole Torah ---------------
 def plot_torah_jsd_traces(
     full_jsd, book_boundaries, book_names, profile_names, out_path,
@@ -503,8 +470,13 @@ def plot_torah_jsd_traces(
     axes[0].xaxis.set_ticks_position("top")
     axes[0].xaxis.set_label_position("top")
 
-    axes[0].set_title("Torah → impostors: JSD trace per impostor",
-                      pad=30)
+    axes[0].set_title(
+        "Plot 10 — Torah → impostors: stylistic distance trace, per impostor\n"
+        "Each subplot tracks how 'far' every Torah batch is from one impostor profile (lower = more similar). "
+        "Light line = per-batch JSD; dark line = moving average. Drops indicate Torah batches that "
+        "look stylistically close to that particular impostor.",
+        fontsize=11, pad=40, loc='left',
+    )
     axes[-1].set_xlabel("Batch index across the whole Torah")
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
@@ -566,14 +538,19 @@ def plot_torah_outlier_heatmap(
             seg = min_jsd[edges[c]:edges[c+1]]
             grid[i, c] = seg.mean() if len(seg) else np.nan
 
-    fig, ax = plt.subplots(figsize=(13, 4.5))
+    fig, ax = plt.subplots(figsize=(13, 5.2))
     im = ax.imshow(grid, aspect="auto", cmap="magma_r", interpolation="nearest")
     ax.set_yticks(range(n_b))
     ax.set_yticklabels(book_names, fontsize=10)
-    ax.set_xlabel("Position in book (binned)")
-    ax.set_title("Torah outlier heatmap — mean min-JSD across impostors\n"
-                 "(brighter = stylistic outlier — looks unlike any impostor)")
-    fig.colorbar(im, ax=ax, label="min JSD")
+    ax.set_xlabel("Position in book (binned, left=start, right=end)")
+    ax.set_title(
+        "Plot 12 — Torah outlier heatmap (mean min-JSD across impostors)\n"
+        "Each cell = one position-bin in one book; color = min JSD to the closest impostor among the 5. "
+        "Bright/dark cells flag stylistic outliers — passages that look unlike ANY of our reference texts. "
+        "These are candidates for further investigation in Phase 4.",
+        fontsize=11, loc='left', pad=12,
+    )
+    fig.colorbar(im, ax=ax, label="min JSD across the 5 impostors")
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
@@ -595,7 +572,7 @@ def plot_torah_shakespeare_signal(
     nearest = full_jsd.argmin(axis=1)
     raw_signal = (nearest != target_idx).astype(float)
 
-    # k-batch grouping
+    # k-batch grouping → smooth → DTW → IF (internal computation)
     grouped = group_batches_to_chunks(raw_signal.tolist(), k)
     chunk_signal = np.array([np.mean(g) for g in grouped])
     smoothed = smooth_signal(chunk_signal, window=smoothing_window)
@@ -603,59 +580,53 @@ def plot_torah_shakespeare_signal(
         smoothed, reference=np.zeros_like(smoothed), window_size=dtw_window,
     )
     if_clf = IsolationForest(random_state=42, contamination=0.1)
-    if_preds = if_clf.fit_predict(per_idx_cost.reshape(-1, 1))
+    if_clf.fit(per_idx_cost.reshape(-1, 1))
+    if_scores = if_clf.score_samples(per_idx_cost.reshape(-1, 1))
 
     # Convert book_boundaries (in batches) to chunk indices
     chunk_boundaries = [b // k for b in book_boundaries]
 
-    fig, axes = plt.subplots(4, 1, figsize=(13, 9),
-                             gridspec_kw={"height_ratios": [1, 1, 1, 1.2]})
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(13, 8))
     n_b = len(raw_signal)
     n_c = len(chunk_signal)
 
-    # Panel 1: per-batch
-    axes[0].step(np.arange(n_b), raw_signal, where="mid", lw=0.4,
-                 color="#1f77b4", alpha=0.5)
-    axes[0].set_ylabel(f"Per-batch\n(0={target_name},\n1=other)")
-    axes[0].set_ylim(-0.2, 1.2)
-    axes[0].set_xlim(0, n_b)
+    # Panel 1: per-batch dots
+    ax1.scatter(np.arange(n_b), raw_signal, c="#1f77b4", s=8, alpha=0.4)
+    ax1.set_ylabel(f"Per-batch\n(0={target_name},\n1=other)")
+    ax1.set_ylim(-0.2, 1.2)
+    ax1.set_xlim(0, n_b)
     for b in book_boundaries[1:-1]:
-        axes[0].axvline(b, color="gray", lw=0.7, alpha=0.7)
-    axes[0].set_title(f"Whole-Torah Shakespeare-style signal — "
-                      f"target = {target_name}")
+        ax1.axvline(b, color="gray", lw=0.7, alpha=0.7)
+    ax1.set_title(
+        f"Plot 13 — Whole-Torah signal (target = {target_name})\n"
+        f"Panel 1: per-batch binary (0={target_name}, 1=other).  "
+        f"Panel 2: k={k} chunk average.  "
+        f"Panel 3: Isolation Forest anomaly score (lower = more anomalous).",
+        fontsize=9.5, loc='left', pad=12,
+    )
+    # Book labels at top
+    ax1.set_xticks([(book_boundaries[i] + book_boundaries[i+1]) / 2
+                    for i in range(len(book_boundaries) - 1)])
+    ax1.set_xticklabels(book_names, fontsize=9)
+    ax1.xaxis.set_ticks_position("top")
 
     # Panel 2: chunk signal
-    axes[1].plot(np.arange(n_c), chunk_signal, lw=1, color="#9467bd")
-    axes[1].set_ylabel(f"Chunk signal\n(mean of {k} batches)")
-    axes[1].set_ylim(-0.1, 1.1)
-    axes[1].set_xlim(0, n_c)
+    ax2.plot(np.arange(n_c), chunk_signal, lw=1, color="#9467bd")
+    ax2.set_ylabel(f"Chunk signal\n(mean of {k} batches)")
+    ax2.set_ylim(-0.1, 1.1)
+    ax2.set_xlim(0, n_c)
     for b in chunk_boundaries[1:-1]:
-        axes[1].axvline(b, color="gray", lw=0.7, alpha=0.7)
+        ax2.axvline(b, color="gray", lw=0.7, alpha=0.7)
+    ax2.grid(True, alpha=0.3, ls="--")
 
-    # Panel 3: smoothed
-    axes[2].plot(np.arange(n_c), smoothed, lw=1.2, color="#2ca02c")
-    axes[2].set_ylabel("Smoothed\n(moving avg)")
-    axes[2].set_ylim(-0.1, 1.1)
-    axes[2].set_xlim(0, n_c)
+    # Panel 3: IF anomaly score
+    ax3.bar(np.arange(n_c), if_scores, color="#2ca02c", alpha=0.7, width=1)
+    ax3.set_ylabel("IF anomaly score\n(lower = more anomalous)")
+    ax3.set_xlim(0, n_c)
     for b in chunk_boundaries[1:-1]:
-        axes[2].axvline(b, color="gray", lw=0.7, alpha=0.7)
-
-    # Panel 4: DTW cost + IF flags
-    colors = ["#d62728" if p == -1 else "#888888" for p in if_preds]
-    axes[3].bar(np.arange(n_c), per_idx_cost, color=colors, width=1)
-    axes[3].set_ylabel("DTW per-index cost\n(red = IF-flagged)")
-    axes[3].set_xlim(0, n_c)
-    for b in chunk_boundaries[1:-1]:
-        axes[3].axvline(b, color="gray", lw=0.7, alpha=0.7)
-    axes[3].set_xlabel("Chunk index across the Torah")
-
-    # Book-name labels along the top
-    midpoints = [(chunk_boundaries[i] + chunk_boundaries[i+1]) / 2
-                 for i in range(len(chunk_boundaries) - 1)]
-    axes[0].set_xticks([(book_boundaries[i] + book_boundaries[i+1]) / 2
-                        for i in range(len(book_boundaries) - 1)])
-    axes[0].set_xticklabels(book_names, fontsize=9)
-    axes[0].xaxis.set_ticks_position("top")
+        ax3.axvline(b, color="gray", lw=0.7, alpha=0.7)
+    ax3.set_xlabel("Chunk index across the Torah")
+    ax3.grid(True, alpha=0.3, ls="--")
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
@@ -805,7 +776,7 @@ def main():
 
     # ---- Step 5: inter-profile JSD matrix + dendrogram
     logger.info("=" * 68)
-    logger.info("STEP 5 -- inter-profile JSD matrix + hierarchical clustering")
+    logger.info("STEP 5 -- inter-profile JSD matrix")
     logger.info("=" * 68)
     M = jsd_matrix(profiles)
     names = [p.name for p in profiles]
@@ -815,9 +786,7 @@ def main():
                     np.array2string(M[i], precision=3, suppress_small=True))
 
     plot_jsd_heatmap(M, names, results / "02_jsd_heatmap.png")
-    plot_dendrogram(M, names, results / "03_dendrogram.png")
     logger.info("Saved %s", results / "02_jsd_heatmap.png")
-    logger.info("Saved %s", results / "03_dendrogram.png")
 
     # ---- Step 6: PCA over all author chunks + centroids
     logger.info("=" * 68)
@@ -852,10 +821,7 @@ def main():
 
     cm = confusion_matrix(y_true, y_pred, labels=range(len(profile_names)))
     plot_confusion(cm, profile_names, results / "05_confusion_matrix.png")
-    plot_per_author_accuracy(per_author, overall_acc,
-                             results / "06_per_author_accuracy.png")
     logger.info("Saved %s", results / "05_confusion_matrix.png")
-    logger.info("Saved %s", results / "06_per_author_accuracy.png")
 
     # ---- Step 8: Shakespeare-style signal construction (Algorithm 2)
     # ---- Two-unit structure: score at batch level, average into chunks of k=5
@@ -945,23 +911,20 @@ def main():
             window_size=DTW_WINDOW,
         )
         if_clf = IsolationForest(random_state=42, contamination=0.3)
-        if_preds = if_clf.fit_predict(per_idx_cost.reshape(-1, 1))
-        flagged_idx = [i for i, p in enumerate(if_preds) if p == -1]
+        if_clf.fit(per_idx_cost.reshape(-1, 1))
+        if_scores = if_clf.score_samples(per_idx_cost.reshape(-1, 1))
 
         logger.info("Total batches: %d -> %d chunks (k=%d)",
                     n_batches, len(chunk_signal), BATCHES_PER_CHUNK)
-        logger.info("Per-batch raw  : %s",
-                    raw_batch_signal.astype(int).tolist())
         logger.info("Chunk signal   : %s",
                     np.round(chunk_signal, 2).tolist())
-        logger.info("Smoothed       : %s", np.round(smoothed, 2).tolist())
         logger.info("DTW total dist : %.3f", total_dtw)
-        logger.info("IF-flagged idx : %s  (ground-truth chunks: %d..%d)",
-                    flagged_idx,
+        logger.info("IF min score   : %.3f  (ground-truth chunks: %d..%d)",
+                    if_scores.min(),
                     splice_chunk_range[0], splice_chunk_range[1] - 1)
 
         plot_dtw_signal(
-            raw_batch_signal, chunk_signal, smoothed, per_idx_cost, if_preds,
+            raw_batch_signal, chunk_signal, if_scores,
             splice_batch_range, splice_chunk_range,
             auth_a.name, auth_b.name, BATCHES_PER_CHUNK,
             results / "07_dtw_signal.png",
@@ -1024,13 +987,7 @@ def main():
         logger.info("  %-20s %5d batches (%5.2f%%)",
                     name, bincounts[idx], pct)
 
-    # ---- Generate the 5 Torah plots
-    plot_torah_attribution_timeline(
-        per_book_argmin, profile_names,
-        results / "09_torah_attribution_timeline.png",
-    )
-    logger.info("Saved %s", results / "09_torah_attribution_timeline.png")
-
+    # ---- Generate the Torah plots
     plot_torah_jsd_traces(
         full_jsd, book_boundaries, book_names, profile_names,
         results / "10_torah_jsd_traces.png",
@@ -1060,6 +1017,215 @@ def main():
     logger.info("Saved %s (target=%s)",
                 results / "13_torah_shakespeare_signal.png",
                 profile_names[target_idx])
+
+    # ---- Step 10: 10-pair tournament (C(5,2) = 10 binary classifiers)
+    # ---- Shared backbone, pair-specific lightweight heads, JSD threshold
+    logger.info("=" * 68)
+    logger.info("STEP 10 -- 10-pair tournament (shared backbone, pair-specific heads)")
+    logger.info("=" * 68)
+
+    PAIR_EPOCHS = 5
+    PAIR_LR = 1e-3         # higher LR for lightweight heads
+    PAIR_PAIRS_PER_AUTH = 50
+
+    # Freeze the backbone — only pair heads will learn
+    model.bert.requires_grad_(False)
+    backbone = model.bert
+    backbone.eval()
+
+    # Pre-compute CLS vectors for all impostor train + test chunks
+    logger.info("Pre-computing CLS vectors for impostor chunks...")
+    pad_id = tokenizer.pad_token_id or 0
+    impostor_cls_train: Dict[str, torch.Tensor] = {}
+    impostor_cls_test: Dict[str, torch.Tensor] = {}
+
+    with torch.no_grad():
+        for name in train_chunks:
+            cls_list = []
+            for ch in train_chunks[name]:
+                pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
+                ids = pm["input_ids"].unsqueeze(0).to(device)
+                mask = pm["attention_mask"].unsqueeze(0).to(device)
+                out = backbone(ids, mask)
+                cls_list.append(out.last_hidden_state[:, 0, :].squeeze(0).cpu())
+            impostor_cls_train[name] = torch.stack(cls_list)
+            logger.info("  %-20s train CLS: %d", name, len(cls_list))
+
+        for name in test_chunks:
+            cls_list = []
+            for ch in test_chunks[name]:
+                pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
+                ids = pm["input_ids"].unsqueeze(0).to(device)
+                mask = pm["attention_mask"].unsqueeze(0).to(device)
+                out = backbone(ids, mask)
+                cls_list.append(out.last_hidden_state[:, 0, :].squeeze(0).cpu())
+            impostor_cls_test[name] = torch.stack(cls_list)
+
+    # Pre-compute CLS vectors for Torah batches
+    logger.info("Pre-computing CLS vectors for Torah batches...")
+    torah_cls_by_book: Dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        for book in book_names:
+            text = load_corpus(f"corpora/{book}.txt")
+            tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
+            batches = chunk_tokens(tokens, CHUNK_SIZE)
+            cls_list = []
+            for ch in batches:
+                pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
+                ids = pm["input_ids"].unsqueeze(0).to(device)
+                mask = pm["attention_mask"].unsqueeze(0).to(device)
+                out = backbone(ids, mask)
+                cls_list.append(out.last_hidden_state[:, 0, :].squeeze(0).cpu())
+            torah_cls_by_book[book] = torch.stack(cls_list)
+            logger.info("  %-12s -> %d CLS vectors", book, len(cls_list))
+
+    full_torah_cls = torch.cat([torah_cls_by_book[b] for b in book_names])
+
+    # For each pair (A, B):
+    pair_list = list(combinations(profile_names, 2))
+    logger.info("Training %d pair-specific heads...", len(pair_list))
+
+    pair_results_dir = results / "pairs"
+    pair_results_dir.mkdir(exist_ok=True)
+
+    for pair_idx, (name_a, name_b) in enumerate(pair_list):
+        logger.info("---- Pair %d/%d: %s vs %s ----",
+                    pair_idx + 1, len(pair_list), name_a, name_b)
+
+        # Create and train a PairHead on CLS vectors
+        pair_head = PairHead(hidden_size=768).to(device)
+        pair_opt = optim.Adam(pair_head.parameters(), lr=PAIR_LR)
+        criterion = JSDContrastiveLoss(margin=1.0)
+
+        # Build training pairs from CLS vectors
+        cls_a = impostor_cls_train[name_a]
+        cls_b = impostor_cls_train[name_b]
+        import random as _rng
+        rng = _rng.Random(42 + pair_idx)
+
+        pair_head.train()
+        for ep in range(1, PAIR_EPOCHS + 1):
+            total_loss = 0.0
+            n_pairs = 0
+            for _ in range(PAIR_PAIRS_PER_AUTH):
+                # Positive pair (same author)
+                i1, i2 = rng.sample(range(len(cls_a)), 2)
+                mu1, v1 = pair_head(cls_a[i1].unsqueeze(0).to(device))
+                mu2, v2 = pair_head(cls_a[i2].unsqueeze(0).to(device))
+                loss_p = criterion(mu1, v1, mu2, v2,
+                                   torch.tensor([1.0], device=device))
+
+                i1, i2 = rng.sample(range(len(cls_b)), min(2, len(cls_b)))
+                if len(cls_b) < 2:
+                    i2 = i1  # fallback for tiny corpora
+                mu1, v1 = pair_head(cls_b[i1].unsqueeze(0).to(device))
+                mu2, v2 = pair_head(cls_b[i2].unsqueeze(0).to(device))
+                loss_p2 = criterion(mu1, v1, mu2, v2,
+                                    torch.tensor([1.0], device=device))
+
+                # Negative pair (different authors)
+                ia = rng.randrange(len(cls_a))
+                ib = rng.randrange(len(cls_b))
+                mu1, v1 = pair_head(cls_a[ia].unsqueeze(0).to(device))
+                mu2, v2 = pair_head(cls_b[ib].unsqueeze(0).to(device))
+                loss_n = criterion(mu1, v1, mu2, v2,
+                                   torch.tensor([0.0], device=device))
+
+                loss = (loss_p + loss_p2 + loss_n) / 3.0
+                pair_opt.zero_grad()
+                loss.backward()
+                pair_opt.step()
+                total_loss += loss.item()
+                n_pairs += 1
+
+            if ep == PAIR_EPOCHS:
+                logger.info("    epoch %d  avg loss = %.4f", ep, total_loss / n_pairs)
+
+        # Build pair-specific profiles from train CLS vectors
+        pair_head.eval()
+        with torch.no_grad():
+            mu_a_all, var_a_all = pair_head(cls_a.to(device))
+            mu_b_all, var_b_all = pair_head(cls_b.to(device))
+            prof_a_mu = mu_a_all.mean(dim=0).cpu()
+            prof_a_var = (var_a_all.mean(dim=0) + mu_a_all.var(dim=0)).cpu()
+            prof_b_mu = mu_b_all.mean(dim=0).cpu()
+            prof_b_var = (var_b_all.mean(dim=0) + mu_b_all.var(dim=0)).cpu()
+
+        # Calibrate JSD threshold from test chunks (95th percentile of min-JSD)
+        with torch.no_grad():
+            test_cls_a = impostor_cls_test[name_a]
+            test_cls_b = impostor_cls_test[name_b]
+            all_test_cls = torch.cat([test_cls_a, test_cls_b])
+            test_mu, test_var = pair_head(all_test_cls.to(device))
+            test_mu = test_mu.cpu()
+            test_var = test_var.cpu()
+
+        n_test = test_mu.shape[0]
+        test_jsd_a = jsd_gaussian(
+            test_mu, test_var,
+            prof_a_mu.unsqueeze(0).expand(n_test, -1),
+            prof_a_var.unsqueeze(0).expand(n_test, -1),
+        ).numpy()
+        test_jsd_b = jsd_gaussian(
+            test_mu, test_var,
+            prof_b_mu.unsqueeze(0).expand(n_test, -1),
+            prof_b_var.unsqueeze(0).expand(n_test, -1),
+        ).numpy()
+        test_min_jsd = np.minimum(test_jsd_a, test_jsd_b)
+        jsd_threshold = float(np.percentile(test_min_jsd, 95))
+        logger.info("    JSD threshold (95th pctl): %.4f", jsd_threshold)
+
+        # Evaluate Torah through this pair
+        with torch.no_grad():
+            torah_mu, torah_var = pair_head(full_torah_cls.to(device))
+            torah_mu = torah_mu.cpu()
+            torah_var = torah_var.cpu()
+
+        n_torah = torah_mu.shape[0]
+        torah_jsd_a = jsd_gaussian(
+            torah_mu, torah_var,
+            prof_a_mu.unsqueeze(0).expand(n_torah, -1),
+            prof_a_var.unsqueeze(0).expand(n_torah, -1),
+        ).numpy()
+        torah_jsd_b = jsd_gaussian(
+            torah_mu, torah_var,
+            prof_b_mu.unsqueeze(0).expand(n_torah, -1),
+            prof_b_var.unsqueeze(0).expand(n_torah, -1),
+        ).numpy()
+        torah_min_jsd = np.minimum(torah_jsd_a, torah_jsd_b)
+
+        # Apply threshold: OOD if min_jsd > threshold
+        ood_mask = torah_min_jsd > jsd_threshold
+        n_ood = int(ood_mask.sum())
+        logger.info("    Torah: %d/%d batches marked OOD (%.1f%%)",
+                    n_ood, n_torah, 100 * n_ood / n_torah)
+
+        # Binary signal: 0 if closer to A, 1 if closer to B
+        raw_batch_signal = (torah_jsd_a > torah_jsd_b).astype(float)
+        # OOD batches keep their score for the signal but are marked in the plot
+
+        # Group → smooth → DTW → IF anomaly scores
+        grouped = group_batches_to_chunks(raw_batch_signal.tolist(), BATCHES_PER_CHUNK)
+        chunk_signal = np.array([np.mean(g) for g in grouped])
+        smoothed = smooth_signal(chunk_signal, window=SMOOTHING_WINDOW)
+        per_idx_cost, _ = align_with_dtw(
+            smoothed, reference=np.zeros_like(smoothed), window_size=DTW_WINDOW,
+        )
+        if_clf = IsolationForest(random_state=42, contamination=0.1)
+        if_clf.fit(per_idx_cost.reshape(-1, 1))
+        if_scores = if_clf.score_samples(per_idx_cost.reshape(-1, 1))
+
+        # Plot
+        plot_pair_torah(
+            raw_batch_signal, chunk_signal, if_scores,
+            ood_mask, book_boundaries, book_names,
+            name_a, name_b, BATCHES_PER_CHUNK, jsd_threshold,
+            pair_results_dir / f"pair_{pair_idx+1:02d}_{name_a}_vs_{name_b}.png",
+        )
+        logger.info("    Saved pair_%02d_%s_vs_%s.png",
+                    pair_idx + 1, name_a, name_b)
+
+    logger.info("All 10 pair plots saved in %s/", pair_results_dir)
 
     # ---- Summary
     logger.info("=" * 68)
