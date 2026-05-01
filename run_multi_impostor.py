@@ -63,7 +63,7 @@ from utils import (
 # ==========================
 # Tunable hyperparameters
 # ==========================
-EPOCHS = 5               # rolled back from 3 — stable training budget
+EPOCHS = 15               # rolled back from 3 — stable training budget
 TRAIN_BATCH_SIZE = 8
 LEARNING_RATE = 2e-5
 PAIRS_PER_AUTHOR = 100   # balanced: 100 pos + 100 neg per author => 1000 total
