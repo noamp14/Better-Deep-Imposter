@@ -50,11 +50,18 @@ TARGET_BOOKS: List[CorpusSpec] = [
 
 # =============================================================
 # IMPOSTOR CORPORA — reference points for stylistic comparison
+# 10 texts spanning ~180 BCE to ~250 CE, three genre clusters:
+#   - Wisdom literature (Ben Sira)
+#   - Mishnaic legal (6 tractates from different legal domains)
+#   - Tosefta supplement (3 discursive expansions)
 # =============================================================
 IMPOSTOR_BOOKS: List[CorpusSpec] = [
+    # --- Wisdom ---
     CorpusSpec("ben_sira",         ["Ben Sira"],
                role="impostor", era="~180 BCE", genre="wisdom",
                notes="Hebrew fragments from Cairo Genizah; gaps at chs 17,22-24,29,36"),
+
+    # --- Mishnah (legal, terse, ~200 CE) ---
     CorpusSpec("pirkei_avot",      ["Pirkei Avot", "Mishnah Avot"],
                role="impostor", era="~200 CE", genre="ethical maxims",
                notes="Mishnaic Hebrew; ethical/aphoristic register"),
@@ -64,9 +71,26 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     CorpusSpec("mishnah_shabbat",  ["Mishnah Shabbat"],
                role="impostor", era="~200 CE", genre="legal halakhah",
                notes="24 chapters; casuistic Sabbath law"),
+    CorpusSpec("mishnah_sanhedrin", ["Mishnah Sanhedrin"],
+               role="impostor", era="~200 CE", genre="legal halakhah",
+               notes="Courts, capital punishment, judicial procedure"),
+    CorpusSpec("mishnah_bava_kamma", ["Mishnah Bava Kamma"],
+               role="impostor", era="~200 CE", genre="civil halakhah",
+               notes="Damages, torts, theft — civil/monetary law"),
+    CorpusSpec("mishnah_yoma",     ["Mishnah Yoma"],
+               role="impostor", era="~200 CE", genre="ritual halakhah",
+               notes="Yom Kippur: High Priest preparation, Temple service, fasting"),
+
+    # --- Tosefta (supplement, discursive, ~250 CE) ---
     CorpusSpec("tosefta_berakhot", ["Tosefta Berakhot"],
-               role="impostor", era="~220 CE", genre="tannaitic supplement",
+               role="impostor", era="~250 CE", genre="tannaitic supplement",
                notes="Discursive supplement to Mishnah Berakhot"),
+    CorpusSpec("tosefta_shabbat",  ["Tosefta Shabbat"],
+               role="impostor", era="~250 CE", genre="tannaitic supplement",
+               notes="Discursive supplement to Mishnah Shabbat"),
+    CorpusSpec("tosefta_sanhedrin", ["Tosefta Sanhedrin"],
+               role="impostor", era="~250 CE", genre="tannaitic supplement",
+               notes="Discursive supplement to Mishnah Sanhedrin"),
 ]
 
 
