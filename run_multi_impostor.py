@@ -7,15 +7,12 @@ smoothing → DTW alignment → Isolation Forest. Produces plots in
 ``results/multi/``:
 
     01_loss_curve.png                    — balanced contrastive training
-    02_jsd_heatmap.png                   — N x N inter-profile divergences
     04_multi_pca.png                     — impostor book distribution (PCA)
-    05_confusion_matrix.png              — predicted vs. actual on held-out test
-    07_dtw_signal.png                    — splice-demo chunk signal
+    05_confusion_matrix.png              — Torah target distribution by impostor
     10_torah_jsd_traces.png              — JSD trace vs each impostor
-    11_torah_per_book_summary.png        — bar chart, mean JSD per book per impostor
     13_torah_signal.png                  — whole-Torah one-vs-rest chunk signal
 
-    pairs/pair_XX_A_vs_B.png (×10)      — per-pair Torah chunk signal
+    pairs/pair_XX_A_vs_B.png (×45)      — per-pair Torah chunk signal
 
 NOTE on noise injection: an earlier version included always-on Sen2Pro
 noise injection at inference (NOISE_SIGMA > 0). A sensitivity sweep on
@@ -47,7 +44,6 @@ import torch
 import torch.optim as optim
 from sklearn.decomposition import PCA
 from sklearn.ensemble import IsolationForest
-from sklearn.metrics import confusion_matrix
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
@@ -79,35 +75,18 @@ FREEZE_VAR_HEAD = False  # set True to ablate: does the variance head actually c
 # =========================
 # Plotting
 # =========================
-def plot_loss_curve(losses, out_path):
+def plot_loss_curve(losses, n_impostors, out_path):
     fig, ax = plt.subplots(figsize=(7, 4.5))
     ax.plot(range(1, len(losses) + 1), losses, marker="o",
             color="#d62728", lw=2)
-    ax.set_title("Balanced contrastive training (5 impostors)")
+    ax.axhline(0, color="green", ls="--", lw=1.5, alpha=0.7, label="Target (0)")
+    ax.set_title(f"Balanced contrastive training ({n_impostors} impostors)")
     ax.set_xlabel("Epoch")
     ax.set_ylabel("JSD margin loss")
     ax.set_xticks(range(1, len(losses) + 1))
+    ax.set_ylim(bottom=0)
+    ax.legend(loc="upper right")
     ax.grid(True, alpha=0.3, ls="--")
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=120)
-    plt.close(fig)
-
-
-def plot_jsd_heatmap(dist_matrix, names, out_path):
-    fig, ax = plt.subplots(figsize=(8, 7))
-    im = ax.imshow(dist_matrix, cmap="viridis")
-    ax.set_xticks(range(len(names)))
-    ax.set_yticks(range(len(names)))
-    ax.set_xticklabels(names, rotation=35, ha="right")
-    ax.set_yticklabels(names)
-    for i in range(len(names)):
-        for j in range(len(names)):
-            val = dist_matrix[i, j]
-            color = "white" if val < dist_matrix.max() * 0.5 else "black"
-            ax.text(j, i, f"{val:.2f}", ha="center", va="center",
-                    color=color, fontsize=9)
-    ax.set_title("Inter-author JSD divergence (profile vs. profile)")
-    fig.colorbar(im, ax=ax, shrink=0.8, label="JSD")
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
@@ -138,50 +117,42 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
     plt.close(fig)
 
 
-def plot_confusion(cm, names, out_path):
-    fig, ax = plt.subplots(figsize=(8, 7))
-    # Row-normalize so each row sums to 1 (per-class recall view)
-    row_sums = cm.sum(axis=1, keepdims=True)
-    cm_norm = np.where(row_sums > 0, cm / row_sums, 0)
-    im = ax.imshow(cm_norm, cmap="Blues", vmin=0, vmax=1)
-    ax.set_xticks(range(len(names)))
-    ax.set_yticks(range(len(names)))
-    ax.set_xticklabels(names, rotation=35, ha="right")
-    ax.set_yticklabels(names)
-    ax.set_xlabel("Predicted (closest profile)")
-    ax.set_ylabel("Actual (source corpus)")
-    for i in range(len(names)):
-        for j in range(len(names)):
-            color = "white" if cm_norm[i, j] > 0.5 else "black"
-            ax.text(j, i, f"{cm[i,j]}\n({cm_norm[i,j]*100:.0f}%)",
-                    ha="center", va="center", color=color, fontsize=9)
-    ax.set_title("Held-out chunk attribution (row-normalised)")
-    fig.colorbar(im, ax=ax, shrink=0.8, label="Fraction")
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=120)
-    plt.close(fig)
+def plot_confusion(per_book_argmin, book_names, profile_names, out_path):
+    """Torah target distribution matrix.
 
+    X-axis = Torah books (targets), Y-axis = impostors.
+    Each cell shows how many batches of that Torah book were classified
+    as that impostor. Column-normalised so each book sums to 100%.
+    """
+    n_books = len(book_names)
+    n_imp = len(profile_names)
+    matrix = np.zeros((n_imp, n_books), dtype=int)
 
-def plot_dtw_signal(chunk_signal, splice_chunk_range,
-                    name_a, name_b, k, out_path):
-    """Single-panel chunk signal view for the splice demo."""
-    fig, ax = plt.subplots(figsize=(10, 3.5))
-    n_c = len(chunk_signal)
-    x_c = np.arange(n_c)
+    for j, book in enumerate(book_names):
+        argmin = per_book_argmin[book]
+        for idx in argmin:
+            if idx < n_imp:
+                matrix[idx, j] += 1
 
-    ax.plot(x_c, chunk_signal, marker="o", lw=2, color="#9467bd")
-    ax.axvspan(splice_chunk_range[0], splice_chunk_range[1],
-               alpha=0.2, color="orange",
-               label=f"Splice (ground truth: {name_b})")
-    ax.set_ylim(-0.1, 1.1)
-    ax.set_ylabel(f"Chunk signal (mean of {k} batches)\n"
-                  f"0 = {name_a}  |  1 = {name_b}")
-    ax.set_xlabel("Chunk index")
-    ax.set_xlim(-0.5, n_c - 0.5)
-    ax.set_title(f"Separator signal: {name_a} vs {name_b}")
-    ax.legend(loc="upper right", fontsize=9)
-    ax.grid(True, alpha=0.3, ls="--")
+    # Column-normalise (per book)
+    col_sums = matrix.sum(axis=0, keepdims=True)
+    matrix_norm = np.where(col_sums > 0, matrix / col_sums, 0)
 
+    fig, ax = plt.subplots(figsize=(max(9, n_books * 1.5), max(7, n_imp * 0.6)))
+    im = ax.imshow(matrix_norm, cmap="Blues", vmin=0, vmax=1, aspect="auto")
+    ax.set_xticks(range(n_books))
+    ax.set_yticks(range(n_imp))
+    ax.set_xticklabels(book_names, rotation=35, ha="right")
+    ax.set_yticklabels(profile_names)
+    ax.set_xlabel("Target (Torah book)")
+    ax.set_ylabel("Impostor (closest profile)")
+    for i in range(n_imp):
+        for j in range(n_books):
+            color = "white" if matrix_norm[i, j] > 0.5 else "black"
+            ax.text(j, i, f"{matrix[i,j]}\n({matrix_norm[i,j]*100:.0f}%)",
+                    ha="center", va="center", color=color, fontsize=8)
+    ax.set_title("Torah target distribution by impostor (column-normalised per book)")
+    fig.colorbar(im, ax=ax, shrink=0.8, label="Fraction of book's batches")
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
@@ -414,42 +385,6 @@ def plot_torah_jsd_traces(
     plt.close(fig)
 
 
-# ----- Plot 3: Mean JSD per book × per impostor -------------------------
-def plot_torah_per_book_jsd_summary(
-    per_book_jsd, book_names, profile_names, out_path,
-):
-    n_b = len(book_names)
-    n_p = len(profile_names)
-    means = np.zeros((n_b, n_p))
-    for i, b in enumerate(book_names):
-        means[i] = per_book_jsd[b].mean(axis=0)
-
-    fig, ax = plt.subplots(figsize=(11, 5.5))
-    width = 0.8 / n_p
-    x = np.arange(n_b)
-    colors = plt.cm.tab10(np.linspace(0, 1, n_p))
-
-    for j, (name, col) in enumerate(zip(profile_names, colors)):
-        offset = (j - (n_p - 1) / 2) * width
-        bars = ax.bar(x + offset, means[:, j], width, label=name,
-                      color=col, edgecolor="white", linewidth=0.5)
-        for bar in bars:
-            ax.text(bar.get_x() + bar.get_width() / 2,
-                    bar.get_height() + 0.0005,
-                    f"{bar.get_height():.3f}",
-                    ha="center", fontsize=7, rotation=90, va="bottom")
-
-    ax.set_xticks(x)
-    ax.set_xticklabels(book_names, rotation=15)
-    ax.set_ylabel("Mean JSD (lower = more similar)")
-    ax.set_title("Mean JSD: each Torah book vs each impostor")
-    ax.legend(loc="best", fontsize=9)
-    ax.grid(True, alpha=0.3, ls="--", axis="y")
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=120)
-    plt.close(fig)
-
-
 # ----- Torah signal (one-vs-rest, chunk-level only) -------
 def plot_torah_signal(
     full_jsd, book_boundaries, book_names, profile_names,
@@ -618,7 +553,7 @@ def main():
         epoch_losses.append(avg)
         logger.info("Epoch %d/%d  avg loss = %.4f", ep, EPOCHS, avg)
 
-    plot_loss_curve(epoch_losses, results / "01_loss_curve.png")
+    plot_loss_curve(epoch_losses, len(train_chunks), results / "01_loss_curve.png")
     logger.info("Saved %s", results / "01_loss_curve.png")
 
     # ---- Step 4: build per-author profiles from train chunks (no leakage)
@@ -637,7 +572,7 @@ def main():
         )
         profiles.append(prof)
 
-    # ---- Step 5: inter-profile JSD matrix + dendrogram
+    # ---- Step 5: inter-profile JSD matrix
     logger.info("=" * 68)
     logger.info("STEP 5 -- inter-profile JSD matrix")
     logger.info("=" * 68)
@@ -648,12 +583,10 @@ def main():
         logger.info("  %-20s %s", name,
                     np.array2string(M[i], precision=3, suppress_small=True))
 
-    plot_jsd_heatmap(M, names, results / "02_jsd_heatmap.png")
-    logger.info("Saved %s", results / "02_jsd_heatmap.png")
-
     # ---- Step 6: PCA over all author chunks + centroids
     logger.info("=" * 68)
-    logger.info("STEP 6 -- PCA visualization across all 5 authors")
+    logger.info("STEP 6 -- PCA visualization across all %d authors",
+                len(profiles))
     logger.info("=" * 68)
     all_mus = np.vstack([p.chunk_mus.numpy() for p in profiles])
     pca = PCA(n_components=2).fit(all_mus)
@@ -682,128 +615,10 @@ def main():
     for name, acc in per_author.items():
         logger.info("  %-20s %.3f", name, acc)
 
-    cm = confusion_matrix(y_true, y_pred, labels=range(len(profile_names)))
-    plot_confusion(cm, profile_names, results / "05_confusion_matrix.png")
-    logger.info("Saved %s", results / "05_confusion_matrix.png")
-
-    # ---- Step 8: Shakespeare-style signal construction (Algorithm 2)
-    # ---- Two-unit structure: score at batch level, average into chunks of k=5
+    # ---- Step 8: TORAH ANALYSIS
     logger.info("=" * 68)
-    logger.info("STEP 8 -- Shakespeare signal (batch score -> k=%d chunk mean)",
-                BATCHES_PER_CHUNK)
-    logger.info("=" * 68)
-
-    # Auto-pick the two impostors with the most total batches (train+test).
-    # This demo is ILLUSTRATIVE — not a train/test evaluation — so using
-    # train batches is fine and doesn't leak anything (no training decisions
-    # depend on this plot). We just need enough material for a clean
-    # 7-chunk / 7-chunk / 7-chunk = 21-chunk splice, i.e. 105 batches each.
-    batches_per_segment = 7 * BATCHES_PER_CHUNK   # 35
-    need_a = 2 * batches_per_segment              # 70 for the two outer segments
-    need_b = batches_per_segment                  # 35 for the middle segment
-
-    prof_by_name = {p.name: p for p in profiles}
-    all_batches = {
-        name: train_chunks[name] + test_chunks[name]
-        for name in prof_by_name
-    }
-    # Rank authors by total-batch count, descending.
-    ranked = sorted(
-        all_batches.items(), key=lambda kv: len(kv[1]), reverse=True
-    )
-    # Pick the pair: the largest as A (needs 70 batches), second-largest as B (35).
-    auth_a_name, batches_a = ranked[0]
-    auth_b_name, batches_b = ranked[1]
-    auth_a = prof_by_name[auth_a_name]
-    auth_b = prof_by_name[auth_b_name]
-    logger.info("Splice demo pair: A=%s (%d batches)  B=%s (%d batches)",
-                auth_a_name, len(batches_a), auth_b_name, len(batches_b))
-
-    if len(batches_a) >= need_a and len(batches_b) >= need_b:
-        # Splice structure in BATCH indices:
-        # [0 .. 35)    = auth_a
-        # [35 .. 70)   = auth_b (the splice — "foreign" material)
-        # [70 .. 105)  = auth_a
-        splice_batches = (
-            batches_a[:batches_per_segment]
-            + batches_b[:batches_per_segment]
-            + batches_a[batches_per_segment:2 * batches_per_segment]
-        )
-        splice_batch_range = (batches_per_segment, 2 * batches_per_segment)
-        splice_chunk_range = (7, 14)  # 35..70 batches -> chunks 7..14 at k=5
-        n_batches = len(splice_batches)
-
-        # Plain deterministic forward — no noise injection in the main flow
-        pad_id = tokenizer.pad_token_id or 0
-        model.eval()
-        mus_list = []
-        vars_list = []
-        with torch.no_grad():
-            for ch in splice_batches:
-                pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
-                ids = pm["input_ids"].unsqueeze(0).to(device)
-                mask = pm["attention_mask"].unsqueeze(0).to(device)
-                mu, var = model(ids, mask)
-                mus_list.append(mu.squeeze(0).cpu())
-                vars_list.append(var.squeeze(0).cpu())
-        mus_n = torch.stack(mus_list)
-        vars_n = torch.stack(vars_list)
-
-        # Per-batch binary score: 0 if closer to auth_a, 1 if closer to auth_b
-        raw_batch_signal = np.zeros(n_batches, dtype=float)
-        for i in range(n_batches):
-            d_a = jsd_gaussian(
-                mus_n[i].unsqueeze(0), vars_n[i].unsqueeze(0),
-                auth_a.mu.unsqueeze(0), auth_a.var.unsqueeze(0),
-            ).item()
-            d_b = jsd_gaussian(
-                mus_n[i].unsqueeze(0), vars_n[i].unsqueeze(0),
-                auth_b.mu.unsqueeze(0), auth_b.var.unsqueeze(0),
-            ).item()
-            raw_batch_signal[i] = 1.0 if d_a > d_b else 0.0
-
-        # Group batches into chunks of k, then average each chunk's batches
-        batch_groups = group_batches_to_chunks(
-            raw_batch_signal.tolist(), BATCHES_PER_CHUNK
-        )
-        chunk_signal = np.array([np.mean(g) for g in batch_groups], dtype=float)
-
-        smoothed = smooth_signal(chunk_signal, window=SMOOTHING_WINDOW)
-        per_idx_cost, total_dtw = align_with_dtw(
-            smoothed, reference=np.zeros_like(smoothed),
-            window_size=DTW_WINDOW,
-        )
-        if_clf = IsolationForest(random_state=42, contamination=0.3)
-        if_clf.fit(per_idx_cost.reshape(-1, 1))
-        if_scores = if_clf.score_samples(per_idx_cost.reshape(-1, 1))
-
-        logger.info("Total batches: %d -> %d chunks (k=%d)",
-                    n_batches, len(chunk_signal), BATCHES_PER_CHUNK)
-        logger.info("Chunk signal   : %s",
-                    np.round(chunk_signal, 2).tolist())
-        logger.info("DTW total dist : %.3f", total_dtw)
-        logger.info("IF min score   : %.3f  (ground-truth chunks: %d..%d)",
-                    if_scores.min(),
-                    splice_chunk_range[0], splice_chunk_range[1] - 1)
-
-        plot_dtw_signal(
-            chunk_signal, splice_chunk_range,
-            auth_a.name, auth_b.name, BATCHES_PER_CHUNK,
-            results / "07_dtw_signal.png",
-        )
-        logger.info("Saved %s", results / "07_dtw_signal.png")
-    else:
-        logger.warning(
-            "Even the two largest impostors are too small for the k=%d splice "
-            "demo (need a>=%d b>=%d, have a=%d b=%d). Skipping plot 07.",
-            BATCHES_PER_CHUNK, need_a, need_b,
-            len(batches_a), len(batches_b),
-        )
-
-    # ---- Step 9: TORAH ANALYSIS — push Genesis..Deuteronomy through the
-    # ---- model, compute JSD to every impostor profile, produce 5 plots.
-    logger.info("=" * 68)
-    logger.info("STEP 9 -- TORAH analysis (5 books vs 5 impostor profiles)")
+    logger.info("STEP 8 -- TORAH analysis (%d books vs %d impostor profiles)",
+                len(TARGET_BOOKS), len(profiles))
     logger.info("=" * 68)
 
     # Embed every batch of every Torah book
@@ -850,17 +665,19 @@ def main():
                     name, bincounts[idx], pct)
 
     # ---- Generate the Torah plots
+
+    # Target distribution matrix (X = Torah books, Y = impostors)
+    plot_confusion(
+        per_book_argmin, book_names, profile_names,
+        results / "05_confusion_matrix.png",
+    )
+    logger.info("Saved %s", results / "05_confusion_matrix.png")
+
     plot_torah_jsd_traces(
         full_jsd, book_boundaries, book_names, profile_names,
         results / "10_torah_jsd_traces.png",
     )
     logger.info("Saved %s", results / "10_torah_jsd_traces.png")
-
-    plot_torah_per_book_jsd_summary(
-        per_book_jsd, book_names, profile_names,
-        results / "11_torah_per_book_summary.png",
-    )
-    logger.info("Saved %s", results / "11_torah_per_book_summary.png")
 
     # Torah signal — one-vs-rest, target = ben_sira
     target_idx = profile_names.index("ben_sira") if "ben_sira" in profile_names else 0
@@ -873,10 +690,11 @@ def main():
                 results / "13_torah_signal.png",
                 profile_names[target_idx])
 
-    # ---- Step 10: 10-pair tournament (C(5,2) = 10 binary classifiers)
-    # ---- Shared backbone, pair-specific lightweight heads, JSD threshold
+    # ---- Step 9: pair tournament (C(n,2) binary classifiers)
     logger.info("=" * 68)
-    logger.info("STEP 10 -- 10-pair tournament (shared backbone, pair-specific heads)")
+    n_pairs = len(list(combinations(profile_names, 2)))
+    logger.info("STEP 9 -- %d-pair tournament (shared backbone, pair-specific heads)",
+                n_pairs)
     logger.info("=" * 68)
 
     PAIR_EPOCHS = 5
