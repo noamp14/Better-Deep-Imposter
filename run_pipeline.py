@@ -39,7 +39,7 @@ from utils import CHUNK_SIZE, MODEL_NAME, set_seed, setup_logging
 # ==========================
 # Tunable demo hyperparameters
 # ==========================
-EPOCHS = 7
+EPOCHS = 15
 TRAIN_BATCH_SIZE = 8
 LEARNING_RATE = 2e-5
 MAX_TRAIN_PAIRS = 250
