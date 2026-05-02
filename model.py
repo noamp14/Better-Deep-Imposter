@@ -35,7 +35,13 @@ class GaussianMsBERT(nn.Module):
 
     def __init__(self, model_name: str = MODEL_NAME):
         super().__init__()
-        self.bert = AutoModel.from_pretrained(model_name)
+        # Force eager (non-SDPA) attention so the model is compatible with all
+        # PyTorch versions. SDPA was introduced in PyTorch 2.0 and enabled by
+        # default in transformers >=4.36; its stricter mask format requirements
+        # break with our integer attention masks on some Colab environments.
+        self.bert = AutoModel.from_pretrained(
+            model_name, attn_implementation="eager"
+        )
         h = self.bert.config.hidden_size
         self.mean_head = nn.Linear(h, h)
         self.var_head = nn.Linear(h, h)
