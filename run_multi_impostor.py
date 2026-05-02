@@ -63,24 +63,51 @@ from utils import (
 # ==========================
 # Tunable hyperparameters
 # ==========================
-EPOCHS = 15               # rolled back from 3 — stable training budget
 TRAIN_BATCH_SIZE = 8
-LEARNING_RATE = 2e-5
 PAIRS_PER_AUTHOR = 100   # balanced: 100 pos + 100 neg per author => 1000 total
 SMOOTHING_WINDOW = 5     # moving-avg window for Signal Averaging
 DTW_WINDOW = 10          # Sakoe-Chiba radius for DTW warping band
 FREEZE_VAR_HEAD = False  # set True to ablate: does the variance head actually contribute?
 
+# --- Two-phase training schedule ---
+# Ablation confirmed that a trainable var_head hurts accuracy by ~19pp because
+# sigma^2 gradients compete with mu gradients in the shared BERT encoder,
+# collapsing the embedding geometry from 2D → 1D.
+#
+# Fix: Phase 1 freezes var_head so the encoder learns clean discriminative mu
+# geometry.  Phase 2 unfreezes var_head at a tiny learning rate so it can
+# calibrate uncertainty estimates without destroying the learned geometry.
+EPOCHS_PHASE1 = 15       # epochs with var_head frozen (learns mu geometry)
+EPOCHS_PHASE2 = 5        # epochs with var_head unfrozen at VAR_LR (refines sigma^2)
+LEARNING_RATE = 2e-5     # encoder + mu_head lr (both phases)
+VAR_HEAD_LR = 1e-6       # var_head lr in phase 2 only (100x smaller than encoder)
+
 
 # =========================
 # Plotting
 # =========================
-def plot_loss_curve(losses, n_impostors, out_path):
-    fig, ax = plt.subplots(figsize=(7, 4.5))
+def plot_loss_curve(losses, n_impostors, out_path, phase1_epochs=None):
+    """Plot training loss curve.
+
+    If phase1_epochs is given, draws a vertical dashed line at the phase
+    boundary and labels the two training phases.
+    """
+    fig, ax = plt.subplots(figsize=(8, 4.5))
     ax.plot(range(1, len(losses) + 1), losses, marker="o",
             color="#d62728", lw=2)
     ax.axhline(0, color="green", ls="--", lw=1.5, alpha=0.7, label="Target (0)")
-    ax.set_title(f"Balanced contrastive training ({n_impostors} impostors)")
+
+    if phase1_epochs is not None and phase1_epochs < len(losses):
+        ax.axvline(phase1_epochs + 0.5, color="#1f77b4", ls="--", lw=1.5,
+                   label="Phase boundary")
+        ymax = max(losses) * 1.05
+        ax.text(phase1_epochs * 0.5, ymax * 0.92,
+                "Phase 1\n(var frozen)", ha="center", color="#1f77b4", fontsize=9)
+        ax.text(phase1_epochs + (len(losses) - phase1_epochs) * 0.5 + 0.5,
+                ymax * 0.92,
+                "Phase 2\n(var fine-tune)", ha="center", color="#1f77b4", fontsize=9)
+
+    ax.set_title(f"Two-phase contrastive training ({n_impostors} impostors)")
     ax.set_xlabel("Epoch")
     ax.set_ylabel("JSD margin loss")
     ax.set_xticks(range(1, len(losses) + 1))
@@ -493,26 +520,38 @@ def main():
     logger.info("=" * 68)
     model = GaussianMsBERT().to(device)
 
-    if freeze_var:
-        # Ablation path: freeze the variance head entirely. It keeps its random
-        # initialization and no gradient updates it. If held-out accuracy is
-        # unchanged vs. the trainable variant, the variance head isn't
-        # contributing useful information — the model has collapsed to
-        # effectively point-vector behavior wrapped in JSD.
-        for p in model.var_head.parameters():
-            p.requires_grad = False
-        n_frozen = sum(p.numel() for p in model.var_head.parameters())
-        n_total = sum(p.numel() for p in model.parameters())
-        logger.info(
-            "ABLATION: var_head frozen at init — %d of %d params frozen (%.1f%%)",
-            n_frozen, n_total, 100 * n_frozen / n_total,
-        )
+    # Note: var_head freezing is handled inside Step 3 (two-phase training).
+    # When freeze_var=True (--freeze-var flag), Phase 2 is skipped entirely.
+    n_total = sum(p.numel() for p in model.parameters())
+    n_var   = sum(p.numel() for p in model.var_head.parameters())
+    logger.info("Model loaded: %d total params, %d in var_head", n_total, n_var)
 
-    # ---- Step 3: balanced contrastive training
+    # ---- Step 3: two-phase contrastive training
+    #
+    # Background: ablation showed that a fully trainable var_head hurts
+    # held-out accuracy by ~19pp.  Gradients flowing back through sigma^2
+    # compete with the mu gradients inside the shared BERT encoder, collapsing
+    # embedding geometry from 2D -> 1D.
+    #
+    # Phase 1 (EPOCHS_PHASE1 epochs): var_head frozen at random init.
+    #   The encoder is free to learn clean discriminative mu geometry.
+    #
+    # Phase 2 (EPOCHS_PHASE2 epochs): var_head unfrozen at VAR_HEAD_LR
+    #   (100x smaller than the encoder LR).  Sigma^2 can now calibrate
+    #   uncertainty without overwriting the geometry learned in phase 1.
+    #
+    # When --freeze-var is passed (pure ablation), we run only phase 1.
     logger.info("=" * 68)
-    logger.info("STEP 3 -- balanced contrastive training (%d pairs/author)",
-                PAIRS_PER_AUTHOR)
+    logger.info("STEP 3 -- two-phase contrastive training")
+    logger.info("  Phase 1: %d epochs, var_head FROZEN  (lr=%.2e)",
+                EPOCHS_PHASE1, LEARNING_RATE)
+    if not freeze_var:
+        logger.info("  Phase 2: %d epochs, var_head ACTIVE  (encoder lr=%.2e, var lr=%.2e)",
+                    EPOCHS_PHASE2, LEARNING_RATE, VAR_HEAD_LR)
+    else:
+        logger.info("  Phase 2: SKIPPED (--freeze-var / ablation mode)")
     logger.info("=" * 68)
+
     pad_id = tokenizer.pad_token_id or 0
     dataset = ChunkPairDataset(
         train_chunks, pad_id=pad_id, chunk_size=CHUNK_SIZE,
@@ -521,39 +560,69 @@ def main():
     logger.info("Total training pairs: %d (balanced across %d authors)",
                 len(dataset), len(train_chunks))
     loader = DataLoader(dataset, batch_size=TRAIN_BATCH_SIZE, shuffle=True)
+    criterion = JSDContrastiveLoss(margin=1.0)
+    epoch_losses = []
+
+    def _run_epochs(n_epochs, phase_label):
+        """Inner training loop — runs n_epochs epochs and appends losses."""
+        n_batches = len(loader)
+        for ep in range(1, n_epochs + 1):
+            model.train()
+            total = 0.0
+            for i, batch in enumerate(loader, 1):
+                optimizer.zero_grad()
+                mu1, var1 = model(
+                    batch["input_ids_1"].to(device),
+                    batch["attention_mask_1"].to(device),
+                )
+                mu2, var2 = model(
+                    batch["input_ids_2"].to(device),
+                    batch["attention_mask_2"].to(device),
+                )
+                loss = criterion(mu1, var1, mu2, var2, batch["label"].to(device))
+                loss.backward()
+                optimizer.step()
+                total += loss.item()
+                if i % 20 == 0:
+                    logger.info("  [%s] epoch %d  batch %d/%d  loss=%.4f",
+                                phase_label, ep, i, n_batches, loss.item())
+            avg = total / n_batches
+            epoch_losses.append(avg)
+            logger.info("[%s] Epoch %d/%d  avg loss = %.4f",
+                        phase_label, ep, n_epochs, avg)
+
+    # --- Phase 1: var_head frozen ---
+    for p in model.var_head.parameters():
+        p.requires_grad = False
+    n_frozen = sum(p.numel() for p in model.var_head.parameters())
+    logger.info("Phase 1: froze var_head (%d params)", n_frozen)
+
     optimizer = optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
         lr=LEARNING_RATE,
     )
-    criterion = JSDContrastiveLoss(margin=1.0)
+    _run_epochs(EPOCHS_PHASE1, "P1-var-frozen")
 
-    epoch_losses = []
-    n_batches = len(loader)
-    for ep in range(1, EPOCHS + 1):
-        model.train()
-        total = 0.0
-        for i, batch in enumerate(loader, 1):
-            optimizer.zero_grad()
-            mu1, var1 = model(
-                batch["input_ids_1"].to(device),
-                batch["attention_mask_1"].to(device),
-            )
-            mu2, var2 = model(
-                batch["input_ids_2"].to(device),
-                batch["attention_mask_2"].to(device),
-            )
-            loss = criterion(mu1, var1, mu2, var2, batch["label"].to(device))
-            loss.backward()
-            optimizer.step()
-            total += loss.item()
-            if i % 20 == 0:
-                logger.info("  epoch %d  batch %d/%d  loss=%.4f",
-                            ep, i, n_batches, loss.item())
-        avg = total / n_batches
-        epoch_losses.append(avg)
-        logger.info("Epoch %d/%d  avg loss = %.4f", ep, EPOCHS, avg)
+    # --- Phase 2: var_head unfrozen at tiny LR ---
+    if not freeze_var:
+        for p in model.var_head.parameters():
+            p.requires_grad = True
+        logger.info("Phase 2: unfroze var_head — adding param group lr=%.2e",
+                    VAR_HEAD_LR)
+        # Two param groups: existing encoder+mu_head params keep their LR;
+        # var_head gets a fresh group at the tiny VAR_HEAD_LR.
+        optimizer.add_param_group({
+            "params": list(model.var_head.parameters()),
+            "lr": VAR_HEAD_LR,
+        })
+        _run_epochs(EPOCHS_PHASE2, "P2-var-finetune")
+    else:
+        logger.info("Phase 2 skipped (freeze_var=True / ablation mode)")
 
-    plot_loss_curve(epoch_losses, len(train_chunks), results / "01_loss_curve.png")
+    phase1_boundary = EPOCHS_PHASE1 if not freeze_var else None
+    plot_loss_curve(epoch_losses, len(train_chunks),
+                    results / "01_loss_curve.png",
+                    phase1_epochs=phase1_boundary)
     logger.info("Saved %s", results / "01_loss_curve.png")
 
     # ---- Step 4: build per-author profiles from train chunks (no leakage)
