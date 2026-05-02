@@ -896,11 +896,14 @@ def main():
     per_book_min_jsd: Dict[str, np.ndarray] = {}
     book_lengths: List[int] = []
 
+    per_book_mus: Dict[str, np.ndarray] = {}   # saved for IF scoring in Step 8a
+
     logger.info("Embedding Torah batches and computing JSD...")
     for book in book_names:
         mus, vars_, n = embed_book_batches(
             book, tokenizer, model, device, CHUNK_SIZE, logger,
         )
+        per_book_mus[book] = mus.cpu().numpy()   # save mu-vectors (no re-embed needed)
         M = torah_jsd_matrix(mus, vars_, profiles)
         per_book_jsd[book] = M
         per_book_argmin[book] = M.argmin(axis=1)
@@ -923,26 +926,8 @@ def main():
     logger.info("STEP 8a -- Isolation Forest scoring of Torah batches")
     logger.info("=" * 68)
 
-    # Re-embed Torah batches to collect mu-vectors in numpy (needed for IF)
-    # We reuse the profiles' PCA space to keep things consistent.
-    all_torah_mus_list: List[np.ndarray] = []
-    model.eval()
-    with torch.no_grad():
-        for book in book_names:
-            path = f"corpora/{book}.txt"
-            from data import load_corpus
-            text = load_corpus(path)
-            tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
-            pad_id_ = tokenizer.pad_token_id or 0
-            n_full = len(tokens) // CHUNK_SIZE
-            for ci in range(n_full):
-                chunk = tokens[ci * CHUNK_SIZE: (ci + 1) * CHUNK_SIZE]
-                ids  = torch.tensor([chunk], dtype=torch.long).to(device)
-                mask = torch.ones_like(ids)
-                mu_t, _ = model(ids, mask)
-                all_torah_mus_list.append(mu_t.cpu().numpy()[0])
-
-    torah_mus_np = np.vstack(all_torah_mus_list)   # (n_batches, hidden)
+    # Reuse mu-vectors already computed during Step 8 embedding — no re-embed needed.
+    torah_mus_np = np.vstack([per_book_mus[b] for b in book_names])  # (n_batches, hidden)
     if_scores = iso_forest.decision_function(torah_mus_np)
     if_labels = iso_forest.predict(torah_mus_np)    # +1 = normal, -1 = anomaly
 
