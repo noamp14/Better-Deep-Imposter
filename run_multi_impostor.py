@@ -144,41 +144,121 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
     plt.close(fig)
 
 
-def plot_confusion(per_book_argmin, book_names, profile_names, out_path):
+def compute_ood_threshold(
+    test_chunks: Dict[str, List[List[int]]],
+    profiles: list,
+    model,
+    tokenizer,
+    device,
+    chunk_size: int,
+    percentile: float = 95,
+) -> float:
+    """Calibrate a global JSD OOD threshold from in-distribution test chunks.
+
+    For each impostor test chunk we embed it and compute its minimum JSD to
+    all 10 profiles.  The threshold is the `percentile`-th percentile of those
+    min-JSD values.  Torah batches whose min-JSD exceeds this threshold are
+    considered out-of-distribution (OOD) and labelled 'unattributed' in the
+    confusion matrix instead of being forced to the nearest impostor.
+
+    Using the 95th percentile means at most 5% of in-distribution chunks are
+    falsely rejected — a conservative operating point.
+    """
+    from distances import batch_jsd_to_profiles   # local import to avoid circular
+    import torch
+
+    min_jsds: List[float] = []
+    model.eval()
+    with torch.no_grad():
+        for name, chunks in test_chunks.items():
+            for chunk in chunks:
+                ids = torch.tensor([chunk], dtype=torch.long).to(device)
+                mask = (ids != tokenizer.pad_token_id).long()
+                mu, var = model(ids, mask)
+                mu_np  = mu.cpu().numpy()
+                var_np = var.cpu().numpy()
+                jsds = np.array([
+                    float(batch_jsd_to_profiles(mu_np, var_np, [p]))
+                    if hasattr(p, "mu") else
+                    _chunk_min_jsd(mu_np, var_np, p)
+                    for p in profiles
+                ])
+                min_jsds.append(float(jsds.min()))
+
+    threshold = float(np.percentile(min_jsds, percentile))
+    return threshold
+
+
+def _chunk_min_jsd(mu_np: np.ndarray, var_np: np.ndarray, profile) -> float:
+    """Minimum JSD from a single batch embedding to an AuthorProfile."""
+    from distances import jsd_gaussian
+    return float(min(
+        jsd_gaussian(mu_np[0], var_np[0], profile.mu[i], profile.var[i])
+        for i in range(len(profile.mu))
+    ))
+
+
+def plot_confusion(per_book_argmin, book_names, profile_names, out_path,
+                   per_book_min_jsd=None, ood_threshold=None):
     """Torah target distribution matrix.
 
-    X-axis = Torah books (targets), Y-axis = impostors.
+    X-axis = Torah books (targets), Y-axis = impostors + OOD row.
     Each cell shows how many batches of that Torah book were classified
-    as that impostor. Column-normalised so each book sums to 100%.
+    as that impostor (or flagged OOD). Column-normalised per book.
+
+    If per_book_min_jsd and ood_threshold are provided, batches whose
+    min-JSD exceeds the threshold are counted in an extra 'OOD/unattrib.'
+    row at the bottom of the matrix instead of being assigned to the
+    nearest impostor.
     """
     n_books = len(book_names)
     n_imp = len(profile_names)
-    matrix = np.zeros((n_imp, n_books), dtype=int)
+    # +1 row for OOD bucket when threshold is provided
+    n_rows = n_imp + 1 if ood_threshold is not None else n_imp
+    row_labels = list(profile_names) + (["OOD / unattrib."] if ood_threshold is not None else [])
+
+    matrix = np.zeros((n_rows, n_books), dtype=int)
 
     for j, book in enumerate(book_names):
         argmin = per_book_argmin[book]
-        for idx in argmin:
-            if idx < n_imp:
-                matrix[idx, j] += 1
+        min_jsds = per_book_min_jsd[book] if per_book_min_jsd is not None else None
+        for b_idx, imp_idx in enumerate(argmin):
+            if ood_threshold is not None and min_jsds is not None:
+                if min_jsds[b_idx] > ood_threshold:
+                    matrix[n_imp, j] += 1   # OOD bucket
+                    continue
+            if imp_idx < n_imp:
+                matrix[imp_idx, j] += 1
 
     # Column-normalise (per book)
     col_sums = matrix.sum(axis=0, keepdims=True)
     matrix_norm = np.where(col_sums > 0, matrix / col_sums, 0)
 
-    fig, ax = plt.subplots(figsize=(max(9, n_books * 1.5), max(7, n_imp * 0.6)))
-    im = ax.imshow(matrix_norm, cmap="Blues", vmin=0, vmax=1, aspect="auto")
+    fig, ax = plt.subplots(figsize=(max(9, n_books * 1.5), max(7, n_rows * 0.65)))
+    cmap = plt.cm.Blues.copy()
+    im = ax.imshow(matrix_norm, cmap=cmap, vmin=0, vmax=1, aspect="auto")
+
     ax.set_xticks(range(n_books))
-    ax.set_yticks(range(n_imp))
+    ax.set_yticks(range(n_rows))
     ax.set_xticklabels(book_names, rotation=35, ha="right")
-    ax.set_yticklabels(profile_names)
+    ax.set_yticklabels(row_labels)
     ax.set_xlabel("Target (Torah book)")
     ax.set_ylabel("Impostor (closest profile)")
-    for i in range(n_imp):
+
+    # Draw a separator line above the OOD row
+    if ood_threshold is not None:
+        ax.axhline(n_imp - 0.5, color="orange", lw=2, ls="--")
+
+    for i in range(n_rows):
         for j in range(n_books):
             color = "white" if matrix_norm[i, j] > 0.5 else "black"
             ax.text(j, i, f"{matrix[i,j]}\n({matrix_norm[i,j]*100:.0f}%)",
-                    ha="center", va="center", color=color, fontsize=8)
-    ax.set_title("Torah target distribution by impostor (column-normalised per book)")
+                    ha="center", va="center", color=color, fontsize=7)
+
+    title = "Torah target distribution by impostor (column-normalised per book)"
+    if ood_threshold is not None:
+        title += f"\n[OOD threshold = {ood_threshold:.4f} — orange dashed line]"
+    ax.set_title(title)
     fig.colorbar(im, ax=ax, shrink=0.8, label="Fraction of book's batches")
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
@@ -708,6 +788,7 @@ def main():
     book_names = [spec.filename for spec in TARGET_BOOKS]
     per_book_jsd: Dict[str, np.ndarray] = {}
     per_book_argmin: Dict[str, np.ndarray] = {}
+    per_book_min_jsd: Dict[str, np.ndarray] = {}
     book_lengths: List[int] = []
 
     logger.info("Embedding Torah batches and computing JSD...")
@@ -718,6 +799,7 @@ def main():
         M = torah_jsd_matrix(mus, vars_, profiles)
         per_book_jsd[book] = M
         per_book_argmin[book] = M.argmin(axis=1)
+        per_book_min_jsd[book] = M.min(axis=1)   # per-batch min JSD for OOD
         book_lengths.append(n)
 
     total_batches = sum(book_lengths)
@@ -726,6 +808,47 @@ def main():
         book_boundaries.append(book_boundaries[-1] + ln)
     full_jsd = np.vstack([per_book_jsd[b] for b in book_names])
     logger.info("Total Torah batches: %d", total_batches)
+
+    # ---- OOD threshold calibration
+    # Calibrate from impostor TEST chunks (what "in-distribution" looks like).
+    # Torah batches whose min-JSD exceeds the 95th-pct in-distribution value
+    # are labelled "unattributed" in the confusion matrix.
+    logger.info("=" * 68)
+    logger.info("STEP 8b -- calibrating OOD threshold from impostor test chunks")
+    logger.info("=" * 68)
+    impostor_test_min_jsds: List[float] = []
+    model.eval()
+    import torch as _torch
+    with _torch.no_grad():
+        for spec in IMPOSTOR_BOOKS:
+            for chunk_toks in test_chunks[spec.filename]:
+                pad_id_ = tokenizer.pad_token_id or 0
+                ids = _torch.tensor([chunk_toks + [pad_id_] * (CHUNK_SIZE - len(chunk_toks))],
+                                    dtype=_torch.long).to(device)
+                mask = (ids != pad_id_).long()
+                mu_t, var_t = model(ids, mask)
+                mu_np = mu_t.cpu().numpy()
+                var_np = var_t.cpu().numpy()
+                # JSD to each profile centroid (using profile mean vectors)
+                jsds = np.array([
+                    float(np.mean([
+                        float(jsd_gaussian(mu_np[0], var_np[0],
+                                           profiles[pi].chunk_mus[ci].numpy(),
+                                           profiles[pi].chunk_vars[ci].numpy()))
+                        for ci in range(len(profiles[pi].chunk_mus))
+                    ]))
+                    for pi in range(len(profiles))
+                ])
+                impostor_test_min_jsds.append(float(jsds.min()))
+
+    ood_threshold = float(np.percentile(impostor_test_min_jsds, 95))
+    logger.info("OOD threshold (95th pctl of in-distribution min-JSD): %.5f", ood_threshold)
+
+    # Count OOD Torah batches
+    all_min_jsd = np.concatenate([per_book_min_jsd[b] for b in book_names])
+    n_ood_torah = int((all_min_jsd > ood_threshold).sum())
+    logger.info("Torah batches marked OOD: %d / %d (%.1f%%)",
+                n_ood_torah, total_batches, 100 * n_ood_torah / total_batches)
 
     # Quick log summary: which impostor each book leans toward on average
     logger.info("Mean JSD per book (lower = more similar):")
@@ -738,21 +861,26 @@ def main():
         )
         logger.info("  %-12s %s", book, ranked_str)
 
-    # Distribution of nearest-impostor across the whole Torah
+    # Distribution of nearest-impostor across the whole Torah (excl. OOD)
     all_argmin = full_jsd.argmin(axis=1)
-    bincounts = np.bincount(all_argmin, minlength=len(profile_names))
-    logger.info("Nearest-impostor distribution across all Torah batches:")
+    in_dist_mask = all_min_jsd <= ood_threshold
+    bincounts = np.bincount(all_argmin[in_dist_mask],
+                            minlength=len(profile_names))
+    logger.info("Nearest-impostor distribution (in-distribution Torah batches only):")
+    n_in_dist = int(in_dist_mask.sum())
     for idx, name in enumerate(profile_names):
-        pct = 100 * bincounts[idx] / total_batches
+        pct = 100 * bincounts[idx] / n_in_dist if n_in_dist > 0 else 0.0
         logger.info("  %-20s %5d batches (%5.2f%%)",
                     name, bincounts[idx], pct)
 
     # ---- Generate the Torah plots
 
-    # Target distribution matrix (X = Torah books, Y = impostors)
+    # Target distribution matrix with OOD row
     plot_confusion(
         per_book_argmin, book_names, profile_names,
         results / "05_confusion_matrix.png",
+        per_book_min_jsd=per_book_min_jsd,
+        ood_threshold=ood_threshold,
     )
     logger.info("Saved %s", results / "05_confusion_matrix.png")
 
