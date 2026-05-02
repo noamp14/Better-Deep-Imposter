@@ -115,8 +115,16 @@ def build_profile(
     )
 
     mu_profile = chunk_mus.mean(dim=0)
-    # aleatoric (mean of per-chunk variances) + cross-chunk spread
-    var_profile = chunk_vars.mean(dim=0) + chunk_mus.var(dim=0, unbiased=False)
+    # aleatoric (mean of per-chunk variances) + cross-chunk spread (style spread).
+    # clamp(min=1e-4): if all chunks of a corpus land in a tight cluster
+    # (style-spread ≈ 0, e.g. Tosefta's formulaic legal register), the
+    # profile var collapses to near-zero → near-delta Gaussian → JSD with any
+    # Torah batch that also has small per-batch var drops to near zero (KL
+    # between two near-delta functions is dominated by the var ratio, not mu
+    # distance). The floor prevents this numerical collapse while preserving
+    # the law-of-total-variance semantics for stylistically rich corpora.
+    style_spread = chunk_mus.var(dim=0, unbiased=False).clamp(min=1e-4)
+    var_profile = chunk_vars.mean(dim=0) + style_spread
 
     logger.info(
         "Profile %-12s | %3d chunks | aleatoric mean %.3e | style-spread mean %.3e",

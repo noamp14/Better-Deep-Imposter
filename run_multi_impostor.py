@@ -438,6 +438,347 @@ def embed_book_batches(
     return torch.stack(mus), torch.stack(vars_), len(batches)
 
 
+def diagnose_exodus_spike(
+    per_book_jsd: dict,
+    profile_names: list,
+    tokenizer,
+    book_name: str = "exodus",
+    chunk_size: int = 50,
+) -> dict:
+    """Report JSD spike and near-zero batches for one Torah book.
+
+    Cross-references each batch's JSD score with its decoded Hebrew text so
+    stylistic shifts (e.g. the Song of the Sea in Exodus 15) can be confirmed
+    or ruled out as the source of an anomalous signal.
+
+    Spike batches   = JSD > 90th percentile for a given impostor.
+    Near-zero batches = JSD < 10th percentile.
+
+    The Song of the Sea is flagged by estimating token position: Exodus has
+    ~40 chapters, so chapter 15 starts at token index (14/40)*total_tokens.
+
+    Returns a dict with keys ``spike_batches``, ``low_batches``,
+    ``song_of_sea_range``, and (if pandas is available) ``spike_df`` /
+    ``low_df``.
+    """
+    from preprocessing import chunk_tokens
+
+    text = load_corpus(f"corpora/{book_name}.txt")
+    token_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+    batches = chunk_tokens(token_ids, chunk_size)
+    n_batches = len(batches)
+
+    if book_name not in per_book_jsd:
+        raise KeyError(
+            f"'{book_name}' not found in per_book_jsd. "
+            f"Available: {list(per_book_jsd.keys())}"
+        )
+    jsd_matrix = per_book_jsd[book_name]
+    if jsd_matrix.shape[0] != n_batches:
+        raise ValueError(
+            f"JSD matrix has {jsd_matrix.shape[0]} rows but corpus produced "
+            f"{n_batches} batches at chunk_size={chunk_size}."
+        )
+
+    total_tokens = n_batches * chunk_size
+    tokens_per_chapter = total_tokens / 40.0          # Exodus = 40 chapters
+    song_token_lo = int(14 * tokens_per_chapter)      # chapter 15 starts here
+    song_token_hi = int(15 * tokens_per_chapter)
+    song_batch_lo = song_token_lo // chunk_size
+    song_batch_hi = min(song_token_hi // chunk_size + 1, n_batches - 1)
+
+    print(f"\n{'='*72}")
+    print(f"EXODUS JSD DIAGNOSTIC  —  {n_batches} batches, {len(profile_names)} impostors")
+    print(f"Song of the Sea (Exodus 15) est: batches {song_batch_lo}–{song_batch_hi} "
+          f"(tokens {song_token_lo}–{song_token_hi})")
+    print(f"{'='*72}\n")
+
+    spike_batches: list = []
+    low_batches: list = []
+
+    def est_chapter(bidx: int) -> float:
+        return bidx * chunk_size / tokens_per_chapter + 1.0
+
+    def in_song(bidx: int) -> bool:
+        return song_batch_lo <= bidx <= song_batch_hi
+
+    for imp_idx, imp_name in enumerate(profile_names):
+        col = jsd_matrix[:, imp_idx]
+        p90 = float(np.percentile(col, 90))
+        p10 = float(np.percentile(col, 10))
+        p50 = float(np.percentile(col, 50))
+
+        spike_idxs = np.where(col > p90)[0]
+        low_idxs   = np.where(col < p10)[0]
+
+        print(f"--- {imp_name} ---")
+        print(f"    JSD: min={col.min():.5f}  p10={p10:.5f}  "
+              f"median={p50:.5f}  p90={p90:.5f}  max={col.max():.5f}")
+
+        print(f"  SPIKES (>{p90:.5f})  [{len(spike_idxs)} batches]")
+        for bidx in spike_idxs:
+            decoded = tokenizer.decode(batches[bidx], skip_special_tokens=True)
+            preview = decoded[:80].replace("\n", " ")
+            ch = est_chapter(bidx)
+            flag = " [SONG OF THE SEA?]" if in_song(bidx) else ""
+            print(f"    batch {bidx:4d}  ~ch{ch:.1f}  JSD={col[bidx]:.5f}{flag}")
+            print(f"          {preview!r}")
+            spike_batches.append({
+                "impostor": imp_name, "batch_idx": int(bidx),
+                "jsd": float(col[bidx]), "est_chapter": ch,
+                "in_song_of_sea": in_song(bidx), "text_preview": preview,
+            })
+
+        print(f"  LOW (<{p10:.5f})  [{len(low_idxs)} batches]")
+        for bidx in low_idxs:
+            decoded = tokenizer.decode(batches[bidx], skip_special_tokens=True)
+            preview = decoded[:80].replace("\n", " ")
+            ch = est_chapter(bidx)
+            flag = " [SONG OF THE SEA?]" if in_song(bidx) else ""
+            print(f"    batch {bidx:4d}  ~ch{ch:.1f}  JSD={col[bidx]:.5f}{flag}")
+            print(f"          {preview!r}")
+            low_batches.append({
+                "impostor": imp_name, "batch_idx": int(bidx),
+                "jsd": float(col[bidx]), "est_chapter": ch,
+                "in_song_of_sea": in_song(bidx), "text_preview": preview,
+            })
+        print()
+
+    # Song-of-the-Sea focused summary
+    print(f"\n{'='*72}")
+    print(f"SONG OF THE SEA FOCUS  (batches {song_batch_lo}–{song_batch_hi})")
+    print(f"{'='*72}")
+    song_jsds = jsd_matrix[song_batch_lo:song_batch_hi + 1, :]
+    if song_jsds.shape[0] > 0:
+        full_means = jsd_matrix.mean(axis=0)
+        print(f"  {'Impostor':<28} {'Mean JSD':>10}  {'delta vs book mean':>20}")
+        for i, imp_name in enumerate(profile_names):
+            smean = float(song_jsds[:, i].mean())
+            delta = smean - float(full_means[i])
+            label = "HIGHER (spike)" if delta > 0 else "lower"
+            print(f"  {imp_name:<28} {smean:>10.5f}  delta={delta:+.5f} ({label})")
+
+    result: dict = {
+        "spike_batches": spike_batches,
+        "low_batches": low_batches,
+        "song_of_sea_range": (song_batch_lo, song_batch_hi),
+    }
+    try:
+        import pandas as pd
+        result["spike_df"] = pd.DataFrame(spike_batches)
+        result["low_df"]   = pd.DataFrame(low_batches)
+    except ImportError:
+        pass
+    return result
+
+
+def run_pair_tournament(
+    model,
+    tokenizer,
+    device,
+    profiles,
+    book_names: List[str],
+    book_boundaries: List[int],
+    results_dir: Path,
+    logger,
+    impostor_cls_train: Dict[str, "torch.Tensor"],
+    torah_cls_by_book: Dict[str, "torch.Tensor"],
+) -> np.ndarray:
+    """Step 11 — vote aggregation across all C(n,2) impostor pairs.
+
+    For each of the C(n,2)=45 impostor pairs (A, B):
+      1. Reuses the PairHead training loop already in Step 9 (same hyperparams).
+      2. Builds pair-specific (mu, var) profiles from impostor train CLS vectors.
+      3. Scores every Torah batch through the pair head; the impostor with
+         lower JSD wins that batch's vote.
+      4. Groups batch votes into k=BATCHES_PER_CHUNK chunks.
+
+    After all 45 pairs the per-chunk vote counts are tallied and written to:
+      results/tournament/11a_tournament_heatmap.png — books × impostors
+      results/tournament/11b_votes_{book}.png       — stacked bar per book
+      results/tournament/11c_vote_matrix.json       — raw data
+
+    Returns
+    -------
+    vote_matrix : np.ndarray shape (n_chunks, n_impostors)
+        Raw batch-vote counts per chunk per impostor, summed over all pairs.
+    """
+    profile_names = [p.name for p in profiles]
+    n_impostors = len(profile_names)
+    name_to_idx = {n: i for i, n in enumerate(profile_names)}
+
+    full_torah_cls = torch.cat([torah_cls_by_book[b] for b in book_names])
+    n_total_batches = full_torah_cls.shape[0]
+    n_total_chunks  = n_total_batches // BATCHES_PER_CHUNK
+
+    vote_matrix = np.zeros((n_total_chunks, n_impostors), dtype=np.float32)
+    pair_list = list(combinations(profile_names, 2))
+    tournament_dir = results_dir / "tournament"
+    tournament_dir.mkdir(exist_ok=True)
+
+    logger.info("Training %d pair heads for vote aggregation...", len(pair_list))
+
+    import random as _rng_mod
+    criterion = JSDContrastiveLoss(margin=1.0)
+
+    for pair_idx, (name_a, name_b) in enumerate(pair_list):
+        idx_a, idx_b = name_to_idx[name_a], name_to_idx[name_b]
+        cls_a = impostor_cls_train[name_a]
+        cls_b = impostor_cls_train[name_b]
+        rng = _rng_mod.Random(42 + pair_idx)
+
+        # ---- Train PairHead (same loop as Step 9) ----
+        ph = PairHead(hidden_size=768).to(device)
+        ph_opt = optim.Adam(ph.parameters(), lr=PAIR_LR)
+        ph.train()
+        for ep in range(1, PAIR_EPOCHS + 1):
+            for _ in range(PAIR_PAIRS_PER_AUTH):
+                i1, i2 = rng.sample(range(len(cls_a)), 2)
+                mu1, v1 = ph(cls_a[i1].unsqueeze(0).to(device))
+                mu2, v2 = ph(cls_a[i2].unsqueeze(0).to(device))
+                lp = criterion(mu1, v1, mu2, v2, torch.tensor([1.0], device=device))
+                j1, j2 = rng.sample(range(max(len(cls_b), 2)), min(2, len(cls_b)))
+                mu1, v1 = ph(cls_b[j1 % len(cls_b)].unsqueeze(0).to(device))
+                mu2, v2 = ph(cls_b[j2 % len(cls_b)].unsqueeze(0).to(device))
+                lp2 = criterion(mu1, v1, mu2, v2, torch.tensor([1.0], device=device))
+                ia, ib = rng.randrange(len(cls_a)), rng.randrange(len(cls_b))
+                mu1, v1 = ph(cls_a[ia].unsqueeze(0).to(device))
+                mu2, v2 = ph(cls_b[ib].unsqueeze(0).to(device))
+                ln = criterion(mu1, v1, mu2, v2, torch.tensor([0.0], device=device))
+                ph_opt.zero_grad()
+                ((lp + lp2 + ln) / 3.0).backward()
+                ph_opt.step()
+
+        # ---- Pair-specific profiles from train CLS ----
+        ph.eval()
+        with torch.no_grad():
+            mua, va = ph(cls_a.to(device))
+            mub, vb = ph(cls_b.to(device))
+            prof_mu_a  = mua.mean(0).cpu()
+            prof_var_a = (va.mean(0) + mua.var(0)).cpu()
+            prof_mu_b  = mub.mean(0).cpu()
+            prof_var_b = (vb.mean(0) + mub.var(0)).cpu()
+
+        # ---- Score all Torah batches ----
+        with torch.no_grad():
+            t_mu, t_var = ph(full_torah_cls.to(device))
+            t_mu  = t_mu.cpu()
+            t_var = t_var.cpu()
+
+        N = t_mu.shape[0]
+        jsd_a = jsd_gaussian(
+            t_mu, t_var,
+            prof_mu_a.unsqueeze(0).expand(N, -1),
+            prof_var_a.unsqueeze(0).expand(N, -1),
+        ).numpy()
+        jsd_b = jsd_gaussian(
+            t_mu, t_var,
+            prof_mu_b.unsqueeze(0).expand(N, -1),
+            prof_var_b.unsqueeze(0).expand(N, -1),
+        ).numpy()
+
+        votes_a = (jsd_a <= jsd_b).astype(np.float32)
+        votes_b = 1.0 - votes_a
+
+        for ci in range(n_total_chunks):
+            lo = ci * BATCHES_PER_CHUNK
+            hi = lo + BATCHES_PER_CHUNK
+            vote_matrix[ci, idx_a] += float(votes_a[lo:hi].sum())
+            vote_matrix[ci, idx_b] += float(votes_b[lo:hi].sum())
+
+        if (pair_idx + 1) % 10 == 0 or pair_idx == len(pair_list) - 1:
+            logger.info("  Pair %d/%d done (%s vs %s)  A-wins=%.1f%%",
+                        pair_idx + 1, len(pair_list), name_a, name_b,
+                        100 * float(votes_a.mean()))
+
+    # ---- Normalize to vote share ----
+    votes_per_chunk = len(pair_list) * BATCHES_PER_CHUNK
+    vote_share = vote_matrix / votes_per_chunk   # (n_chunks, n_impostors), row ≈ 1
+
+    chunk_winner = vote_matrix.argmax(axis=1)
+    logger.info("Tournament done. Plurality winner breakdown:")
+    for i, name in enumerate(profile_names):
+        n_wins = int((chunk_winner == i).sum())
+        logger.info("  %-28s %d chunks (%.1f%%)",
+                    name, n_wins, 100 * n_wins / max(n_total_chunks, 1))
+
+    # ---- Book-level average vote share ----
+    chunk_bounds = [b // BATCHES_PER_CHUNK for b in book_boundaries]
+    book_vote_matrix = np.array([
+        vote_share[chunk_bounds[bi]:chunk_bounds[bi + 1], :].mean(axis=0)
+        for bi in range(len(book_names))
+    ])   # (n_books, n_impostors)
+
+    # Plot 1: heatmap
+    fig, ax = plt.subplots(figsize=(max(10, n_impostors * 0.9), max(4, len(book_names))))
+    im = ax.imshow(book_vote_matrix, cmap="YlOrRd", vmin=0, aspect="auto")
+    ax.set_xticks(range(n_impostors))
+    ax.set_yticks(range(len(book_names)))
+    ax.set_xticklabels(profile_names, rotation=40, ha="right", fontsize=9)
+    ax.set_yticklabels(book_names)
+    ax.set_xlabel("Impostor")
+    ax.set_ylabel("Torah book")
+    ax.set_title(
+        "Pair Tournament — average vote share per book × impostor\n"
+        "(higher = impostor wins more pair-batch votes for that Torah book)"
+    )
+    for bi in range(len(book_names)):
+        for ii in range(n_impostors):
+            v = book_vote_matrix[bi, ii]
+            ax.text(ii, bi, f"{v:.3f}", ha="center", va="center",
+                    color="white" if v > 0.12 else "black", fontsize=7)
+    fig.colorbar(im, ax=ax, shrink=0.8, label="Avg vote share")
+    fig.tight_layout()
+    path = tournament_dir / "11a_tournament_heatmap.png"
+    fig.savefig(path, dpi=120); plt.close(fig)
+    logger.info("Saved %s", path)
+
+    # Plot 2: stacked bar per Torah book
+    colors = plt.cm.tab10(np.linspace(0, 1, n_impostors))
+    for bi, bname in enumerate(book_names):
+        lo_c, hi_c = chunk_bounds[bi], chunk_bounds[bi + 1]
+        if hi_c <= lo_c:
+            continue
+        bk = vote_share[lo_c:hi_c, :]
+        x  = np.arange(bk.shape[0])
+        fig, ax = plt.subplots(figsize=(max(10, bk.shape[0] * 0.25 + 2), 4.5))
+        bottom = np.zeros(bk.shape[0])
+        for ii, imp in enumerate(profile_names):
+            ax.bar(x, bk[:, ii], bottom=bottom, color=colors[ii],
+                   label=imp, width=1.0)
+            bottom += bk[:, ii]
+        ax.set_xlim(-0.5, bk.shape[0] - 0.5)
+        ax.set_ylim(0, 1.05)
+        ax.set_xlabel("Chunk index"); ax.set_ylabel("Vote share")
+        ax.set_title(f"Pair Tournament vote distribution — {bname}")
+        ax.legend(loc="upper right", fontsize=7, ncol=2)
+        ax.grid(axis="y", alpha=0.3, ls="--")
+        fig.tight_layout()
+        path = tournament_dir / f"11b_votes_{bname}.png"
+        fig.savefig(path, dpi=120); plt.close(fig)
+        logger.info("Saved %s", path)
+
+    # JSON summary
+    import json as _jj
+    payload = {
+        "profile_names": profile_names,
+        "book_names": book_names,
+        "n_chunks": int(n_total_chunks),
+        "votes_per_chunk_total": int(votes_per_chunk),
+        "book_avg_vote_share": {
+            bname: {profile_names[ii]: round(float(book_vote_matrix[bi, ii]), 5)
+                    for ii in range(n_impostors)}
+            for bi, bname in enumerate(book_names)
+        },
+        "chunk_plurality_winner": [profile_names[i] for i in chunk_winner],
+    }
+    path = tournament_dir / "11c_vote_matrix.json"
+    path.write_text(_jj.dumps(payload, indent=2))
+    logger.info("Saved %s", path)
+    logger.info("All tournament outputs in %s/", tournament_dir)
+    return vote_matrix
+
+
 def torah_jsd_matrix(book_mus, book_vars, profiles):
     """Build (n_batches x n_profiles) JSD matrix for a single book."""
     n = book_mus.shape[0]
@@ -1079,6 +1420,16 @@ def main():
                 results / "13_torah_signal.png",
                 profile_names[target_idx])
 
+    # ---- Step 8c: Exodus spike diagnostic
+    if "exodus" in book_names:
+        logger.info("=" * 68)
+        logger.info("STEP 8c -- Exodus JSD spike diagnostic (Song of the Sea check)")
+        logger.info("=" * 68)
+        diagnose_exodus_spike(
+            per_book_jsd, profile_names, tokenizer,
+            book_name="exodus", chunk_size=CHUNK_SIZE,
+        )
+
     # ---- Step 9: pair tournament (C(n,2) binary classifiers)
     logger.info("=" * 68)
     n_pairs = len(list(combinations(profile_names, 2)))
@@ -1281,6 +1632,24 @@ def main():
                     pair_idx + 1, name_a, name_b)
 
     logger.info("All 10 pair plots saved in %s/", pair_results_dir)
+
+    # ---- Step 11: Pair Tournament vote aggregation
+    logger.info("=" * 68)
+    logger.info("STEP 11 -- Pair Tournament vote aggregation across all %d pairs",
+                len(pair_list))
+    logger.info("=" * 68)
+    run_pair_tournament(
+        model=model,
+        tokenizer=tokenizer,
+        device=device,
+        profiles=profiles,
+        book_names=book_names,
+        book_boundaries=book_boundaries,
+        results_dir=results,
+        logger=logger,
+        impostor_cls_train=impostor_cls_train,
+        torah_cls_by_book=torah_cls_by_book,
+    )
 
     # ---- Summary
     logger.info("=" * 68)
