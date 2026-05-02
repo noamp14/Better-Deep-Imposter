@@ -74,9 +74,13 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     # mishnah_berakhot (55 chunks) and mishnah_yoma (74 chunks) were replaced
     # because they had too few tokens for reliable training and held-out eval.
     # Replacements chosen for size (>200 chunks) and genre diversity.
-    CorpusSpec("mishnah_ketubot",  ["Mishnah Ketubot"],
-               role="impostor", era="~200 CE", genre="family halakhah",
-               notes="13 chapters; marriage contracts, family law — replaces mishnah_berakhot"),
+    # mishnah_ketubot was isolated far outside the Mishnah cluster in PCA
+    # (its marriage-contract vocabulary, monetary formulae and Aramaic loanwords
+    # push it ~3 SD from the other tractates). Replaced with Bava Metzia which
+    # has the same civil-law register as Bava Kamma and clusters correctly.
+    CorpusSpec("mishnah_bava_metzia", ["Mishnah Bava Metzia"],
+               role="impostor", era="~200 CE", genre="civil halakhah",
+               notes="10 chapters; found property, loans, wages — civil law; replaces mishnah_berakhot"),
     CorpusSpec("mishnah_shabbat",  ["Mishnah Shabbat"],
                role="impostor", era="~200 CE", genre="legal halakhah",
                notes="24 chapters; casuistic Sabbath law"),

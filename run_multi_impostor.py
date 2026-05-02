@@ -818,28 +818,32 @@ def main():
     logger.info("=" * 68)
     impostor_test_min_jsds: List[float] = []
     model.eval()
-    import torch as _torch
-    with _torch.no_grad():
+    with torch.no_grad():
         for spec in IMPOSTOR_BOOKS:
             for chunk_toks in test_chunks[spec.filename]:
                 pad_id_ = tokenizer.pad_token_id or 0
-                ids = _torch.tensor([chunk_toks + [pad_id_] * (CHUNK_SIZE - len(chunk_toks))],
-                                    dtype=_torch.long).to(device)
+                # Pad chunk to CHUNK_SIZE and move to device
+                padded = chunk_toks + [pad_id_] * (CHUNK_SIZE - len(chunk_toks))
+                ids  = torch.tensor([padded], dtype=torch.long).to(device)
                 mask = (ids != pad_id_).long()
-                mu_t, var_t = model(ids, mask)
-                mu_np = mu_t.cpu().numpy()
-                var_np = var_t.cpu().numpy()
-                # JSD to each profile centroid (using profile mean vectors)
-                jsds = np.array([
-                    float(np.mean([
-                        float(jsd_gaussian(mu_np[0], var_np[0],
-                                           profiles[pi].chunk_mus[ci].numpy(),
-                                           profiles[pi].chunk_vars[ci].numpy()))
-                        for ci in range(len(profiles[pi].chunk_mus))
-                    ]))
-                    for pi in range(len(profiles))
-                ])
-                impostor_test_min_jsds.append(float(jsds.min()))
+                mu_t, var_t = model(ids, mask)   # (1, hidden) tensors on device
+                # Compute mean JSD from this chunk to every profile centroid.
+                # Keep everything as tensors — jsd_gaussian expects tensors.
+                chunk_min_jsd = float("inf")
+                for pi in range(len(profiles)):
+                    p_mus  = profiles[pi].chunk_mus.to(device)   # (n_chunks, H)
+                    p_vars = profiles[pi].chunk_vars.to(device)
+                    # JSD from this single chunk to each of the profile's chunks
+                    jsds_to_profile = jsd_gaussian(
+                        mu_t.expand(len(p_mus), -1),   # (n_chunks, H)
+                        var_t.expand(len(p_vars), -1),
+                        p_mus,
+                        p_vars,
+                    )                                   # (n_chunks,) tensor
+                    mean_jsd = float(jsds_to_profile.mean())
+                    if mean_jsd < chunk_min_jsd:
+                        chunk_min_jsd = mean_jsd
+                impostor_test_min_jsds.append(chunk_min_jsd)
 
     ood_threshold = float(np.percentile(impostor_test_min_jsds, 95))
     logger.info("OOD threshold (95th pctl of in-distribution min-JSD): %.5f", ood_threshold)
