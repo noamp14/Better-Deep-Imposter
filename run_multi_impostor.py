@@ -67,7 +67,10 @@ TRAIN_BATCH_SIZE = 8
 PAIRS_PER_AUTHOR = 100   # balanced: 100 pos + 100 neg per author => 1000 total
 SMOOTHING_WINDOW = 5     # moving-avg window for Signal Averaging
 DTW_WINDOW = 10          # Sakoe-Chiba radius for DTW warping band
-FREEZE_VAR_HEAD = False  # set True to ablate: does the variance head actually contribute?
+FREEZE_VAR_HEAD = True   # Phase 1-only (frozen var) is the current default.
+                         # Ablation showed trainable var hurts accuracy by ~19pp.
+                         # Two-phase (freeze then unfreeze) is available via
+                         # EPOCHS_PHASE2 > 0 with FREEZE_VAR_HEAD = False.
 
 # --- Two-phase training schedule ---
 # Ablation confirmed that a trainable var_head hurts accuracy by ~19pp because
@@ -538,6 +541,89 @@ def plot_torah_signal(
     plt.close(fig)
 
 
+def plot_isolation_forest(
+    if_scores: np.ndarray,
+    book_boundaries: List[int],
+    book_names: List[str],
+    out_path,
+    k: int = 5,
+    threshold: float = 0.0,
+):
+    """Isolation Forest anomaly score across the entire Torah.
+
+    Parameters
+    ----------
+    if_scores : shape (n_batches,)
+        Raw IF decision_function scores per Torah batch.
+        Negative = anomaly (OOD from impostor distribution).
+        Positive = in-distribution.
+    book_boundaries : list of ints
+        Batch indices where each book starts/ends (len = n_books + 1).
+    book_names : list of str
+    out_path : path to save the PNG.
+    k : int
+        Batches per chunk for smoothing (= BATCHES_PER_CHUNK).
+    threshold : float
+        Decision boundary — IF convention: 0 separates normal from anomaly.
+    """
+    n = len(if_scores)
+    # Smooth into chunk-level signal
+    n_chunks = n // k
+    chunk_scores = np.array([
+        if_scores[i * k: (i + 1) * k].mean()
+        for i in range(n_chunks)
+    ])
+    chunk_bounds = [b // k for b in book_boundaries]
+
+    # Anomaly mask (chunk level)
+    is_anomaly = chunk_scores < threshold
+    n_anom = int(is_anomaly.sum())
+    pct_anom = 100 * n_anom / len(chunk_scores)
+
+    fig, ax = plt.subplots(figsize=(14, 4))
+    x = np.arange(n_chunks)
+
+    # Fill anomalous regions
+    ax.fill_between(x, chunk_scores, threshold,
+                    where=(chunk_scores < threshold),
+                    alpha=0.35, color="#d62728", label="OOD / anomalous")
+    ax.fill_between(x, chunk_scores, threshold,
+                    where=(chunk_scores >= threshold),
+                    alpha=0.25, color="#2ca02c", label="In-distribution")
+
+    ax.plot(x, chunk_scores, lw=1.2, color="#1f77b4", alpha=0.8)
+    ax.axhline(threshold, color="black", lw=1.5, ls="--",
+               label=f"Decision boundary (0)")
+
+    # Book boundaries
+    for b in chunk_bounds[1:-1]:
+        ax.axvline(b, color="gray", lw=0.8, alpha=0.6)
+
+    # Book labels on top axis
+    ax2 = ax.twiny()
+    ax2.set_xlim(ax.get_xlim())
+    midpoints = [(chunk_bounds[i] + chunk_bounds[i + 1]) / 2
+                 for i in range(len(chunk_bounds) - 1)]
+    ax2.set_xticks(midpoints)
+    ax2.set_xticklabels(book_names, fontsize=9)
+
+    ax.set_xlim(0, n_chunks)
+    ax.set_xlabel("Chunk index across the Torah")
+    ax.set_ylabel("IF anomaly score\n(negative = OOD)")
+    ax.set_title(
+        f"Isolation Forest OOD detection across the Torah\n"
+        f"{n_anom}/{n_chunks} chunks flagged as OOD ({pct_anom:.1f}%)  —  "
+        f"trained on impostor embeddings, applied to Torah"
+    )
+    ax.legend(loc="upper right", fontsize=8)
+    ax.grid(True, alpha=0.3, ls="--")
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+    return n_anom, pct_anom
+
+
 # =========================
 # Main
 # =========================
@@ -732,15 +818,35 @@ def main():
         logger.info("  %-20s %s", name,
                     np.array2string(M[i], precision=3, suppress_small=True))
 
-    # ---- Step 6: PCA over all author chunks + centroids
+    # ---- Step 6: PCA + Isolation Forest fit on impostor embeddings
     logger.info("=" * 68)
-    logger.info("STEP 6 -- PCA visualization across all %d authors",
-                len(profiles))
+    logger.info("STEP 6 -- PCA visualization + Isolation Forest fit")
     logger.info("=" * 68)
     all_mus = np.vstack([p.chunk_mus.numpy() for p in profiles])
     pca = PCA(n_components=2).fit(all_mus)
     plot_multi_pca(profiles, pca, results / "04_multi_pca.png")
     logger.info("Saved %s", results / "04_multi_pca.png")
+
+    # Fit Isolation Forest on ALL impostor train chunk mu-vectors.
+    # contamination=0.05 means IF expects 5% of its own training data to be
+    # anomalous — a conservative prior that keeps the decision boundary tight.
+    # random_state fixed for reproducibility.
+    iso_forest = IsolationForest(
+        n_estimators=200,
+        contamination=0.05,
+        random_state=42,
+    )
+    iso_forest.fit(all_mus)
+    # Sanity-check: in-distribution score on impostor embeddings
+    impostor_scores = iso_forest.decision_function(all_mus)
+    logger.info(
+        "IF fit on %d impostor chunks  |  "
+        "in-dist score: mean=%.4f  min=%.4f  pct_flagged=%.1f%%",
+        len(all_mus),
+        float(impostor_scores.mean()),
+        float(impostor_scores.min()),
+        100 * (impostor_scores < 0).mean(),
+    )
 
     # ---- Step 7: held-out attribution evaluation
     logger.info("=" * 68)
@@ -808,6 +914,90 @@ def main():
         book_boundaries.append(book_boundaries[-1] + ln)
     full_jsd = np.vstack([per_book_jsd[b] for b in book_names])
     logger.info("Total Torah batches: %d", total_batches)
+
+    # ---- Isolation Forest scoring of Torah batches
+    # Apply the Isolation Forest (fitted on impostor embeddings in Step 6)
+    # to every Torah batch mu-vector. Score < 0 → anomaly (OOD from
+    # the impostor distribution). This is a model-level OOD detector
+    # complementary to the JSD threshold approach in Step 8b.
+    logger.info("=" * 68)
+    logger.info("STEP 8a -- Isolation Forest scoring of Torah batches")
+    logger.info("=" * 68)
+
+    # Re-embed Torah batches to collect mu-vectors in numpy (needed for IF)
+    # We reuse the profiles' PCA space to keep things consistent.
+    all_torah_mus_list: List[np.ndarray] = []
+    model.eval()
+    with torch.no_grad():
+        for book in book_names:
+            path = f"corpora/{book}.txt"
+            from data import load_corpus
+            text = load_corpus(path)
+            tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
+            pad_id_ = tokenizer.pad_token_id or 0
+            n_full = len(tokens) // CHUNK_SIZE
+            for ci in range(n_full):
+                chunk = tokens[ci * CHUNK_SIZE: (ci + 1) * CHUNK_SIZE]
+                ids  = torch.tensor([chunk], dtype=torch.long).to(device)
+                mask = torch.ones_like(ids)
+                mu_t, _ = model(ids, mask)
+                all_torah_mus_list.append(mu_t.cpu().numpy()[0])
+
+    torah_mus_np = np.vstack(all_torah_mus_list)   # (n_batches, hidden)
+    if_scores = iso_forest.decision_function(torah_mus_np)
+    if_labels = iso_forest.predict(torah_mus_np)    # +1 = normal, -1 = anomaly
+
+    n_anom_if  = int((if_labels == -1).sum())
+    pct_anom_if = 100 * n_anom_if / len(if_labels)
+    logger.info(
+        "IF Torah results: %d/%d batches anomalous (%.1f%%)",
+        n_anom_if, len(if_labels), pct_anom_if,
+    )
+    logger.info("IF score stats: mean=%.4f  min=%.4f  max=%.4f",
+                float(if_scores.mean()), float(if_scores.min()),
+                float(if_scores.max()))
+
+    # Per-book breakdown
+    for i, book in enumerate(book_names):
+        lo, hi = book_boundaries[i], book_boundaries[i + 1]
+        book_scores = if_scores[lo:hi]
+        book_labels = if_labels[lo:hi]
+        n_b_anom = int((book_labels == -1).sum())
+        logger.info("  %-14s  anom=%d/%d (%.1f%%)  mean_score=%.4f",
+                    book, n_b_anom, len(book_labels),
+                    100 * n_b_anom / max(len(book_labels), 1),
+                    float(book_scores.mean()))
+
+    # Save IF scores for external analysis / thesis table
+    import json as _json_if
+    if_payload = {
+        "n_batches": int(len(if_scores)),
+        "n_anomalous": n_anom_if,
+        "pct_anomalous": round(pct_anom_if, 2),
+        "mean_score": round(float(if_scores.mean()), 5),
+        "per_book": {
+            book: {
+                "n_batches": book_boundaries[i + 1] - book_boundaries[i],
+                "n_anomalous": int((if_labels[book_boundaries[i]:book_boundaries[i+1]] == -1).sum()),
+                "mean_score": round(float(if_scores[book_boundaries[i]:book_boundaries[i+1]].mean()), 5),
+            }
+            for i, book in enumerate(book_names)
+        },
+    }
+    if_path = results / "if_scores.json"
+    if_path.write_text(_json_if.dumps(if_payload, indent=2))
+    logger.info("Saved IF scores → %s", if_path)
+
+    # Plot Isolation Forest signal
+    n_if_anom_plot, pct_if_anom_plot = plot_isolation_forest(
+        if_scores, book_boundaries, book_names,
+        results / "14_isolation_forest.png",
+        k=BATCHES_PER_CHUNK,
+        threshold=0.0,
+    )
+    logger.info("Saved %s  (%d chunks OOD, %.1f%%)",
+                results / "14_isolation_forest.png",
+                n_if_anom_plot, pct_if_anom_plot)
 
     # ---- OOD threshold calibration
     # Calibrate from impostor TEST chunks (what "in-distribution" looks like).
