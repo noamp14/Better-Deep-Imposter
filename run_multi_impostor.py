@@ -67,10 +67,9 @@ TRAIN_BATCH_SIZE = 8
 PAIRS_PER_AUTHOR = 100   # balanced: 100 pos + 100 neg per author => 1000 total
 SMOOTHING_WINDOW = 5     # moving-avg window for Signal Averaging
 DTW_WINDOW = 10          # Sakoe-Chiba radius for DTW warping band
-FREEZE_VAR_HEAD = True   # Phase 1-only (frozen var) is the current default.
-                         # Ablation showed trainable var hurts accuracy by ~19pp.
-                         # Two-phase (freeze then unfreeze) is available via
-                         # EPOCHS_PHASE2 > 0 with FREEZE_VAR_HEAD = False.
+FREEZE_VAR_HEAD = False  # False = two-phase training (default).
+                         # True  = Phase 1 only / pure freeze-var (ablation).
+                         # Override at runtime with --freeze-var flag.
 
 # --- Two-phase training schedule ---
 # Ablation confirmed that a trainable var_head hurts accuracy by ~19pp because
