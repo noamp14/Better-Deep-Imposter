@@ -1,0 +1,19 @@
+{
+  "freeze_var": true,
+  "overall_acc": 0.7391304347826086,
+  "n_correct": 238,
+  "n_total": 322,
+  "chance": 0.1,
+  "per_author": {
+    "ben_sira": 0.9818181818181818,
+    "pirkei_avot": 0.625,
+    "mishnah_berakhot": 1.0,
+    "mishnah_shabbat": 0.9642857142857143,
+    "mishnah_sanhedrin": 0.6296296296296297,
+    "mishnah_bava_kamma": 0.7272727272727273,
+    "mishnah_yoma": 0.3333333333333333,
+    "tosefta_berakhot": 0.75,
+    "tosefta_shabbat": 0.5573770491803278,
+    "tosefta_sanhedrin": 0.7446808510638298
+  }
+}

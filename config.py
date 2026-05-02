@@ -71,9 +71,12 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     CorpusSpec("pirkei_avot",      ["Pirkei Avot", "Mishnah Avot"],
                role="impostor", era="~200 CE", genre="ethical maxims",
                notes="Mishnaic Hebrew; ethical/aphoristic register"),
-    CorpusSpec("mishnah_berakhot", ["Mishnah Berakhot"],
-               role="impostor", era="~200 CE", genre="ritual halakhah",
-               notes="Blessings, prayer, liturgy — ritual Mishnaic"),
+    # mishnah_berakhot (55 chunks) and mishnah_yoma (74 chunks) were replaced
+    # because they had too few tokens for reliable training and held-out eval.
+    # Replacements chosen for size (>200 chunks) and genre diversity.
+    CorpusSpec("mishnah_ketubot",  ["Mishnah Ketubot"],
+               role="impostor", era="~200 CE", genre="family halakhah",
+               notes="13 chapters; marriage contracts, family law — replaces mishnah_berakhot"),
     CorpusSpec("mishnah_shabbat",  ["Mishnah Shabbat"],
                role="impostor", era="~200 CE", genre="legal halakhah",
                notes="24 chapters; casuistic Sabbath law"),
@@ -83,9 +86,9 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     CorpusSpec("mishnah_bava_kamma", ["Mishnah Bava Kamma"],
                role="impostor", era="~200 CE", genre="civil halakhah",
                notes="Damages, torts, theft — civil/monetary law"),
-    CorpusSpec("mishnah_yoma",     ["Mishnah Yoma"],
+    CorpusSpec("mishnah_hullin",   ["Mishnah Hullin"],
                role="impostor", era="~200 CE", genre="ritual halakhah",
-               notes="Yom Kippur: High Priest preparation, Temple service, fasting"),
+               notes="12 chapters; dietary laws, slaughter — replaces mishnah_yoma"),
 
     # --- Tosefta (supplement, discursive, ~250 CE) ---
     CorpusSpec("tosefta_berakhot", ["Tosefta Berakhot"],
