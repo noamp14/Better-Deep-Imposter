@@ -7,6 +7,10 @@ changes needed.
 `sefaria_refs` is a list of candidates tried in order. Sefaria's API
 occasionally renames things (e.g. "Mishnah Avot" ↔ "Pirkei Avot"), so
 listing fallbacks makes the fetcher survive those changes.
+
+NOTE: The 5 Torah books are used as the current proof-of-concept target.
+The full Old Testament (39 books) is the ultimate goal and will be added
+in a later phase once the pipeline is validated on the Torah.
 """
 
 from __future__ import annotations
@@ -28,6 +32,8 @@ class CorpusSpec:
 
 # =============================================================
 # TARGET CORPUS — the text under investigation (never trained on)
+# Currently: Torah (5 books) as proof-of-concept.
+# Future: extend to full Old Testament (39 books).
 # =============================================================
 TARGET_BOOKS: List[CorpusSpec] = [
     CorpusSpec("genesis",      ["Genesis"],

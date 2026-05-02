@@ -615,6 +615,20 @@ def main():
     for name, acc in per_author.items():
         logger.info("  %-20s %.3f", name, acc)
 
+    # Save accuracy metrics to JSON for ablation comparison
+    import json as _json
+    acc_payload = {
+        "freeze_var": freeze_var,
+        "overall_acc": overall_acc,
+        "n_correct": int((y_true == y_pred).sum()),
+        "n_total": len(y_true),
+        "chance": round(1.0 / len(profile_names), 4),
+        "per_author": per_author,
+    }
+    acc_path = results / "accuracy.json"
+    acc_path.write_text(_json.dumps(acc_payload, indent=2))
+    logger.info("Saved accuracy metrics → %s", acc_path)
+
     # ---- Step 8: TORAH ANALYSIS
     logger.info("=" * 68)
     logger.info("STEP 8 -- TORAH analysis (%d books vs %d impostor profiles)",
