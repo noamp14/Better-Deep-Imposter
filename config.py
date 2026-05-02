@@ -86,7 +86,7 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     CorpusSpec("mishnah_bava_kamma", ["Mishnah Bava Kamma"],
                role="impostor", era="~200 CE", genre="civil halakhah",
                notes="Damages, torts, theft — civil/monetary law"),
-    CorpusSpec("mishnah_hullin",   ["Mishnah Hullin"],
+    CorpusSpec("mishnah_hullin",   ["Mishnah Chullin", "Mishnah Hullin"],
                role="impostor", era="~200 CE", genre="ritual halakhah",
                notes="12 chapters; dietary laws, slaughter — replaces mishnah_yoma"),
 
