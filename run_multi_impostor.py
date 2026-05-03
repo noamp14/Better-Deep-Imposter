@@ -1012,13 +1012,28 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
     train_chunks: Dict[str, List[List[int]]] = {}
     test_chunks: Dict[str, List[List[int]]] = {}
+    missing_corpora: List[str] = []
     for spec in IMPOSTOR_BOOKS:
+        corpus_path = Path(f"corpora/{spec.filename}.txt")
+        if not corpus_path.exists():
+            logger.warning(
+                "SKIP %-20s — file not found (%s). "
+                "Run fetch_corpora.py to download it.",
+                spec.filename, corpus_path,
+            )
+            missing_corpora.append(spec.filename)
+            continue
         all_chunks = chunks_for_corpus(spec.filename, tokenizer, CHUNK_SIZE)
         tr, te = split_train_test(all_chunks, TRAIN_FRACTION)
         train_chunks[spec.filename] = tr
         test_chunks[spec.filename] = te
         logger.info("%-20s chunks: total=%d train=%d test=%d",
                     spec.filename, len(all_chunks), len(tr), len(te))
+    if missing_corpora:
+        logger.warning(
+            "%d impostor(s) missing from disk and will be excluded from "
+            "this run: %s", len(missing_corpora), missing_corpora,
+        )
 
     # ---- Step 2: model
     logger.info("=" * 68)
