@@ -1028,29 +1028,18 @@ def main():
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument(
-        "--freeze-var", action="store_true",
-        help="Ablation: freeze the variance head at its random init. "
-             "If accuracy is unchanged from the non-frozen run, the "
-             "Gaussian representation is collapsing to point-vector behavior.",
-    )
-    ap.add_argument(
         "--results-dir", default=None,
-        help="Override output dir. Useful for side-by-side ablation runs "
-             "(e.g. --results-dir results/frozen_var).",
+        help="Override output dir (default: results/multi).",
     )
     args = ap.parse_args()
 
-    freeze_var = args.freeze_var  # kept for ablation CLI flag
-
     logger = setup_logging()
     set_seed()
-    out_subdir = args.results_dir or (
-        "results/multi_frozen_var" if freeze_var else "results/multi"
-    )
+    out_subdir = args.results_dir or "results/multi"
     results = Path(out_subdir)
     results.mkdir(parents=True, exist_ok=True)
     logger.info("Output dir: %s", results)
-    logger.info("per-book head bank architecture (no freeze needed)")
+    logger.info("Architecture: per-book BookHeadBank — mu+var both trained, no freeze")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("Using device: %s", device)
@@ -1265,7 +1254,7 @@ def main():
     # Save accuracy metrics to JSON for ablation comparison
     import json as _json
     acc_payload = {
-        "freeze_var": False,
+        "architecture": "per-book BookHeadBank",
         "overall_acc": overall_acc,
         "n_correct": int((y_true == y_pred).sum()),
         "n_total": len(y_true),
