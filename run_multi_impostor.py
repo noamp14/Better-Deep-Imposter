@@ -1164,6 +1164,12 @@ def main():
     logger.info("=" * 68)
     profiles: List[AuthorProfile] = []
     for spec in IMPOSTOR_BOOKS:
+        if spec.filename not in train_chunks:
+            logger.warning(
+                "SKIP profile %-20s — corpus missing, excluded from this run",
+                spec.filename,
+            )
+            continue
         # Reconstruct the train slice of text for build_profile's text API:
         # decode the train tokens back to text. Using decode on contiguous
         # token spans is fine here; we don't round-trip through normalisation.
@@ -1379,6 +1385,8 @@ def main():
     model.eval()
     with torch.no_grad():
         for spec in IMPOSTOR_BOOKS:
+            if spec.filename not in test_chunks:
+                continue
             for chunk_toks in test_chunks[spec.filename]:
                 pad_id_ = tokenizer.pad_token_id or 0
                 # Pad chunk to CHUNK_SIZE and move to device
