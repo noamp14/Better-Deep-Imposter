@@ -14,13 +14,13 @@ smoothing → DTW alignment → Isolation Forest. Produces plots in
 
     pairs/pair_XX_A_vs_B.png (×45)      — per-pair Torah chunk signal
 
-NOTE on noise injection: an earlier version included always-on Sen2Pro
-noise injection at inference (NOISE_SIGMA > 0). A sensitivity sweep on
-sigma ∈ {0, 0.05, 0.1, 0.2} showed monotonic accuracy degradation on
-this corpus (84.0 → 80.0 → 65.3 → 54.0 %). We therefore removed noise
-injection from the main flow. The inject_noise() and
-embed_target_with_noise() helpers remain in the codebase for future
-targeted robustness experiments (Phase 4).
+NOTE on noise injection: Sen2Pro-style training noise (TRAIN_NOISE_SIGMA)
+is injected *during training only* into the mu embeddings before the JSD
+loss is computed. This acts as a regulariser: the model must assign the
+same author to a slightly perturbed embedding, preventing it from memorising
+exact token positions. Sigma is capped at 5% of the typical mu norm
+(TRAIN_NOISE_SIGMA = 0.05) so it nudges without distorting. Inference
+remains deterministic (no noise) — consistent with Volkovich-Avros 2025.
 
 Uses a two-unit structure per Algorithm 2 of Volkovich-Avros 2025:
 * "batch"  = 50 tokens   — the atomic unit MsBERT processes
@@ -50,9 +50,8 @@ from transformers import AutoTokenizer
 from config import IMPOSTOR_BOOKS, TARGET_BOOKS, TRAIN_FRACTION
 from data import load_corpus
 from distances import jsd_gaussian
-from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
-from model import GaussianMsBERT, PairHead
+from model import GaussianMsBERT, PairHead, inject_noise
 from preprocessing import chunk_tokens, group_batches_to_chunks, pad_and_mask
 from profiles import AuthorProfile, build_profile
 from utils import (
@@ -79,10 +78,11 @@ FREEZE_VAR_HEAD = False  # False = two-phase training (default).
 # Fix: Phase 1 freezes var_head so the encoder learns clean discriminative mu
 # geometry.  Phase 2 unfreezes var_head at a tiny learning rate so it can
 # calibrate uncertainty estimates without destroying the learned geometry.
-EPOCHS_PHASE1 = 15       # epochs with var_head frozen (learns mu geometry)
+EPOCHS_PHASE1 = 20       # epochs with var_head frozen (learns mu geometry)
 EPOCHS_PHASE2 = 5        # epochs with var_head unfrozen at VAR_LR (refines sigma^2)
 LEARNING_RATE = 2e-5     # encoder + mu_head lr (both phases)
 VAR_HEAD_LR = 1e-6       # var_head lr in phase 2 only (100x smaller than encoder)
+TRAIN_NOISE_SIGMA = 0.05 # Sen2Pro training noise: ≤5% perturbation on mu (0=off)
 
 # Pair-tournament head constants (used by run_pair_tournament)
 PAIR_LR = 1e-3           # Adam LR for lightweight PairHead classifiers
@@ -1117,6 +1117,12 @@ def main():
                     batch["input_ids_2"].to(device),
                     batch["attention_mask_2"].to(device),
                 )
+                # Sen2Pro training noise: perturb mu before loss so the model
+                # learns to tolerate small embedding shifts (≤5% of mu norm).
+                # var tensors are passed unchanged — only mu is nudged.
+                if TRAIN_NOISE_SIGMA > 0.0:
+                    mu1 = inject_noise(mu1, TRAIN_NOISE_SIGMA)
+                    mu2 = inject_noise(mu2, TRAIN_NOISE_SIGMA)
                 loss = criterion(mu1, var1, mu2, var2, batch["label"].to(device))
                 loss.backward()
                 optimizer.step()
@@ -1714,9 +1720,9 @@ def main():
                 "(chance = %.1f%%)",
                 overall_acc * 100, 100 / len(profile_names))
     logger.info("Flow: MsBERT -> (mu, sigma^2) -> N(mu, Sigma) -> "
-                "JSD -> signal -> smoothing (w=%d) -> DTW (band=%d) "
-                "-> Isolation Forest",
-                SMOOTHING_WINDOW, DTW_WINDOW)
+                "JSD (calibrated) -> chunk signal -> Isolation Forest  "
+                "[training noise sigma=%.2f]",
+                TRAIN_NOISE_SIGMA)
     if freeze_var:
         logger.info("ABLATION MODE: var_head was frozen at init")
     logger.info("=" * 68)
