@@ -46,12 +46,21 @@ def _fetch_chapter_raw(ref: str, timeout: int) -> str:
 
     Returns an empty string if the chapter has no Hebrew content or the API
     returns 404/empty payload. Non-404 HTTP errors are re-raised.
+    Retries up to 3 times with exponential backoff on 429/503/403 (rate limit).
     """
     url = f"{SEFARIA_BASE}/{ref}?context=0"
-    resp = requests.get(url, timeout=timeout)
-    if resp.status_code == 404:
-        return ""
-    resp.raise_for_status()
+    for attempt in range(4):
+        resp = requests.get(url, timeout=timeout)
+        if resp.status_code == 404:
+            return ""
+        if resp.status_code in (403, 429, 503) and attempt < 3:
+            wait = 2 ** attempt * 5  # 5s, 10s, 20s
+            logger.warning("HTTP %d for %s — retrying in %ds (attempt %d/3)",
+                           resp.status_code, ref, wait, attempt + 1)
+            time.sleep(wait)
+            continue
+        resp.raise_for_status()
+        break
 
     try:
         payload = resp.json()

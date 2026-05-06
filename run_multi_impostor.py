@@ -84,6 +84,11 @@ EPOCHS_PHASE2 = 5        # epochs with var_head unfrozen at VAR_LR (refines sigm
 LEARNING_RATE = 2e-5     # encoder + mu_head lr (both phases)
 VAR_HEAD_LR = 1e-6       # var_head lr in phase 2 only (100x smaller than encoder)
 
+# Pair-tournament head constants (used by run_pair_tournament)
+PAIR_LR = 1e-3           # Adam LR for lightweight PairHead classifiers
+PAIR_EPOCHS = 5          # training epochs per pair head
+PAIR_PAIRS_PER_AUTH = 50 # same-author pairs drawn per epoch per head
+
 
 # =========================
 # Plotting
@@ -1490,9 +1495,7 @@ def main():
                 n_pairs)
     logger.info("=" * 68)
 
-    PAIR_EPOCHS = 5
-    PAIR_LR = 1e-3         # higher LR for lightweight heads
-    PAIR_PAIRS_PER_AUTH = 50
+    # PAIR_EPOCHS, PAIR_LR, PAIR_PAIRS_PER_AUTH are module-level constants
 
     # Freeze the backbone — only pair heads will learn
     model.bert.requires_grad_(False)
