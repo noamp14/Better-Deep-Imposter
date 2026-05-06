@@ -373,6 +373,9 @@ def attribute_test_chunks(
     pad_id = tokenizer.pad_token_id or 0
     model.eval()
 
+    # all_dists[i] = list of raw JSD values of every test chunk to profile i
+    all_dists: Dict[int, List[float]] = {i: [] for i in range(len(profiles))}
+
     for author, chunks in test_chunks_by_author.items():
         if not chunks:
             logger.warning("%s has no test chunks, skipping", author)
@@ -392,11 +395,20 @@ def attribute_test_chunks(
                     ).item()
                     for prof in profiles
                 ]
+                for i, d in enumerate(dists):
+                    all_dists[i].append(d)
                 pred_idx = int(np.argmin(dists))
                 y_true.append(name_to_idx[author])
                 y_pred.append(pred_idx)
 
-    return np.array(y_true), np.array(y_pred), profile_names
+    # Build calibration stats: mean and std of JSD to each profile
+    # across ALL test chunks (from all authors). Used to z-score normalise
+    # Torah JSD columns so attribution is relative, not absolute.
+    jsd_cal_mean = np.array([np.mean(all_dists[i]) for i in range(len(profiles))])
+    jsd_cal_std  = np.array([np.std(all_dists[i])  for i in range(len(profiles))])
+    jsd_cal_std  = np.where(jsd_cal_std < 1e-8, 1e-8, jsd_cal_std)  # floor
+
+    return np.array(y_true), np.array(y_pred), profile_names, jsd_cal_mean, jsd_cal_std
 
 
 # ===========================================================
@@ -1207,9 +1219,13 @@ def main():
     logger.info("=" * 68)
     logger.info("STEP 7 -- held-out test chunk attribution")
     logger.info("=" * 68)
-    y_true, y_pred, profile_names = attribute_test_chunks(
+    y_true, y_pred, profile_names, jsd_cal_mean, jsd_cal_std = attribute_test_chunks(
         test_chunks, profiles, model, tokenizer, device, CHUNK_SIZE, logger,
     )
+    logger.info("JSD calibration stats (mean | std per impostor profile):")
+    for i, name in enumerate(profile_names):
+        logger.info("  %-28s mean=%.4f  std=%.4f", name,
+                    jsd_cal_mean[i], jsd_cal_std[i])
     overall_acc = float((y_true == y_pred).mean())
     per_author = {}
     for idx, name in enumerate(profile_names):
@@ -1262,8 +1278,17 @@ def main():
         per_book_mus[book] = mus.cpu().numpy()   # save mu-vectors (no re-embed needed)
         M = torah_jsd_matrix(mus, vars_, profiles)
         per_book_jsd[book] = M
-        per_book_argmin[book] = M.argmin(axis=1)
-        per_book_min_jsd[book] = M.min(axis=1)   # per-batch min JSD for OOD
+
+        # ---- Per-impostor JSD calibration (z-score normalisation) ----
+        # Raw JSD favours impostors that are globally close to everything
+        # (e.g. Tosefta quotes Torah vocabulary → low absolute JSD to Torah).
+        # We normalise each column by the impostor's own test-set JSD
+        # distribution so attribution is based on *relative* proximity.
+        # jsd_cal_mean[i], jsd_cal_std[i] computed in Step 7.
+        M_cal = (M - jsd_cal_mean) / jsd_cal_std   # (n_batches, n_profiles)
+
+        per_book_argmin[book] = M_cal.argmin(axis=1)      # calibrated attribution
+        per_book_min_jsd[book] = M.min(axis=1)            # raw min JSD for OOD
         book_lengths.append(n)
 
     total_batches = sum(book_lengths)
@@ -1271,7 +1296,11 @@ def main():
     for ln in book_lengths:
         book_boundaries.append(book_boundaries[-1] + ln)
     full_jsd = np.vstack([per_book_jsd[b] for b in book_names])
+
+    # Calibrated full JSD matrix — used for confusion matrix and signal plots
+    full_jsd_cal = (full_jsd - jsd_cal_mean) / jsd_cal_std
     logger.info("Total Torah batches: %d", total_batches)
+    logger.info("JSD calibration applied — Tosefta baseline suppressed.")
 
     # ---- Isolation Forest scoring of Torah batches
     # Apply the Isolation Forest (fitted on impostor embeddings in Step 6)
@@ -1396,7 +1425,8 @@ def main():
         logger.info("  %-12s %s", book, ranked_str)
 
     # Distribution of nearest-impostor across the whole Torah (excl. OOD)
-    all_argmin = full_jsd.argmin(axis=1)
+    # Use calibrated JSD for attribution (suppresses Tosefta's absolute bias)
+    all_argmin = full_jsd_cal.argmin(axis=1)
     in_dist_mask = all_min_jsd <= ood_threshold
     bincounts = np.bincount(all_argmin[in_dist_mask],
                             minlength=len(profile_names))
@@ -1424,10 +1454,10 @@ def main():
     )
     logger.info("Saved %s", results / "10_torah_jsd_traces.png")
 
-    # Torah signal — one-vs-rest, target = ben_sira
+    # Torah signal — one-vs-rest using calibrated JSD, target = ben_sira
     target_idx = profile_names.index("ben_sira") if "ben_sira" in profile_names else 0
     plot_torah_signal(
-        full_jsd, book_boundaries, book_names, profile_names,
+        full_jsd_cal, book_boundaries, book_names, profile_names,
         target_idx, BATCHES_PER_CHUNK,
         results / "13_torah_signal.png",
     )
