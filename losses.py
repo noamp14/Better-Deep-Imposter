@@ -189,12 +189,13 @@ class ChunkPairDataset(Dataset):
             for _ in range(k):
                 # Positive: two chunks from this author (distinct)
                 c1, c2 = rng.sample(own, 2)
-                samples.append((c1, c2, 1.0))
+                # Store (chunk1, author1, chunk2, author2, label)
+                samples.append((c1, author, c2, author, 1.0))
                 # Negative: one from this author, one from another
                 other = rng.choice(others)
                 c3 = rng.choice(own)
                 c4 = rng.choice(self.author_chunks[other])
-                samples.append((c3, c4, 0.0))
+                samples.append((c3, author, c4, other, 0.0))
         rng.shuffle(samples)
         return samples
 
@@ -212,13 +213,15 @@ class ChunkPairDataset(Dataset):
         return input_ids, mask
 
     def __getitem__(self, idx: int) -> dict:
-        c1, c2, label = self.samples[idx]
+        c1, author1, c2, author2, label = self.samples[idx]
         ids1, m1 = self._pad(c1)
         ids2, m2 = self._pad(c2)
         return {
             "input_ids_1": ids1,
             "attention_mask_1": m1,
+            "author_1": author1,       # book name — selects the right head
             "input_ids_2": ids2,
             "attention_mask_2": m2,
+            "author_2": author2,       # book name — selects the right head
             "label": torch.tensor(label, dtype=torch.float),
         }

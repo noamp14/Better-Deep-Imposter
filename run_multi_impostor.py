@@ -51,7 +51,7 @@ from config import IMPOSTOR_BOOKS, TARGET_BOOKS, TRAIN_FRACTION
 from data import load_corpus
 from distances import jsd_gaussian
 from losses import ChunkPairDataset, JSDContrastiveLoss
-from model import GaussianMsBERT, PairHead, inject_noise
+from model import MsBERTEncoder, BookHeadBank, PairHead, inject_noise
 from preprocessing import chunk_tokens, group_batches_to_chunks, pad_and_mask
 from profiles import AuthorProfile, build_profile
 from utils import (
@@ -66,23 +66,16 @@ TRAIN_BATCH_SIZE = 8
 PAIRS_PER_AUTHOR = 100   # balanced: 100 pos + 100 neg per author => 1000 total
 SMOOTHING_WINDOW = 5     # moving-avg window for Signal Averaging
 DTW_WINDOW = 10          # Sakoe-Chiba radius for DTW warping band
-FREEZE_VAR_HEAD = False  # False = two-phase training (default).
-                         # True  = Phase 1 only / pure freeze-var (ablation).
-                         # Override at runtime with --freeze-var flag.
 
-# --- Two-phase training schedule ---
-# Ablation confirmed that a trainable var_head hurts accuracy by ~19pp because
-# sigma^2 gradients compete with mu gradients in the shared BERT encoder,
-# collapsing the embedding geometry from 2D → 1D.
-#
-# Fix: Phase 1 freezes var_head so the encoder learns clean discriminative mu
-# geometry.  Phase 2 unfreezes var_head at a tiny learning rate so it can
-# calibrate uncertainty estimates without destroying the learned geometry.
-EPOCHS_PHASE1 = 20       # epochs with var_head frozen (learns mu geometry)
-EPOCHS_PHASE2 = 5        # epochs with var_head unfrozen at VAR_LR (refines sigma^2)
-LEARNING_RATE = 2e-5     # encoder + mu_head lr (both phases)
-VAR_HEAD_LR = 1e-6       # var_head lr in phase 2 only (100x smaller than encoder)
-TRAIN_NOISE_SIGMA = 0.05 # Sen2Pro training noise: ≤5% perturbation on mu (0=off)
+# --- Training schedule ---
+# Per-book heads eliminate gradient competition between μ and σ² — no freeze
+# needed.  Both heads for every book train simultaneously from epoch 1.
+# Encoder LR is kept low (2e-5) to avoid overwriting MsBERT's pretrained
+# Hebrew representations; head LR is higher (1e-4) since heads start random.
+EPOCHS = 20              # total training epochs (single phase — no freeze needed)
+ENCODER_LR = 2e-5        # shared MsBERT encoder learning rate
+HEAD_LR = 1e-4           # per-book head learning rate (heads start from random init)
+TRAIN_NOISE_SIGMA = 0.0  # Sen2Pro training noise — disabled (caused 1D collapse)
 
 # Pair-tournament head constants (used by run_pair_tournament)
 PAIR_LR = 1e-3           # Adam LR for lightweight PairHead classifiers
@@ -154,7 +147,8 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
 def compute_ood_threshold(
     test_chunks: Dict[str, List[List[int]]],
     profiles: list,
-    model,
+    encoder,
+    head_bank,
     tokenizer,
     device,
     chunk_size: int,
@@ -163,25 +157,25 @@ def compute_ood_threshold(
     """Calibrate a global JSD OOD threshold from in-distribution test chunks.
 
     For each impostor test chunk we embed it and compute its minimum JSD to
-    all 10 profiles.  The threshold is the `percentile`-th percentile of those
+    all profiles.  The threshold is the `percentile`-th percentile of those
     min-JSD values.  Torah batches whose min-JSD exceeds this threshold are
-    considered out-of-distribution (OOD) and labelled 'unattributed' in the
-    confusion matrix instead of being forced to the nearest impostor.
+    considered out-of-distribution (OOD).
 
     Using the 95th percentile means at most 5% of in-distribution chunks are
     falsely rejected — a conservative operating point.
     """
-    from distances import batch_jsd_to_profiles   # local import to avoid circular
     import torch
 
     min_jsds: List[float] = []
-    model.eval()
+    encoder.eval()
+    head_bank.eval()
     with torch.no_grad():
         for name, chunks in test_chunks.items():
             for chunk in chunks:
                 ids = torch.tensor([chunk], dtype=torch.long).to(device)
                 mask = (ids != tokenizer.pad_token_id).long()
-                mu, var = model(ids, mask)
+                cls = encoder(ids, mask)
+                mu, var = head_bank(cls, name)
                 mu_np  = mu.cpu().numpy()
                 var_np = var.cpu().numpy()
                 jsds = np.array([
@@ -329,9 +323,12 @@ def split_train_test(chunks, train_fraction=TRAIN_FRACTION):
 
 
 def embed_chunks_list(
-    chunks: List[List[int]], model, tokenizer, device, chunk_size: int
+    chunks: List[List[int]], encoder, head_bank, book_name: str,
+    tokenizer, device, chunk_size: int,
 ):
-    model.eval()
+    """Embed a list of chunks using the shared encoder + per-book head."""
+    encoder.eval()
+    head_bank.eval()
     pad_id = tokenizer.pad_token_id or 0
     mus, vars_ = [], []
     with torch.no_grad():
@@ -339,7 +336,8 @@ def embed_chunks_list(
             pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
             ids = pm["input_ids"].unsqueeze(0).to(device)
             mask = pm["attention_mask"].unsqueeze(0).to(device)
-            mu, var = model(ids, mask)
+            cls = encoder(ids, mask)
+            mu, var = head_bank(cls, book_name)
             mus.append(mu.squeeze(0).cpu())
             vars_.append(var.squeeze(0).cpu())
     return torch.stack(mus), torch.stack(vars_)
@@ -362,7 +360,7 @@ def jsd_matrix(profiles: List[AuthorProfile]) -> np.ndarray:
 def attribute_test_chunks(
     test_chunks_by_author: Dict[str, List[List[int]]],
     profiles: List[AuthorProfile],
-    model, tokenizer, device, chunk_size: int,
+    encoder, head_bank, tokenizer, device, chunk_size: int,
     logger,
 ):
     """For each test chunk, find the nearest profile by JSD; tally results.
@@ -376,7 +374,8 @@ def attribute_test_chunks(
     y_true, y_pred = [], []
 
     pad_id = tokenizer.pad_token_id or 0
-    model.eval()
+    encoder.eval()
+    head_bank.eval()
 
     # all_dists[i] = list of raw JSD values of every test chunk to profile i
     all_dists: Dict[int, List[float]] = {i: [] for i in range(len(profiles))}
@@ -390,7 +389,8 @@ def attribute_test_chunks(
                 pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
                 ids = pm["input_ids"].unsqueeze(0).to(device)
                 mask = pm["attention_mask"].unsqueeze(0).to(device)
-                mu, var = model(ids, mask)
+                cls_hidden = encoder(ids, mask)
+                mu, var = head_bank(cls_hidden, author)
                 mu_cpu = mu.squeeze(0).cpu()
                 var_cpu = var.squeeze(0).cpu()
                 dists = [
@@ -425,32 +425,50 @@ def attribute_test_chunks(
 def embed_book_batches(
     book_name: str,
     tokenizer,
-    model,
+    encoder,
+    head_bank,
     device,
     chunk_size: int,
     logger,
 ):
     """Tokenize a Torah book, chunk into batches, return per-batch (mu, var).
 
-    Returns a tuple (mus, vars_, n_batches). The model is run in eval mode
-    with no_grad — no MC dropout, no noise injection, plain deterministic
-    forward. We need consistent embeddings to compare against the profile
-    centroids that were also built deterministically.
+    Returns a tuple (mus, vars_, n_batches). The encoder+head_bank are run in
+    eval mode with no_grad — no MC dropout, no noise injection, plain
+    deterministic forward. We need consistent embeddings to compare against the
+    profile centroids that were also built deterministically.
+
+    For Torah books (not in head_bank), uses the first registered book's head
+    as a proxy — the encoder CLS vector is still stylometrically informative
+    and this gives a consistent projection space for JSD comparison.
     """
     text = load_corpus(f"corpora/{book_name}.txt")
     tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
     batches = chunk_tokens(tokens, chunk_size)
     pad_id = tokenizer.pad_token_id or 0
-    model.eval()
-    mus, vars_ = [], []
+    encoder.eval()
+    head_bank.eval()
+    # Torah books are not in the head_bank (trained on impostors only).
+    # We embed each Torah batch through EVERY impostor head and store a dict
+    # keyed by book name.  The JSD comparison in Step 8 then compares Torah
+    # batch through head_A against profile_A (same projection space), and
+    # Torah batch through head_B against profile_B — apples to apples.
+    all_books = list(head_bank.mean_heads.keys())
+    # mus / vars_ are dicts: {impostor_name -> list of tensors}
+    mus   = {b: [] for b in all_books}
+    vars_ = {b: [] for b in all_books}
     with torch.no_grad():
         for ch in batches:
             pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
             ids = pm["input_ids"].unsqueeze(0).to(device)
             mask = pm["attention_mask"].unsqueeze(0).to(device)
-            mu, var = model(ids, mask)
-            mus.append(mu.squeeze(0).cpu())
-            vars_.append(var.squeeze(0).cpu())
+            cls_hidden = encoder(ids, mask)
+            for b in all_books:
+                mu, var = head_bank(cls_hidden, b)
+                mus[b].append(mu.squeeze(0).cpu())
+                vars_[b].append(var.squeeze(0).cpu())
+    mus   = {b: torch.stack(mus[b])   for b in all_books}
+    vars_ = {b: torch.stack(vars_[b]) for b in all_books}
     logger.info("  %-12s -> %d batches embedded", book_name, len(batches))
     return torch.stack(mus), torch.stack(vars_), len(batches)
 
@@ -590,7 +608,7 @@ def diagnose_exodus_spike(
 
 
 def run_pair_tournament(
-    model,
+    encoder,
     tokenizer,
     device,
     profiles,
@@ -796,15 +814,30 @@ def run_pair_tournament(
     return vote_matrix
 
 
-def torah_jsd_matrix(book_mus, book_vars, profiles):
-    """Build (n_batches x n_profiles) JSD matrix for a single book."""
-    n = book_mus.shape[0]
+def torah_jsd_matrix(book_mus_dict, book_vars_dict, profiles):
+    """Build (n_batches x n_profiles) JSD matrix for a single Torah book.
+
+    With per-book heads, each column j compares Torah batches embedded
+    through impostor_j's head against profile_j — same projection space,
+    apples-to-apples comparison.
+
+    Parameters
+    ----------
+    book_mus_dict  : Dict[impostor_name -> Tensor(n_batches, H)]
+    book_vars_dict : Dict[impostor_name -> Tensor(n_batches, H)]
+    profiles       : List[AuthorProfile], ordered same as head_bank
+    """
+    first_key = next(iter(book_mus_dict))
+    n = book_mus_dict[first_key].shape[0]
     n_p = len(profiles)
     M = np.zeros((n, n_p), dtype=float)
     for j, prof in enumerate(profiles):
-        mu_p = prof.mu.unsqueeze(0).expand(n, -1)
+        # Torah batches projected through this impostor's head
+        mus  = book_mus_dict[prof.name]
+        vars_ = book_vars_dict[prof.name]
+        mu_p  = prof.mu.unsqueeze(0).expand(n, -1)
         var_p = prof.var.unsqueeze(0).expand(n, -1)
-        M[:, j] = jsd_gaussian(book_mus, book_vars, mu_p, var_p).numpy()
+        M[:, j] = jsd_gaussian(mus, vars_, mu_p, var_p).numpy()
     return M
 
 
@@ -1007,7 +1040,7 @@ def main():
     )
     args = ap.parse_args()
 
-    freeze_var = args.freeze_var or FREEZE_VAR_HEAD
+    freeze_var = args.freeze_var  # kept for ablation CLI flag
 
     logger = setup_logging()
     set_seed()
@@ -1017,7 +1050,7 @@ def main():
     results = Path(out_subdir)
     results.mkdir(parents=True, exist_ok=True)
     logger.info("Output dir: %s", results)
-    logger.info("freeze_var=%s", freeze_var)
+    logger.info("per-book head bank architecture (no freeze needed)")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("Using device: %s", device)
@@ -1052,42 +1085,33 @@ def main():
             "this run: %s", len(missing_corpora), missing_corpora,
         )
 
-    # ---- Step 2: model
+    # ---- Step 2: encoder + per-book head bank
     logger.info("=" * 68)
-    logger.info("STEP 2 -- load MsBERT with Gaussian heads")
+    logger.info("STEP 2 -- load MsBERT encoder + per-book BookHeadBank")
     logger.info("=" * 68)
-    model = GaussianMsBERT().to(device)
+    present_books = list(train_chunks.keys())
+    encoder = MsBERTEncoder().to(device)
+    head_bank = BookHeadBank(present_books, hidden=encoder.hidden_size).to(device)
 
-    # Note: var_head freezing is handled inside Step 3 (two-phase training).
-    # When freeze_var=True (--freeze-var flag), Phase 2 is skipped entirely.
-    n_total = sum(p.numel() for p in model.parameters())
-    n_var   = sum(p.numel() for p in model.var_head.parameters())
-    logger.info("Model loaded: %d total params, %d in var_head", n_total, n_var)
+    n_enc   = sum(p.numel() for p in encoder.parameters())
+    n_heads = sum(p.numel() for p in head_bank.parameters())
+    logger.info("Encoder: %d params  |  HeadBank: %d params (%d books x 2 heads)",
+                n_enc, n_heads, len(present_books))
 
-    # ---- Step 3: two-phase contrastive training
+    # ---- Step 3: contrastive training — single phase, no freeze needed
     #
-    # Background: ablation showed that a fully trainable var_head hurts
-    # held-out accuracy by ~19pp.  Gradients flowing back through sigma^2
-    # compete with the mu gradients inside the shared BERT encoder, collapsing
-    # embedding geometry from 2D -> 1D.
+    # Per-book heads eliminate gradient competition between mu and sigma^2:
+    # each book's heads receive only that book's gradients. The shared
+    # encoder receives all books' gradients but those are complementary
+    # (they all push Hebrew stylometric separation) rather than competing.
     #
-    # Phase 1 (EPOCHS_PHASE1 epochs): var_head frozen at random init.
-    #   The encoder is free to learn clean discriminative mu geometry.
-    #
-    # Phase 2 (EPOCHS_PHASE2 epochs): var_head unfrozen at VAR_HEAD_LR
-    #   (100x smaller than the encoder LR).  Sigma^2 can now calibrate
-    #   uncertainty without overwriting the geometry learned in phase 1.
-    #
-    # When --freeze-var is passed (pure ablation), we run only phase 1.
+    # Two param groups with different LRs:
+    #   encoder: ENCODER_LR=2e-5 (low — preserve pretrained Hebrew representations)
+    #   heads:   HEAD_LR=1e-4    (higher — heads start from random init)
     logger.info("=" * 68)
-    logger.info("STEP 3 -- two-phase contrastive training")
-    logger.info("  Phase 1: %d epochs, var_head FROZEN  (lr=%.2e)",
-                EPOCHS_PHASE1, LEARNING_RATE)
-    if not freeze_var:
-        logger.info("  Phase 2: %d epochs, var_head ACTIVE  (encoder lr=%.2e, var lr=%.2e)",
-                    EPOCHS_PHASE2, LEARNING_RATE, VAR_HEAD_LR)
-    else:
-        logger.info("  Phase 2: SKIPPED (--freeze-var / ablation mode)")
+    logger.info("STEP 3 -- contrastive training (%d epochs, per-book heads)", EPOCHS)
+    logger.info("  encoder lr=%.2e  |  head lr=%.2e  |  books=%d",
+                ENCODER_LR, HEAD_LR, len(present_books))
     logger.info("=" * 68)
 
     pad_id = tokenizer.pad_token_id or 0
@@ -1101,77 +1125,58 @@ def main():
     criterion = JSDContrastiveLoss(margin=1.0)
     epoch_losses = []
 
-    def _run_epochs(n_epochs, phase_label):
-        """Inner training loop — runs n_epochs epochs and appends losses."""
-        n_batches = len(loader)
-        for ep in range(1, n_epochs + 1):
-            model.train()
-            total = 0.0
-            for i, batch in enumerate(loader, 1):
-                optimizer.zero_grad()
-                mu1, var1 = model(
-                    batch["input_ids_1"].to(device),
-                    batch["attention_mask_1"].to(device),
-                )
-                mu2, var2 = model(
-                    batch["input_ids_2"].to(device),
-                    batch["attention_mask_2"].to(device),
-                )
-                # Sen2Pro training noise: perturb mu before loss so the model
-                # learns to tolerate small embedding shifts (≤5% of mu norm).
-                # var tensors are passed unchanged — only mu is nudged.
-                if TRAIN_NOISE_SIGMA > 0.0:
-                    mu1 = inject_noise(mu1, TRAIN_NOISE_SIGMA)
-                    mu2 = inject_noise(mu2, TRAIN_NOISE_SIGMA)
-                loss = criterion(mu1, var1, mu2, var2, batch["label"].to(device))
-                loss.backward()
-                optimizer.step()
-                total += loss.item()
-                if i % 20 == 0:
-                    logger.info("  [%s] epoch %d  batch %d/%d  loss=%.4f",
-                                phase_label, ep, i, n_batches, loss.item())
-            avg = total / n_batches
-            epoch_losses.append(avg)
-            logger.info("[%s] Epoch %d/%d  avg loss = %.4f",
-                        phase_label, ep, n_epochs, avg)
+    optimizer = optim.AdamW([
+        {"params": encoder.parameters(),   "lr": ENCODER_LR},
+        {"params": head_bank.parameters(), "lr": HEAD_LR},
+    ])
 
-    # --- Phase 1: var_head frozen ---
-    for p in model.var_head.parameters():
-        p.requires_grad = False
-    n_frozen = sum(p.numel() for p in model.var_head.parameters())
-    logger.info("Phase 1: froze var_head (%d params)", n_frozen)
+    n_batches = len(loader)
+    for ep in range(1, EPOCHS + 1):
+        encoder.train()
+        head_bank.train()
+        total = 0.0
+        for i, batch in enumerate(loader, 1):
+            optimizer.zero_grad()
+            ids1   = batch["input_ids_1"].to(device)
+            msk1   = batch["attention_mask_1"].to(device)
+            ids2   = batch["input_ids_2"].to(device)
+            msk2   = batch["attention_mask_2"].to(device)
+            labels = batch["label"].to(device)
+            authors1 = batch["author_1"]   # list of strings, length=batch_size
+            authors2 = batch["author_2"]
 
-    optimizer = optim.AdamW(
-        [p for p in model.parameters() if p.requires_grad],
-        lr=LEARNING_RATE,
-    )
-    _run_epochs(EPOCHS_PHASE1, "P1-var-frozen")
+            # Process sample-by-sample so each chunk routes through its own book head
+            mus1, vars1, mus2, vars2 = [], [], [], []
+            for j in range(len(labels)):
+                cls1 = encoder(ids1[j].unsqueeze(0), msk1[j].unsqueeze(0))
+                mu1, var1 = head_bank(cls1, authors1[j])
+                cls2 = encoder(ids2[j].unsqueeze(0), msk2[j].unsqueeze(0))
+                mu2, var2 = head_bank(cls2, authors2[j])
+                mus1.append(mu1); vars1.append(var1)
+                mus2.append(mu2); vars2.append(var2)
+            mus1  = torch.cat(mus1,  dim=0)
+            vars1 = torch.cat(vars1, dim=0)
+            mus2  = torch.cat(mus2,  dim=0)
+            vars2 = torch.cat(vars2, dim=0)
+            loss = criterion(mus1, vars1, mus2, vars2, labels)
+            loss.backward()
+            optimizer.step()
+            total += loss.item()
+            if i % 20 == 0:
+                logger.info("  epoch %d  batch %d/%d  loss=%.4f",
+                            ep, i, n_batches, loss.item())
+        avg = total / n_batches
+        epoch_losses.append(avg)
+        logger.info("Epoch %d/%d  avg loss = %.4f", ep, EPOCHS, avg)
 
-    # --- Phase 2: var_head unfrozen at tiny LR ---
-    if not freeze_var:
-        for p in model.var_head.parameters():
-            p.requires_grad = True
-        logger.info("Phase 2: unfroze var_head — adding param group lr=%.2e",
-                    VAR_HEAD_LR)
-        # Two param groups: existing encoder+mu_head params keep their LR;
-        # var_head gets a fresh group at the tiny VAR_HEAD_LR.
-        optimizer.add_param_group({
-            "params": list(model.var_head.parameters()),
-            "lr": VAR_HEAD_LR,
-        })
-        _run_epochs(EPOCHS_PHASE2, "P2-var-finetune")
-    else:
-        logger.info("Phase 2 skipped (freeze_var=True / ablation mode)")
-
-    phase1_boundary = EPOCHS_PHASE1 if not freeze_var else None
     plot_loss_curve(epoch_losses, len(train_chunks),
                     results / "01_loss_curve.png",
-                    phase1_epochs=phase1_boundary)
+                    phase1_epochs=None)
     logger.info("Saved %s", results / "01_loss_curve.png")
 
     # ---- Step 4: build per-author profiles from train chunks (no leakage)
     logger.info("=" * 68)
-    logger.info("STEP 4 -- build 5 probabilistic profiles from train chunks")
+    logger.info("STEP 4 -- build probabilistic profiles from train chunks")
     logger.info("=" * 68)
     profiles: List[AuthorProfile] = []
     for spec in IMPOSTOR_BOOKS:
@@ -1181,13 +1186,12 @@ def main():
                 spec.filename,
             )
             continue
-        # Reconstruct the train slice of text for build_profile's text API:
-        # decode the train tokens back to text. Using decode on contiguous
-        # token spans is fine here; we don't round-trip through normalisation.
         train_tokens = [t for chunk in train_chunks[spec.filename] for t in chunk]
         train_text = tokenizer.decode(train_tokens, skip_special_tokens=True)
         prof = build_profile(
-            spec.filename, train_text, model, tokenizer, device, CHUNK_SIZE
+            spec.filename, train_text,
+            encoder, head_bank, spec.filename,
+            tokenizer, device, CHUNK_SIZE,
         )
         profiles.append(prof)
 
@@ -1237,7 +1241,7 @@ def main():
     logger.info("STEP 7 -- held-out test chunk attribution")
     logger.info("=" * 68)
     y_true, y_pred, profile_names, jsd_cal_mean, jsd_cal_std = attribute_test_chunks(
-        test_chunks, profiles, model, tokenizer, device, CHUNK_SIZE, logger,
+        test_chunks, profiles, encoder, head_bank, tokenizer, device, CHUNK_SIZE, logger,
     )
     logger.info("JSD calibration stats (mean | std per impostor profile):")
     for i, name in enumerate(profile_names):
@@ -1261,7 +1265,7 @@ def main():
     # Save accuracy metrics to JSON for ablation comparison
     import json as _json
     acc_payload = {
-        "freeze_var": freeze_var,
+        "freeze_var": False,
         "overall_acc": overall_acc,
         "n_correct": int((y_true == y_pred).sum()),
         "n_total": len(y_true),
@@ -1289,11 +1293,13 @@ def main():
 
     logger.info("Embedding Torah batches and computing JSD...")
     for book in book_names:
-        mus, vars_, n = embed_book_batches(
-            book, tokenizer, model, device, CHUNK_SIZE, logger,
+        mus_dict, vars_dict, n = embed_book_batches(
+            book, tokenizer, encoder, head_bank, device, CHUNK_SIZE, logger,
         )
-        per_book_mus[book] = mus.cpu().numpy()   # save mu-vectors (no re-embed needed)
-        M = torah_jsd_matrix(mus, vars_, profiles)
+        # Save one representative mu (first impostor's projection) for IF scoring
+        first_key = next(iter(mus_dict))
+        per_book_mus[book] = mus_dict[first_key].numpy()
+        M = torah_jsd_matrix(mus_dict, vars_dict, profiles)
         per_book_jsd[book] = M
 
         # ---- Per-impostor JSD calibration (z-score normalisation) ----
@@ -1393,7 +1399,8 @@ def main():
     logger.info("STEP 8b -- calibrating OOD threshold from impostor test chunks")
     logger.info("=" * 68)
     impostor_test_min_jsds: List[float] = []
-    model.eval()
+    encoder.eval()
+    head_bank.eval()
     with torch.no_grad():
         for spec in IMPOSTOR_BOOKS:
             if spec.filename not in test_chunks:
@@ -1404,7 +1411,8 @@ def main():
                 padded = chunk_toks + [pad_id_] * (CHUNK_SIZE - len(chunk_toks))
                 ids  = torch.tensor([padded], dtype=torch.long).to(device)
                 mask = (ids != pad_id_).long()
-                mu_t, var_t = model(ids, mask)   # (1, hidden) tensors on device
+                cls_hidden = encoder(ids, mask)
+                mu_t, var_t = head_bank(cls_hidden, spec.filename)   # (1, hidden) tensors on device
                 # Compute mean JSD from this chunk to every profile centroid.
                 # Keep everything as tensors — jsd_gaussian expects tensors.
                 chunk_min_jsd = float("inf")
@@ -1504,8 +1512,8 @@ def main():
     # PAIR_EPOCHS, PAIR_LR, PAIR_PAIRS_PER_AUTH are module-level constants
 
     # Freeze the backbone — only pair heads will learn
-    model.bert.requires_grad_(False)
-    backbone = model.bert
+    encoder.bert.requires_grad_(False)
+    backbone = encoder.bert
     backbone.eval()
 
     # Pre-compute CLS vectors for all impostor train + test chunks
@@ -1701,7 +1709,7 @@ def main():
                 len(pair_list))
     logger.info("=" * 68)
     run_pair_tournament(
-        model=model,
+        encoder=encoder,
         tokenizer=tokenizer,
         device=device,
         profiles=profiles,
@@ -1723,8 +1731,7 @@ def main():
                 "JSD (calibrated) -> chunk signal -> Isolation Forest  "
                 "[training noise sigma=%.2f]",
                 TRAIN_NOISE_SIGMA)
-    if freeze_var:
-        logger.info("ABLATION MODE: var_head was frozen at init")
+    logger.info("Architecture: per-book BookHeadBank (mu+var both trained, no freeze)")
     logger.info("=" * 68)
 
 
