@@ -470,7 +470,7 @@ def embed_book_batches(
     mus   = {b: torch.stack(mus[b])   for b in all_books}
     vars_ = {b: torch.stack(vars_[b]) for b in all_books}
     logger.info("  %-12s -> %d batches embedded", book_name, len(batches))
-    return torch.stack(mus), torch.stack(vars_), len(batches)
+    return mus, vars_, len(batches)
 
 
 def diagnose_exodus_spike(
