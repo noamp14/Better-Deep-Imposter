@@ -1,19 +1,19 @@
 {
   "freeze_var": true,
-  "overall_acc": 0.6598240469208211,
-  "n_correct": 225,
+  "overall_acc": 0.6422287390029325,
+  "n_correct": 219,
   "n_total": 341,
   "chance": 0.1,
   "per_author": {
     "ben_sira": 1.0,
     "pirkei_avot": 0.5833333333333334,
-    "mishnah_bava_metzia": 0.68,
-    "mishnah_shabbat": 0.7142857142857143,
+    "mishnah_bava_metzia": 0.48,
+    "mishnah_shabbat": 0.6428571428571429,
     "mishnah_sanhedrin": 0.8518518518518519,
-    "mishnah_bava_kamma": 0.2727272727272727,
-    "mishnah_hullin": 0.8,
-    "tosefta_berakhot": 0.5625,
-    "tosefta_shabbat": 0.5573770491803278,
-    "tosefta_sanhedrin": 0.46808510638297873
+    "mishnah_bava_kamma": 0.5,
+    "mishnah_hullin": 0.35,
+    "tosefta_berakhot": 0.25,
+    "tosefta_shabbat": 0.639344262295082,
+    "tosefta_sanhedrin": 0.6808510638297872
   }
 }
