@@ -59,7 +59,9 @@ class AuthorProfile:
 
 def embed_all_chunks(
     text: str,
-    model,
+    encoder,
+    head_bank,
+    book_name: str,
     tokenizer,
     device: torch.device,
     chunk_size: int,
@@ -67,10 +69,15 @@ def embed_all_chunks(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Deterministic per-chunk embedding for an entire corpus.
 
+    Uses the shared ``encoder`` to get [CLS] hidden states, then routes
+    through ``head_bank`` with ``book_name`` to get (μ, σ²) in that book's
+    own projection space.
+
     Returns (chunk_mus, chunk_vars), each of shape (n_chunks, hidden).
     Pass ``max_chunks`` to cap compute on very large texts.
     """
-    model.eval()
+    encoder.eval()
+    head_bank.eval()
     pad_id = tokenizer.pad_token_id or 0
     token_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
     chunks = chunk_tokens(token_ids, chunk_size)
@@ -88,7 +95,8 @@ def embed_all_chunks(
             pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
             ids = pm["input_ids"].unsqueeze(0).to(device)
             mask = pm["attention_mask"].unsqueeze(0).to(device)
-            mu, var = model(ids, mask)
+            cls = encoder(ids, mask)
+            mu, var = head_bank(cls, book_name)
             mus.append(mu.squeeze(0).cpu())
             vars_.append(var.squeeze(0).cpu())
 
@@ -98,7 +106,9 @@ def embed_all_chunks(
 def build_profile(
     name: str,
     text: str,
-    model,
+    encoder,
+    head_bank,
+    book_name: str,
     tokenizer,
     device: torch.device,
     chunk_size: int,
@@ -111,7 +121,8 @@ def build_profile(
     stylistic spread across chunks (variance of chunk means).
     """
     chunk_mus, chunk_vars = embed_all_chunks(
-        text, model, tokenizer, device, chunk_size, max_chunks=max_chunks
+        text, encoder, head_bank, book_name, tokenizer, device, chunk_size,
+        max_chunks=max_chunks,
     )
 
     mu_profile = chunk_mus.mean(dim=0)

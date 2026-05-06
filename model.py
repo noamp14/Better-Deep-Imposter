@@ -1,15 +1,32 @@
-"""Gaussian MsBERT: a probabilistic encoder with mean and variance heads.
+"""Gaussian MsBERT: a probabilistic encoder with per-book head banks.
 
-Phase A Section 1.2.4 (Sen2Pro-style) plus Section 1.2.5 (MC Dropout). The
-encoder's [CLS] vector feeds two parallel linear heads for μ and σ². We
-also expose `mc_embed`, which decomposes predictive variance into aleatoric
-(data) and epistemic (model) components following Kendall & Gal 2017.
+Architecture (Volkovich-Avros 2025, extended):
+  MsBERT backbone  →  [CLS] hidden state (768-dim)
+                               ↓
+                    BookHeadBank (one head pair per impostor book)
+                    ┌─────────────────────────────────────────┐
+                    │  book_A: mean_head_A  →  μ_A            │
+                    │          var_head_A   →  σ²_A           │
+                    │  book_B: mean_head_B  →  μ_B            │
+                    │          var_head_B   →  σ²_B           │
+                    │  ...                                     │
+                    └─────────────────────────────────────────┘
+
+Each book has its OWN (μ, σ²) projection heads so every book lives in its
+own stylistic distribution space.  Gradients from book A's loss only update
+book A's heads and the shared encoder — they never touch book B's heads.
+This eliminates the gradient competition that previously required freezing
+var_head; both μ and σ² can now be trained simultaneously from epoch 1.
+
+The shared encoder learns universal Hebrew stylometric features (morphology,
+register, syntax) that transfer across all books; the per-book heads project
+those shared features into each book's own Gaussian embedding space.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Tuple
+from typing import Dict, List, Tuple
 
 import torch
 import torch.nn as nn
@@ -24,13 +41,11 @@ logger = logging.getLogger("deep_impostor.model")
 VAR_FLOOR: float = 1e-6
 
 
-class GaussianMsBERT(nn.Module):
-    """MsBERT backbone with parallel projection heads for μ and σ².
+class MsBERTEncoder(nn.Module):
+    """Shared MsBERT backbone — outputs raw [CLS] hidden states only.
 
-    The variance head passes through Softplus + a numerical floor so the
-    output is strictly positive. Both heads project [CLS] → R^H without
-    changing dimensionality; further dimensionality reduction can be added
-    in Phase 2.
+    Separated from the projection heads so per-book heads can be swapped
+    or extended without touching the encoder.
     """
 
     def __init__(self, model_name: str = MODEL_NAME):
@@ -39,6 +54,89 @@ class GaussianMsBERT(nn.Module):
         # PyTorch versions. SDPA was introduced in PyTorch 2.0 and enabled by
         # default in transformers >=4.36; its stricter mask format requirements
         # break with our integer attention masks on some Colab environments.
+        self.bert = AutoModel.from_pretrained(
+            model_name, attn_implementation="eager"
+        )
+        self.hidden_size: int = self.bert.config.hidden_size
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return [CLS] hidden state, shape (batch, hidden)."""
+        out = self.bert(input_ids=input_ids, attention_mask=attention_mask)
+        return out.last_hidden_state[:, 0, :]
+
+
+class BookHeadBank(nn.Module):
+    """Per-book (μ, σ²) projection head bank.
+
+    Each registered book gets its own independent pair of linear layers:
+      mean_head : Linear(H → H)
+      var_head  : Linear(H → H) → Softplus + VAR_FLOOR
+
+    Because each book's heads are separate parameters, gradients from
+    book A's contrastive loss update only book A's heads (plus the shared
+    encoder). Book B's σ² head never receives gradients from book A's loss,
+    eliminating the gradient competition that previously required the
+    two-phase freeze schedule.
+
+    Parameters
+    ----------
+    book_names :
+        Ordered list of corpus filenames (must match keys in train_chunks).
+    hidden :
+        Dimensionality of the MsBERT [CLS] vector (default 768).
+    """
+
+    def __init__(self, book_names: List[str], hidden: int = 768):
+        super().__init__()
+        self.hidden = hidden
+        self.softplus = nn.Softplus()
+        # nn.ModuleDict keys must be valid Python identifiers; corpus filenames
+        # use underscores so they are already valid.
+        self.mean_heads = nn.ModuleDict(
+            {name: nn.Linear(hidden, hidden) for name in book_names}
+        )
+        self.var_heads = nn.ModuleDict(
+            {name: nn.Linear(hidden, hidden) for name in book_names}
+        )
+
+    def forward(
+        self,
+        cls_hidden: torch.Tensor,
+        book_name: str,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Project [CLS] into (μ, σ²) for a specific book.
+
+        Parameters
+        ----------
+        cls_hidden : shape (batch, hidden)
+        book_name  : key into the head bank (must have been registered at init)
+
+        Returns
+        -------
+        (mu, var) each of shape (batch, hidden).
+        """
+        mu = self.mean_heads[book_name](cls_hidden)
+        var = self.softplus(self.var_heads[book_name](cls_hidden)) + VAR_FLOOR
+        return mu, var
+
+    def book_parameters(self, book_name: str):
+        """Yield parameters belonging to one book's heads (for per-book LR)."""
+        yield from self.mean_heads[book_name].parameters()
+        yield from self.var_heads[book_name].parameters()
+
+
+class GaussianMsBERT(nn.Module):
+    """Legacy single-head model kept for backward compatibility / ablations.
+
+    New code should use MsBERTEncoder + BookHeadBank instead.
+    """
+
+    def __init__(self, model_name: str = MODEL_NAME):
+        super().__init__()
         self.bert = AutoModel.from_pretrained(
             model_name, attn_implementation="eager"
         )
