@@ -1,0 +1,33 @@
+{
+  "n_batches": 2417,
+  "n_anomalous": 62,
+  "pct_anomalous": 2.57,
+  "mean_score": 0.08448,
+  "per_book": {
+    "genesis": {
+      "n_batches": 534,
+      "n_anomalous": 10,
+      "mean_score": 0.0762
+    },
+    "exodus": {
+      "n_batches": 544,
+      "n_anomalous": 8,
+      "mean_score": 0.08433
+    },
+    "leviticus": {
+      "n_batches": 327,
+      "n_anomalous": 8,
+      "mean_score": 0.10049
+    },
+    "numbers": {
+      "n_batches": 470,
+      "n_anomalous": 3,
+      "mean_score": 0.09817
+    },
+    "deuteronomy": {
+      "n_batches": 542,
+      "n_anomalous": 33,
+      "mean_score": 0.07127
+    }
+  }
+}
