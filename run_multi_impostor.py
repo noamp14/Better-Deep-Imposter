@@ -421,64 +421,6 @@ def embed_chunks_list(
     return torch.stack(mus), torch.stack(vars_)
 
 
-def embed_cls_only(
-    chunks: List[List[int]], encoder, tokenizer, device, chunk_size: int,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Embed chunks with the shared encoder only — no per-book projection head.
-
-    Returns
-    -------
-    mus   : (n_chunks, H) raw [CLS] hidden states from MsBERT.
-    vars_ : (n_chunks, H) fixed floor 1e-4 — no var_head is used.
-
-    Rationale: per-book heads create domain-specific projection spaces.
-    When Torah is projected through, e.g., Tosefta Sanhedrin's head (which
-    quotes Torah vocabulary), it lands artificially close to that profile
-    and dominates attribution.  Using the shared encoder space (common to
-    all corpora) removes this bias: every corpus is compared on the same
-    universal Hebrew stylometric representation learned during training.
-    """
-    encoder.eval()
-    pad_id = tokenizer.pad_token_id or 0
-    mus = []
-    with torch.no_grad():
-        for ch in chunks:
-            pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
-            ids  = pm["input_ids"].unsqueeze(0).to(device)
-            mask = pm["attention_mask"].unsqueeze(0).to(device)
-            cls  = encoder(ids, mask)          # (1, H)
-            mus.append(cls.squeeze(0).cpu())
-    mus_t   = torch.stack(mus)                 # (n, H)
-    vars_t  = torch.full_like(mus_t, 1e-4)    # trivial aleatoric floor
-    return mus_t, vars_t
-
-
-def build_profile_encoder_only(
-    name: str, text: str,
-    encoder, tokenizer, device, chunk_size: int,
-) -> "AuthorProfile":
-    """Build an author profile in the shared encoder space (no per-book head).
-
-    Profile mu  = mean of [CLS] vectors across all chunks.
-    Profile var = cross-chunk variance of [CLS] vectors (style spread)
-                  + 1e-4 floor.  This captures stylistic dispersion so
-    that JSD between a Torah batch and a tight-cluster profile measures
-    statistical distance, not just absolute L2.
-    """
-    token_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
-    chunks    = chunk_tokens(token_ids, chunk_size)
-    mus_t, _ = embed_cls_only(chunks, encoder, tokenizer, device, chunk_size)
-    mu_profile  = mus_t.mean(dim=0)
-    style_spread = mus_t.var(dim=0, unbiased=False).clamp(min=1e-4)
-    return AuthorProfile(
-        name=name,
-        mu=mu_profile,
-        var=style_spread,
-        chunk_mus=mus_t,
-        chunk_vars=torch.full_like(mus_t, 1e-4),
-    )
-
-
 def jsd_matrix(profiles: List[AuthorProfile]) -> np.ndarray:
     n = len(profiles)
     M = np.zeros((n, n))
@@ -501,9 +443,9 @@ def attribute_test_chunks(
 ):
     """For each test chunk, find the nearest profile by JSD; tally results.
 
-    Uses encoder-only embeddings (no per-book head) so that every corpus
-    is compared in the same universal Hebrew representation space.
-    Calibration uses each impostor's own self-JSD distribution.
+    Plain deterministic forward pass — no noise injection. (The earlier
+    Sen2Pro-style always-on perturbation was removed from the main flow
+    after a sensitivity sweep showed monotonic accuracy degradation.)
     """
     profile_names = [p.name for p in profiles]
     name_to_idx = {n: i for i, n in enumerate(profile_names)}
@@ -511,8 +453,12 @@ def attribute_test_chunks(
 
     pad_id = tokenizer.pad_token_id or 0
     encoder.eval()
+    head_bank.eval()
 
     # self_dists[i] = JSD values of author i's OWN test chunks to profile i.
+    # Using only self-author distances prevents isolated profiles (e.g. hullin)
+    # from getting an inflated mean caused by high cross-author JSD values,
+    # which would make their z-score extremely negative and dominate argmin.
     self_dists: Dict[int, List[float]] = {i: [] for i in range(len(profiles))}
 
     for author, chunks in test_chunks_by_author.items():
@@ -522,22 +468,27 @@ def attribute_test_chunks(
         if author not in name_to_idx:
             continue
         author_idx = name_to_idx[author]
-        mus_t, vars_t = embed_cls_only(chunks, encoder, tokenizer, device, chunk_size)
-        for b_idx in range(mus_t.shape[0]):
-            mu_b  = mus_t[b_idx].unsqueeze(0)
-            var_b = vars_t[b_idx].unsqueeze(0)
-            dists = [
-                jsd_gaussian(
-                    mu_b, var_b,
-                    prof.mu.unsqueeze(0), prof.var.unsqueeze(0),
-                ).item()
-                for prof in profiles
-            ]
-            # Only record self-author distance for calibration
-            self_dists[author_idx].append(dists[author_idx])
-            pred_idx = int(np.argmin(dists))
-            y_true.append(name_to_idx[author])
-            y_pred.append(pred_idx)
+        with torch.no_grad():
+            for ch in chunks:
+                pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
+                ids = pm["input_ids"].unsqueeze(0).to(device)
+                mask = pm["attention_mask"].unsqueeze(0).to(device)
+                cls_hidden = encoder(ids, mask)
+                mu, var = head_bank(cls_hidden, author)
+                mu_cpu = mu.squeeze(0).cpu()
+                var_cpu = var.squeeze(0).cpu()
+                dists = [
+                    jsd_gaussian(
+                        mu_cpu.unsqueeze(0), var_cpu.unsqueeze(0),
+                        prof.mu.unsqueeze(0), prof.var.unsqueeze(0),
+                    ).item()
+                    for prof in profiles
+                ]
+                # Only record self-author distance for calibration
+                self_dists[author_idx].append(dists[author_idx])
+                pred_idx = int(np.argmin(dists))
+                y_true.append(name_to_idx[author])
+                y_pred.append(pred_idx)
 
     # Build calibration stats: mean and std of each profile's OWN test-chunk JSD.
     # This z-score normalises Torah attribution by each impostor's within-class
@@ -566,26 +517,51 @@ def embed_book_batches(
     book_name: str,
     tokenizer,
     encoder,
+    head_bank,
     device,
     chunk_size: int,
     logger,
 ):
     """Tokenize a Torah book, chunk into batches, return per-batch (mu, var).
 
-    Uses encoder-only embeddings (no per-book head) so Torah batches are
-    compared to impostor profiles in the same universal encoder space.
-    Per-book heads create domain-specific projections that attract texts
-    with shared vocabulary (e.g. Tosefta quoting Torah), distorting
-    attribution regardless of calibration.
+    Returns a tuple (mus, vars_, n_batches). The encoder+head_bank are run in
+    eval mode with no_grad — no MC dropout, no noise injection, plain
+    deterministic forward. We need consistent embeddings to compare against the
+    profile centroids that were also built deterministically.
 
-    Returns (mus, vars_, n_batches) where mus is (n, H) and vars_ is (n, H).
+    For Torah books (not in head_bank), uses the first registered book's head
+    as a proxy — the encoder CLS vector is still stylometrically informative
+    and this gives a consistent projection space for JSD comparison.
     """
     text = load_corpus(f"corpora/{book_name}.txt")
     tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
     batches = chunk_tokens(tokens, chunk_size)
-    mus_t, vars_t = embed_cls_only(batches, encoder, tokenizer, device, chunk_size)
+    pad_id = tokenizer.pad_token_id or 0
+    encoder.eval()
+    head_bank.eval()
+    # Torah books are not in the head_bank (trained on impostors only).
+    # We embed each Torah batch through EVERY impostor head and store a dict
+    # keyed by book name.  The JSD comparison in Step 8 then compares Torah
+    # batch through head_A against profile_A (same projection space), and
+    # Torah batch through head_B against profile_B — apples to apples.
+    all_books = list(head_bank.mean_heads.keys())
+    # mus / vars_ are dicts: {impostor_name -> list of tensors}
+    mus   = {b: [] for b in all_books}
+    vars_ = {b: [] for b in all_books}
+    with torch.no_grad():
+        for ch in batches:
+            pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
+            ids = pm["input_ids"].unsqueeze(0).to(device)
+            mask = pm["attention_mask"].unsqueeze(0).to(device)
+            cls_hidden = encoder(ids, mask)
+            for b in all_books:
+                mu, var = head_bank(cls_hidden, b)
+                mus[b].append(mu.squeeze(0).cpu())
+                vars_[b].append(var.squeeze(0).cpu())
+    mus   = {b: torch.stack(mus[b])   for b in all_books}
+    vars_ = {b: torch.stack(vars_[b]) for b in all_books}
     logger.info("  %-12s -> %d batches embedded", book_name, len(batches))
-    return mus_t, vars_t, len(batches)
+    return mus, vars_, len(batches)
 
 
 def diagnose_exodus_spike(
@@ -929,22 +905,27 @@ def run_pair_tournament(
     return vote_matrix
 
 
-def torah_jsd_matrix(mus, vars_, profiles):
+def torah_jsd_matrix(book_mus_dict, book_vars_dict, profiles):
     """Build (n_batches x n_profiles) JSD matrix for a single Torah book.
 
-    Torah batches are in the shared encoder space (no per-book head), so
-    each column j compares the same Torah embeddings against profile_j.
+    With per-book heads, each column j compares Torah batches embedded
+    through impostor_j's head against profile_j — same projection space,
+    apples-to-apples comparison.
 
     Parameters
     ----------
-    mus      : Tensor(n_batches, H) — encoder CLS vectors for Torah batches
-    vars_    : Tensor(n_batches, H) — trivial variance floor (1e-4)
-    profiles : List[AuthorProfile] — profiles also built in encoder space
+    book_mus_dict  : Dict[impostor_name -> Tensor(n_batches, H)]
+    book_vars_dict : Dict[impostor_name -> Tensor(n_batches, H)]
+    profiles       : List[AuthorProfile], ordered same as head_bank
     """
-    n   = mus.shape[0]
+    first_key = next(iter(book_mus_dict))
+    n = book_mus_dict[first_key].shape[0]
     n_p = len(profiles)
-    M   = np.zeros((n, n_p), dtype=float)
+    M = np.zeros((n, n_p), dtype=float)
     for j, prof in enumerate(profiles):
+        # Torah batches projected through this impostor's head
+        mus  = book_mus_dict[prof.name]
+        vars_ = book_vars_dict[prof.name]
         mu_p  = prof.mu.unsqueeze(0).expand(n, -1)
         var_p = prof.var.unsqueeze(0).expand(n, -1)
         M[:, j] = jsd_gaussian(mus, vars_, mu_p, var_p).numpy()
@@ -1287,9 +1268,10 @@ def main():
             continue
         train_tokens = [t for chunk in train_chunks[spec.filename] for t in chunk]
         train_text = tokenizer.decode(train_tokens, skip_special_tokens=True)
-        prof = build_profile_encoder_only(
+        prof = build_profile(
             spec.filename, train_text,
-            encoder, tokenizer, device, CHUNK_SIZE,
+            encoder, head_bank, spec.filename,
+            tokenizer, device, CHUNK_SIZE,
         )
         profiles.append(prof)
 
@@ -1339,7 +1321,7 @@ def main():
     logger.info("STEP 7 -- held-out test chunk attribution")
     logger.info("=" * 68)
     y_true, y_pred, profile_names, jsd_cal_mean, jsd_cal_std = attribute_test_chunks(
-        test_chunks, profiles, encoder, None, tokenizer, device, CHUNK_SIZE, logger,
+        test_chunks, profiles, encoder, head_bank, tokenizer, device, CHUNK_SIZE, logger,
     )
     logger.info("JSD calibration stats (mean | std per impostor profile):")
     for i, name in enumerate(profile_names):
@@ -1391,11 +1373,13 @@ def main():
 
     logger.info("Embedding Torah batches and computing JSD...")
     for book in book_names:
-        mus_t, vars_t, n = embed_book_batches(
-            book, tokenizer, encoder, device, CHUNK_SIZE, logger,
+        mus_dict, vars_dict, n = embed_book_batches(
+            book, tokenizer, encoder, head_bank, device, CHUNK_SIZE, logger,
         )
-        per_book_mus[book] = mus_t.numpy()
-        M = torah_jsd_matrix(mus_t, vars_t, profiles)
+        # Save one representative mu (first impostor's projection) for IF scoring
+        first_key = next(iter(mus_dict))
+        per_book_mus[book] = mus_dict[first_key].numpy()
+        M = torah_jsd_matrix(mus_dict, vars_dict, profiles)
         per_book_jsd[book] = M
 
         # ---- Per-impostor JSD calibration (z-score normalisation) ----
@@ -1503,17 +1487,17 @@ def main():
         for spec in IMPOSTOR_BOOKS:
             if spec.filename not in test_chunks:
                 continue
-            # Use encoder-only embeddings (same space as profiles and Torah)
-            mus_imp, vars_imp = embed_cls_only(
-                test_chunks[spec.filename], encoder, tokenizer, device, CHUNK_SIZE,
-            )
-            for bi in range(mus_imp.shape[0]):
-                mu_t  = mus_imp[bi].unsqueeze(0).to(device)
-                var_t = vars_imp[bi].unsqueeze(0).to(device)
+            for chunk_toks in test_chunks[spec.filename]:
+                pad_id_ = tokenizer.pad_token_id or 0
+                padded = chunk_toks + [pad_id_] * (CHUNK_SIZE - len(chunk_toks))
+                ids  = torch.tensor([padded], dtype=torch.long).to(device)
+                mask = (ids != pad_id_).long()
+                cls_hidden = encoder(ids, mask)
+                mu_t, var_t = head_bank(cls_hidden, spec.filename)
                 # min-JSD to nearest profile — same metric as per_book_min_jsd
                 chunk_min_jsd = float("inf")
                 for pi in range(len(profiles)):
-                    p_mu  = profiles[pi].mu.unsqueeze(0).to(device)
+                    p_mu  = profiles[pi].mu.unsqueeze(0).to(device)   # (1, H)
                     p_var = profiles[pi].var.unsqueeze(0).to(device)
                     jsd_val = float(jsd_gaussian(mu_t, var_t, p_mu, p_var).item())
                     if jsd_val < chunk_min_jsd:
