@@ -78,7 +78,7 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     # (its marriage-contract vocabulary, monetary formulae and Aramaic loanwords
     # push it ~3 SD from the other tractates). Replaced with Bava Metzia which
     # has the same civil-law register as Bava Kamma and clusters correctly.
-    CorpusSpec("mishnah_bava_metzia", ["Mishnah Bava Metzia", "Bava Metzia"],
+    CorpusSpec("mishnah_bava_metzia", ["Mishnah Bava Metzia", "Mishnah Bava Metziah", "Bava Metzia"],
                role="impostor", era="~200 CE", genre="civil halakhah",
                notes="10 chapters; found property, loans, wages — civil law; replaces mishnah_berakhot"),
     CorpusSpec("mishnah_shabbat",  ["Mishnah Shabbat"],
@@ -101,7 +101,7 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     CorpusSpec("tosefta_shabbat",  ["Tosefta Shabbat"],
                role="impostor", era="~250 CE", genre="tannaitic supplement",
                notes="Discursive supplement to Mishnah Shabbat"),
-    CorpusSpec("tosefta_bava_kamma", ["Tosefta Bava Kamma"],
+    CorpusSpec("tosefta_bava_kamma", ["Tosefta Bava Kamma", "Tosefta Bava Kama"],
                role="impostor", era="~250 CE", genre="tannaitic supplement",
                notes="Civil tort/damages law; replaces tosefta_sanhedrin which "
                      "quoted Torah judicial passages (Deut/Num) so heavily that "
