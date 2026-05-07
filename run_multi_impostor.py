@@ -73,7 +73,7 @@ DTW_WINDOW = 10          # Sakoe-Chiba radius for DTW warping band
 # needed.  Both heads for every book train simultaneously from epoch 1.
 # Encoder LR is kept low (2e-5) to avoid overwriting MsBERT's pretrained
 # Hebrew representations; head LR is higher (1e-4) since heads start random.
-EPOCHS = 20              # total training epochs (single phase — no freeze needed)
+EPOCHS = 10              # total training epochs (single phase — no freeze needed)
 ENCODER_LR = 2e-5        # shared MsBERT encoder learning rate
 HEAD_LR = 1e-4           # per-book head learning rate (heads start from random init)
 TRAIN_NOISE_SIGMA = 0.0  # Sen2Pro training noise — disabled (caused 1D collapse)
