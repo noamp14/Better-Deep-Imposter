@@ -455,13 +455,19 @@ def attribute_test_chunks(
     encoder.eval()
     head_bank.eval()
 
-    # all_dists[i] = list of raw JSD values of every test chunk to profile i
-    all_dists: Dict[int, List[float]] = {i: [] for i in range(len(profiles))}
+    # self_dists[i] = JSD values of author i's OWN test chunks to profile i.
+    # Using only self-author distances prevents isolated profiles (e.g. hullin)
+    # from getting an inflated mean caused by high cross-author JSD values,
+    # which would make their z-score extremely negative and dominate argmin.
+    self_dists: Dict[int, List[float]] = {i: [] for i in range(len(profiles))}
 
     for author, chunks in test_chunks_by_author.items():
         if not chunks:
             logger.warning("%s has no test chunks, skipping", author)
             continue
+        if author not in name_to_idx:
+            continue
+        author_idx = name_to_idx[author]
         with torch.no_grad():
             for ch in chunks:
                 pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
@@ -478,17 +484,24 @@ def attribute_test_chunks(
                     ).item()
                     for prof in profiles
                 ]
-                for i, d in enumerate(dists):
-                    all_dists[i].append(d)
+                # Only record self-author distance for calibration
+                self_dists[author_idx].append(dists[author_idx])
                 pred_idx = int(np.argmin(dists))
                 y_true.append(name_to_idx[author])
                 y_pred.append(pred_idx)
 
-    # Build calibration stats: mean and std of JSD to each profile
-    # across ALL test chunks (from all authors). Used to z-score normalise
-    # Torah JSD columns so attribution is relative, not absolute.
-    jsd_cal_mean = np.array([np.mean(all_dists[i]) for i in range(len(profiles))])
-    jsd_cal_std  = np.array([np.std(all_dists[i])  for i in range(len(profiles))])
+    # Build calibration stats: mean and std of each profile's OWN test-chunk JSD.
+    # This z-score normalises Torah attribution by each impostor's within-class
+    # spread — so a stylistically isolated profile cannot dominate by having a
+    # deflated z-score due to cross-author inflation.
+    jsd_cal_mean = np.array([
+        np.mean(self_dists[i]) if self_dists[i] else 0.0
+        for i in range(len(profiles))
+    ])
+    jsd_cal_std = np.array([
+        np.std(self_dists[i]) if len(self_dists[i]) > 1 else 1e-8
+        for i in range(len(profiles))
+    ])
     jsd_cal_std  = np.where(jsd_cal_std < 1e-8, 1e-8, jsd_cal_std)  # floor
 
     return np.array(y_true), np.array(y_pred), profile_names, jsd_cal_mean, jsd_cal_std
