@@ -101,9 +101,11 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     CorpusSpec("tosefta_shabbat",  ["Tosefta Shabbat"],
                role="impostor", era="~250 CE", genre="tannaitic supplement",
                notes="Discursive supplement to Mishnah Shabbat"),
-    CorpusSpec("tosefta_sanhedrin", ["Tosefta Sanhedrin"],
+    CorpusSpec("tosefta_bava_kamma", ["Tosefta Bava Kamma"],
                role="impostor", era="~250 CE", genre="tannaitic supplement",
-               notes="Discursive supplement to Mishnah Sanhedrin"),
+               notes="Civil tort/damages law; replaces tosefta_sanhedrin which "
+                     "quoted Torah judicial passages (Deut/Num) so heavily that "
+                     "its encoder embedding was artificially close to Torah"),
 ]
 
 
