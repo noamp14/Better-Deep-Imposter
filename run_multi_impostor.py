@@ -7,8 +7,9 @@ smoothing → DTW alignment → Isolation Forest. Produces plots in
 ``results/multi/``:
 
     01_loss_curve.png                    — balanced contrastive training
-    04_multi_pca.png                     — impostor book distribution (PCA)
-    05_confusion_matrix.png              — Torah target distribution by impostor
+    04_multi_pca.png                     — impostor Gaussian distribution (PCA + uncertainty ellipses)
+    05_confusion_matrix.png              — Torah target distribution by impostor (OOD-filtered)
+    05b_confusion_matrix_raw.png         — same without OOD filter (always shows full signal)
     10_torah_jsd_traces.png              — JSD trace vs each impostor
     13_torah_signal.png                  — whole-Torah one-vs-rest chunk signal
 
@@ -119,28 +120,105 @@ def plot_loss_curve(losses, n_impostors, out_path, phase1_epochs=None):
     plt.close(fig)
 
 
+def _variance_ellipse(ax, center, cov2d, color, n_std=2.0, alpha=0.18, lw=1.2):
+    """Draw a confidence ellipse from a 2×2 covariance matrix."""
+    from matplotlib.patches import Ellipse
+    import matplotlib.transforms as transforms
+
+    vals, vecs = np.linalg.eigh(cov2d)
+    # Guard against near-zero / negative eigenvalues (numerical noise)
+    vals = np.abs(vals)
+    order = vals.argsort()[::-1]
+    vals, vecs = vals[order], vecs[:, order]
+
+    angle = np.degrees(np.arctan2(*vecs[:, 0][::-1]))
+    width, height = 2 * n_std * np.sqrt(vals)
+
+    # Filled semi-transparent ellipse
+    ell_fill = Ellipse(
+        xy=center, width=width, height=height, angle=angle,
+        facecolor=color, alpha=alpha, zorder=1,
+    )
+    # Outline ellipse
+    ell_edge = Ellipse(
+        xy=center, width=width, height=height, angle=angle,
+        facecolor="none", edgecolor=color, linewidth=lw,
+        linestyle="--", alpha=0.65, zorder=2,
+    )
+    ax.add_patch(ell_fill)
+    ax.add_patch(ell_edge)
+
+
 def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
-    fig, ax = plt.subplots(figsize=(10, 7))
+    """PCA scatter with full Gaussian uncertainty visualisation.
+
+    For every impostor profile we show:
+    - chunk μ scatter (dots) — epistemic spread of the profile
+    - 2σ confidence ellipse from *aleatoric* uncertainty (mean chunk σ² projected to PCA)
+    - 2σ confidence ellipse from *epistemic* uncertainty (covariance of chunk μs in PCA)
+    - centroid star (profile μ)
+    """
+    V = pca.components_   # (2, hidden)
+
+    fig, axes = plt.subplots(1, 2, figsize=(18, 7))
     colors = plt.cm.tab10(np.linspace(0, 1, len(profiles)))
-    for color, prof in zip(colors, profiles):
-        chunk_2d = pca.transform(prof.chunk_mus.numpy())
-        centroid_2d = pca.transform(prof.mu.numpy().reshape(1, -1))[0]
-        ax.scatter(chunk_2d[:, 0], chunk_2d[:, 1], c=[color], s=24,
-                   alpha=0.45, label=prof.name)
-        ax.plot(*centroid_2d, "*", ms=22, color=color,
-                markeredgecolor="black", markeredgewidth=1.2)
-    ax.set_title("Impostor book distribution\n"
-                 "(stars = profile centroids; dots = individual chunks)")
-    ax.set_xlabel(
-        f"Stylistic axis 1  ({pca.explained_variance_ratio_[0]*100:.1f}% of variance)"
+
+    titles = [
+        "Aleatoric uncertainty  (mean σ² from var head)",
+        "Epistemic uncertainty  (spread of chunk μs)",
+    ]
+
+    for ax, title in zip(axes, titles):
+        for color, prof in zip(colors, profiles):
+            mus_np   = prof.chunk_mus.numpy()    # (n_chunks, H)
+            vars_np  = prof.chunk_vars.numpy()   # (n_chunks, H)  — diagonal variances
+
+            chunk_2d    = pca.transform(mus_np)  # (n_chunks, 2)
+            centroid_2d = pca.transform(prof.mu.numpy().reshape(1, -1))[0]
+
+            # ---- chunk scatter ----
+            ax.scatter(chunk_2d[:, 0], chunk_2d[:, 1], c=[color], s=18,
+                       alpha=0.35, zorder=3)
+
+            # ---- aleatoric ellipse: project mean per-chunk variance into PCA ----
+            mean_var_H = vars_np.mean(axis=0)           # (H,) — mean diagonal var
+            # Projected 2×2 cov: V @ diag(mean_var_H) @ V.T
+            cov_aleatoric = (V * mean_var_H[None, :]) @ V.T   # (2, 2)
+
+            # ---- epistemic ellipse: covariance of the chunk μ cloud in PCA ----
+            cov_epistemic = np.cov(chunk_2d.T) if chunk_2d.shape[0] > 1 \
+                else np.eye(2) * 1e-6
+
+            if ax is axes[0]:
+                _variance_ellipse(ax, centroid_2d, cov_aleatoric,
+                                  color=color, n_std=2.0, alpha=0.20)
+            else:
+                _variance_ellipse(ax, centroid_2d, cov_epistemic,
+                                  color=color, n_std=1.0, alpha=0.22)
+
+            # ---- centroid star ----
+            ax.plot(*centroid_2d, "*", ms=20, color=color,
+                    markeredgecolor="black", markeredgewidth=1.0,
+                    zorder=5, label=prof.name)
+
+        ax.set_title(title, fontsize=11, fontweight="bold")
+        ax.set_xlabel(
+            f"Stylistic axis 1  ({pca.explained_variance_ratio_[0]*100:.1f}%)"
+        )
+        ax.set_ylabel(
+            f"Stylistic axis 2  ({pca.explained_variance_ratio_[1]*100:.1f}%)"
+        )
+        ax.legend(loc="best", fontsize=8, ncol=2)
+        ax.grid(True, alpha=0.3, ls="--")
+
+    fig.suptitle(
+        "Impostor Gaussian embeddings in PCA space\n"
+        "stars = profile centroids  ·  dots = individual chunk μs  ·  "
+        "shaded ellipses = 2σ uncertainty regions",
+        fontsize=12,
     )
-    ax.set_ylabel(
-        f"Stylistic axis 2  ({pca.explained_variance_ratio_[1]*100:.1f}% of variance)"
-    )
-    ax.legend(loc="best", fontsize=9)
-    ax.grid(True, alpha=0.3, ls="--")
     fig.tight_layout()
-    fig.savefig(out_path, dpi=120)
+    fig.savefig(out_path, dpi=130)
     plt.close(fig)
 
 
@@ -1382,6 +1460,8 @@ def main():
 
     # ---- OOD threshold calibration
     # Calibrate from impostor TEST chunks (what "in-distribution" looks like).
+    # We use the *same* metric as per_book_min_jsd: min-JSD across all profiles
+    # (i.e. how close is this chunk to its NEAREST profile).
     # Torah batches whose min-JSD exceeds the 95th-pct in-distribution value
     # are labelled "unattributed" in the confusion matrix.
     logger.info("=" * 68)
@@ -1396,32 +1476,24 @@ def main():
                 continue
             for chunk_toks in test_chunks[spec.filename]:
                 pad_id_ = tokenizer.pad_token_id or 0
-                # Pad chunk to CHUNK_SIZE and move to device
                 padded = chunk_toks + [pad_id_] * (CHUNK_SIZE - len(chunk_toks))
                 ids  = torch.tensor([padded], dtype=torch.long).to(device)
                 mask = (ids != pad_id_).long()
                 cls_hidden = encoder(ids, mask)
-                mu_t, var_t = head_bank(cls_hidden, spec.filename)   # (1, hidden) tensors on device
-                # Compute mean JSD from this chunk to every profile centroid.
-                # Keep everything as tensors — jsd_gaussian expects tensors.
+                mu_t, var_t = head_bank(cls_hidden, spec.filename)
+                # min-JSD to nearest profile — same metric as per_book_min_jsd
                 chunk_min_jsd = float("inf")
                 for pi in range(len(profiles)):
-                    p_mus  = profiles[pi].chunk_mus.to(device)   # (n_chunks, H)
-                    p_vars = profiles[pi].chunk_vars.to(device)
-                    # JSD from this single chunk to each of the profile's chunks
-                    jsds_to_profile = jsd_gaussian(
-                        mu_t.expand(len(p_mus), -1),   # (n_chunks, H)
-                        var_t.expand(len(p_vars), -1),
-                        p_mus,
-                        p_vars,
-                    )                                   # (n_chunks,) tensor
-                    mean_jsd = float(jsds_to_profile.mean())
-                    if mean_jsd < chunk_min_jsd:
-                        chunk_min_jsd = mean_jsd
+                    p_mu  = profiles[pi].mu.unsqueeze(0).to(device)   # (1, H)
+                    p_var = profiles[pi].var.unsqueeze(0).to(device)
+                    jsd_val = float(jsd_gaussian(mu_t, var_t, p_mu, p_var).item())
+                    if jsd_val < chunk_min_jsd:
+                        chunk_min_jsd = jsd_val
                 impostor_test_min_jsds.append(chunk_min_jsd)
 
     ood_threshold = float(np.percentile(impostor_test_min_jsds, 95))
-    logger.info("OOD threshold (95th pctl of in-distribution min-JSD): %.5f", ood_threshold)
+    logger.info("OOD threshold (95th pctl of impostor min-JSD to profile centroid): %.5f",
+                ood_threshold)
 
     # Count OOD Torah batches
     all_min_jsd = np.concatenate([per_book_min_jsd[b] for b in book_names])
@@ -1455,7 +1527,7 @@ def main():
 
     # ---- Generate the Torah plots
 
-    # Target distribution matrix with OOD row
+    # Target distribution matrix with OOD row (calibrated)
     plot_confusion(
         per_book_argmin, book_names, profile_names,
         results / "05_confusion_matrix.png",
@@ -1463,6 +1535,16 @@ def main():
         ood_threshold=ood_threshold,
     )
     logger.info("Saved %s", results / "05_confusion_matrix.png")
+
+    # Raw attribution matrix (no OOD filter) — always shows the full signal
+    # even when the model is very confident and most Torah lands in OOD.
+    plot_confusion(
+        per_book_argmin, book_names, profile_names,
+        results / "05b_confusion_matrix_raw.png",
+        per_book_min_jsd=None,
+        ood_threshold=None,
+    )
+    logger.info("Saved %s", results / "05b_confusion_matrix_raw.png")
 
     plot_torah_jsd_traces(
         full_jsd, book_boundaries, book_names, profile_names,
