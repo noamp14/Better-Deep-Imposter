@@ -28,8 +28,8 @@ paste tokens into notebooks or chats.
 | `model.py` | `GaussianMsBERT`, `enable_mc_dropout`, `mc_embed` |
 | `distances.py` | JSD (moment-matched) + W2 (Phase 2 ablation) |
 | `losses.py` | `JSDContrastiveLoss`, `ImpostorPairDataset` |
-| `fetch_impostors.py` | Download Ben Sira + Pirkei Avot |
-| `tests/test_core.py` | 23 unit tests, no network required |
+| `fetch_corpora.py` | Download all 9 impostor + 5 Torah corpora from Sefaria |
+| `tests/test_core.py` | Unit tests, no network required |
 
 ## Quick checks
 
@@ -37,12 +37,11 @@ paste tokens into notebooks or chats.
 # Run the full test suite (no network, no model download)
 python -m unittest discover tests -v
 
-# Download the two impostor books
-python fetch_impostors.py corpora
+# Download all corpora from Sefaria
+python fetch_corpora.py
 ```
 
-After the fetch, `corpora/ben_sira.txt` and `corpora/pirkei_avot.txt` hold the
-cleaned Hebrew, ready for the pipeline.
+After the fetch, all corpus files are saved to `corpora/`, ready for the pipeline.
 
 ## What changed vs. the Colab prototype
 

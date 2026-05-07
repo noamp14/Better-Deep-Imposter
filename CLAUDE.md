@@ -32,8 +32,8 @@ python -m unittest tests.test_core -v
 # Fetch all impostor corpora from Sefaria
 python fetch_corpora.py corpora
 
-# Check which corpora are present and their chunk counts
-python check_corpora.py
+# Check which corpora are present
+python manifest.py
 ```
 
 Results are written to `results/multi/` (normal run) or `results/multi_frozen_var/` (`--freeze-var`).
