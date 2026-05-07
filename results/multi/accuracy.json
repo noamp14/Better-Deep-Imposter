@@ -1,19 +1,19 @@
 {
   "architecture": "per-book BookHeadBank",
-  "overall_acc": 1.0,
-  "n_correct": 341,
+  "overall_acc": 0.6304985337243402,
+  "n_correct": 215,
   "n_total": 341,
   "chance": 0.1,
   "per_author": {
     "ben_sira": 1.0,
-    "pirkei_avot": 1.0,
-    "mishnah_bava_metzia": 1.0,
-    "mishnah_shabbat": 1.0,
-    "mishnah_sanhedrin": 1.0,
-    "mishnah_bava_kamma": 1.0,
-    "mishnah_hullin": 1.0,
-    "tosefta_berakhot": 1.0,
-    "tosefta_shabbat": 1.0,
-    "tosefta_sanhedrin": 1.0
+    "pirkei_avot": 0.5416666666666666,
+    "mishnah_bava_metzia": 0.6,
+    "mishnah_shabbat": 0.8214285714285714,
+    "mishnah_sanhedrin": 0.5185185185185185,
+    "mishnah_bava_kamma": 0.045454545454545456,
+    "mishnah_hullin": 0.5,
+    "tosefta_berakhot": 0.65625,
+    "tosefta_shabbat": 0.47540983606557374,
+    "tosefta_sanhedrin": 0.723404255319149
   }
 }
