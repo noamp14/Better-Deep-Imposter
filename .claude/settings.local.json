@@ -1,12 +1,19 @@
 {
   "permissions": {
     "allow": [
-      "Bash(git add *)",
+      "Bash(git pull *)",
+      "Bash(git stash *)",
       "Bash(python -c ' *)",
+      "Bash(git add *)",
       "Bash(git commit -m ' *)",
       "Bash(git push *)",
-      "Bash(python)",
-      "Bash(python -c *)"
+      "Bash(git commit -m 'fix\\(colab\\): fix unterminated string in Step 2 print statement *)",
+      "Bash(python -c \"import ast, sys; ast.parse\\(open\\('run_multi_impostor.py'\\).read\\(\\)\\); print\\('syntax OK'\\)\")",
+      "Bash(git rm *)",
+      "Bash(python build_notebook.py)",
+      "Bash(python -c \"import json; nb=json.load\\(open\\('phase_b_colab.ipynb'\\)\\); print\\('Valid JSON,', len\\(nb['cells']\\), 'cells'\\)\")",
+      "Bash(rm build_notebook.py)",
+      "Bash(del build_notebook.py)"
     ]
   }
 }
