@@ -1,13 +1,12 @@
 {
   "architecture": "per-book BookHeadBank",
   "overall_acc": 1.0,
-  "n_correct": 341,
-  "n_total": 341,
-  "chance": 0.1,
+  "n_correct": 316,
+  "n_total": 316,
+  "chance": 0.1111,
   "per_author": {
     "ben_sira": 1.0,
     "pirkei_avot": 1.0,
-    "mishnah_bava_metzia": 1.0,
     "mishnah_shabbat": 1.0,
     "mishnah_sanhedrin": 1.0,
     "mishnah_bava_kamma": 1.0,

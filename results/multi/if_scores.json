@@ -1,33 +1,33 @@
 {
   "n_batches": 2417,
-  "n_anomalous": 1407,
-  "pct_anomalous": 58.21,
-  "mean_score": 0.00967,
+  "n_anomalous": 13,
+  "pct_anomalous": 0.54,
+  "mean_score": 0.0605,
   "per_book": {
     "genesis": {
       "n_batches": 534,
-      "n_anomalous": 389,
-      "mean_score": -0.0143
+      "n_anomalous": 4,
+      "mean_score": 0.05622
     },
     "exodus": {
       "n_batches": 544,
-      "n_anomalous": 292,
-      "mean_score": 0.01539
+      "n_anomalous": 3,
+      "mean_score": 0.06157
     },
     "leviticus": {
       "n_batches": 327,
-      "n_anomalous": 192,
-      "mean_score": 0.00914
+      "n_anomalous": 1,
+      "mean_score": 0.06325
     },
     "numbers": {
       "n_batches": 470,
-      "n_anomalous": 280,
-      "mean_score": 0.00533
+      "n_anomalous": 2,
+      "mean_score": 0.06023
     },
     "deuteronomy": {
       "n_batches": 542,
-      "n_anomalous": 254,
-      "mean_score": 0.0316
+      "n_anomalous": 3,
+      "mean_score": 0.06223
     }
   }
 }
