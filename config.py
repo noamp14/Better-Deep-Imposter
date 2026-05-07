@@ -76,11 +76,14 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     # Replacements chosen for size (>200 chunks) and genre diversity.
     # mishnah_ketubot was isolated far outside the Mishnah cluster in PCA
     # (its marriage-contract vocabulary, monetary formulae and Aramaic loanwords
-    # push it ~3 SD from the other tractates). Replaced with Bava Metzia which
-    # has the same civil-law register as Bava Kamma and clusters correctly.
-    CorpusSpec("mishnah_bava_metzia", ["Mishnah Bava Metzia", "Mishnah Bava Metziah", "Bava Metzia"],
+    # push it ~3 SD from the other tractates).
+    # mishnah_bava_metzia failed Sefaria fetch ("all refs exhausted") and was
+    # replaced with mishnah_bava_batra — same "three Bavot" civil cluster,
+    # 10 chapters covering property rights, commerce and inheritance.
+    CorpusSpec("mishnah_bava_batra", ["Mishnah Bava Batra"],
                role="impostor", era="~200 CE", genre="civil halakhah",
-               notes="10 chapters; found property, loans, wages — civil law; replaces mishnah_berakhot"),
+               notes="10 chapters; property rights, commerce, inheritance — "
+                     "replaces mishnah_bava_metzia (Sefaria fetch failed)"),
     CorpusSpec("mishnah_shabbat",  ["Mishnah Shabbat"],
                role="impostor", era="~200 CE", genre="legal halakhah",
                notes="24 chapters; casuistic Sabbath law"),
@@ -101,11 +104,11 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     CorpusSpec("tosefta_shabbat",  ["Tosefta Shabbat"],
                role="impostor", era="~250 CE", genre="tannaitic supplement",
                notes="Discursive supplement to Mishnah Shabbat"),
-    CorpusSpec("tosefta_bava_kamma", ["Tosefta Bava Kamma", "Tosefta Bava Kama"],
+    CorpusSpec("tosefta_bava_batra", ["Tosefta Bava Batra"],
                role="impostor", era="~250 CE", genre="tannaitic supplement",
-               notes="Civil tort/damages law; replaces tosefta_sanhedrin which "
-                     "quoted Torah judicial passages (Deut/Num) so heavily that "
-                     "its encoder embedding was artificially close to Torah"),
+               notes="11 chapters; property/commerce supplement — replaces "
+                     "tosefta_bava_kamma (Sefaria fetch failed) and "
+                     "tosefta_sanhedrin (quoted Torah too heavily)"),
 ]
 
 
