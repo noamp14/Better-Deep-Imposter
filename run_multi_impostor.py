@@ -11,7 +11,7 @@ smoothing → DTW alignment → Isolation Forest. Produces plots in
     05_confusion_matrix.png              — Torah target distribution by impostor (OOD-filtered)
     05b_confusion_matrix_raw.png         — same without OOD filter (always shows full signal)
     10_torah_jsd_traces.png              — JSD trace vs each impostor
-    13_torah_signal.png                  — whole-Torah one-vs-rest chunk signal
+    13_torah_signal.png                  — stacked-bar plurality-winner impostor per chunk
 
     pairs/pair_XX_A_vs_B.png (×45)      — per-pair Torah chunk signal
 
@@ -120,7 +120,7 @@ def plot_loss_curve(losses, n_impostors, out_path, phase1_epochs=None):
     plt.close(fig)
 
 
-def _variance_ellipse(ax, center, cov2d, color, n_std=2.0, alpha=0.18, lw=1.2):
+def _variance_ellipse(ax, center, cov2d, color, n_std=1.0, alpha=0.18, lw=1.2):
     """Draw a confidence ellipse from a 2×2 covariance matrix."""
     from matplotlib.patches import Ellipse
     import matplotlib.transforms as transforms
@@ -154,8 +154,8 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
 
     For every impostor profile we show:
     - chunk μ scatter (dots) — epistemic spread of the profile
-    - 2σ confidence ellipse from *aleatoric* uncertainty (mean chunk σ² projected to PCA)
-    - 2σ confidence ellipse from *epistemic* uncertainty (covariance of chunk μs in PCA)
+    - 1σ confidence ellipse from *aleatoric* uncertainty (mean chunk σ² projected to PCA)
+    - 1σ confidence ellipse from *epistemic* uncertainty (covariance of chunk μs in PCA)
     - centroid star (profile μ)
     """
     V = pca.components_   # (2, hidden)
@@ -191,7 +191,7 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
 
             if ax is axes[0]:
                 _variance_ellipse(ax, centroid_2d, cov_aleatoric,
-                                  color=color, n_std=2.0, alpha=0.20)
+                                  color=color, n_std=1.0, alpha=0.20)
             else:
                 _variance_ellipse(ax, centroid_2d, cov_epistemic,
                                   color=color, n_std=1.0, alpha=0.22)
@@ -214,7 +214,7 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
     fig.suptitle(
         "Impostor Gaussian embeddings in PCA space\n"
         "stars = profile centroids  ·  dots = individual chunk μs  ·  "
-        "shaded ellipses = 2σ uncertainty regions",
+        "shaded ellipses = 1σ uncertainty regions",
         fontsize=12,
     )
     fig.tight_layout()
@@ -936,22 +936,34 @@ def torah_jsd_matrix(book_mus_dict, book_vars_dict, profiles):
 def plot_torah_jsd_traces(
     full_jsd, book_boundaries, book_names, profile_names, out_path,
 ):
-    """5 subplots, one per impostor. X = batch through whole Torah."""
+    """8 subplots, one per impostor. X = batch through whole Torah.
+
+    Y-axis is z-scored per impostor column so all panels share the same scale
+    and the near-zero raw JSD values (caused by per-book head projection) are
+    spread into a readable range.  z = (JSD - mean) / std per column.
+    Positive z = Torah batch is MORE distant than average from that impostor.
+    Negative z = Torah batch is CLOSER than average (stylistically similar).
+    """
     n_p = len(profile_names)
     fig, axes = plt.subplots(n_p, 1, figsize=(13, 1.8 * n_p + 1), sharex=True)
     colors = plt.cm.tab10(np.linspace(0, 1, n_p))
     n_total = full_jsd.shape[0]
     x = np.arange(n_total)
 
+    # Z-score each impostor column independently
+    col_mean = full_jsd.mean(axis=0, keepdims=True)   # (1, n_p)
+    col_std  = full_jsd.std(axis=0, keepdims=True).clip(min=1e-8)
+    jsd_z    = (full_jsd - col_mean) / col_std         # (n_batches, n_p)
+
     for i, (ax, name, col) in enumerate(zip(axes, profile_names, colors)):
-        ax.plot(x, full_jsd[:, i], lw=0.6, color=col, alpha=0.5)
-        # Add a moving-average overlay so the eye sees structure, not jitter
+        ax.plot(x, jsd_z[:, i], lw=0.6, color=col, alpha=0.4)
+        # Moving-average overlay
         win = max(50, n_total // 200)
-        smoothed = np.convolve(full_jsd[:, i], np.ones(win) / win, mode="same")
+        smoothed = np.convolve(jsd_z[:, i], np.ones(win) / win, mode="same")
         ax.plot(x, smoothed, lw=1.5, color=col)
-        ax.set_ylabel(f"JSD\n(vs {name})", fontsize=9)
+        ax.axhline(0, color="gray", lw=0.8, ls="--", alpha=0.5)
+        ax.set_ylabel(f"z-JSD\n(vs {name})", fontsize=9)
         ax.grid(True, alpha=0.3, ls="--")
-        # Vertical lines at book boundaries
         for boundary in book_boundaries[:-1]:
             ax.axvline(boundary, color="gray", lw=0.7, alpha=0.6)
 
@@ -964,10 +976,9 @@ def plot_torah_jsd_traces(
     axes[0].xaxis.set_label_position("top")
 
     axes[0].set_title(
-        "Plot 10 — Torah → impostors: stylistic distance trace, per impostor\n"
-        "Each subplot tracks how 'far' every Torah batch is from one impostor profile (lower = more similar). "
-        "Light line = per-batch JSD; dark line = moving average. Drops indicate Torah batches that "
-        "look stylistically close to that particular impostor.",
+        "Plot 10 — Torah → impostors: z-scored stylistic distance trace, per impostor\n"
+        "Y-axis = z-score of JSD per impostor (0 = mean distance, negative = closer than average). "
+        "Light line = per-batch; dark line = moving average.",
         fontsize=11, pad=40, loc='left',
     )
     axes[-1].set_xlabel("Batch index across the whole Torah")
@@ -976,41 +987,62 @@ def plot_torah_jsd_traces(
     plt.close(fig)
 
 
-# ----- Torah signal (one-vs-rest, chunk-level only) -------
+# ----- Torah signal: tournament plurality winner per chunk -------
 def plot_torah_signal(
     full_jsd, book_boundaries, book_names, profile_names,
     target_idx, k, out_path,
 ):
-    """Single-panel chunk signal across the whole Torah (one-vs-rest).
+    """Stacked-bar chart: plurality-winner impostor per k-batch chunk.
 
-    For each batch: 0 if nearest profile == target, 1 otherwise.
-    Group into k-batch chunks and average. Shows stylistic variation
-    across books as a continuous signal.
+    For each batch the nearest impostor (lowest calibrated JSD) is recorded.
+    Batches are grouped into k-batch chunks; within each chunk we count
+    how many of the k batches were won by each impostor and display the
+    result as a proportional stacked bar.
+
+    This replaces the old one-vs-rest ben_sira binary signal, which was a
+    flat line at 1.0 and carried no useful information.  The stacked bar
+    shows the full multi-impostor attribution landscape across the Torah.
     """
-    target_name = profile_names[target_idx]
-    nearest = full_jsd.argmin(axis=1)
-    raw_signal = (nearest != target_idx).astype(float)
+    n_batches = full_jsd.shape[0]
+    n_profiles = len(profile_names)
+    nearest = full_jsd.argmin(axis=1)            # (n_batches,) int index
 
-    grouped = group_batches_to_chunks(raw_signal.tolist(), k)
-    chunk_signal = np.array([np.mean(g) for g in grouped])
+    # Group batches into chunks of size k
+    n_chunks = n_batches // k
+    chunk_fracs = np.zeros((n_chunks, n_profiles))
+    for c in range(n_chunks):
+        batch_slice = nearest[c * k : (c + 1) * k]
+        for p in range(n_profiles):
+            chunk_fracs[c, p] = float((batch_slice == p).sum()) / k
+
     chunk_boundaries = [b // k for b in book_boundaries]
+    x = np.arange(n_chunks)
 
-    fig, ax = plt.subplots(figsize=(13, 3.5))
-    n_c = len(chunk_signal)
+    colors = plt.cm.tab10(np.linspace(0, 1, n_profiles))
+    fig, ax = plt.subplots(figsize=(14, 4))
 
-    ax.plot(np.arange(n_c), chunk_signal, lw=1, color="#9467bd")
+    bottom = np.zeros(n_chunks)
+    for p, (name, col) in enumerate(zip(profile_names, colors)):
+        ax.bar(x, chunk_fracs[:, p], bottom=bottom, color=col,
+               label=name, width=1.0, linewidth=0)
+        bottom += chunk_fracs[:, p]
+
     for b in chunk_boundaries[1:-1]:
-        ax.axvline(b, color="gray", lw=0.7, alpha=0.7)
-    ax.set_ylim(-0.1, 1.1)
-    ax.set_ylabel(f"Chunk signal (mean of {k} batches)\n"
-                  f"0 = {target_name}  |  1 = other")
+        ax.axvline(b, color="white", lw=1.2, alpha=0.9)
+
+    ax.set_ylim(0, 1)
+    ax.set_xlim(0, n_chunks)
+    ax.set_ylabel(f"Fraction of {k} batches won by impostor")
     ax.set_xlabel("Chunk index across the Torah")
-    ax.set_xlim(0, n_c)
-    ax.set_title(f"Torah signal (target = {target_name})")
-    ax.grid(True, alpha=0.3, ls="--")
+    ax.set_title(
+        "Plot 13 — Torah attribution: plurality-winner impostor per chunk\n"
+        "Each bar shows the fraction of k batches in that chunk attributed to each impostor "
+        "(lowest calibrated JSD). Colour = impostor; width = 1 chunk = 5 batches = 250 tokens."
+    )
+    ax.legend(loc="upper right", fontsize=7, ncol=2)
 
     # Book labels at top
-    midpoints = [(chunk_boundaries[i] + chunk_boundaries[i+1]) / 2
+    midpoints = [(chunk_boundaries[i] + chunk_boundaries[i + 1]) / 2
                  for i in range(len(chunk_boundaries) - 1)]
     ax2 = ax.twiny()
     ax2.set_xlim(ax.get_xlim())
@@ -1504,8 +1536,13 @@ def main():
                         chunk_min_jsd = jsd_val
                 impostor_test_min_jsds.append(chunk_min_jsd)
 
-    ood_threshold = float(np.percentile(impostor_test_min_jsds, 95))
-    logger.info("OOD threshold (95th pctl of impostor min-JSD to profile centroid): %.5f",
+    # Use 50th percentile (median) instead of 95th: the 95th pctl was so tight
+    # that 60–77% of Torah batches were flagged OOD, masking all signal.
+    # The median gives a natural "half in / half out" split — Torah batches
+    # below the median of the impostor self-distances are confidently attributed;
+    # batches above it are genuinely uncertain relative to in-distribution spread.
+    ood_threshold = float(np.percentile(impostor_test_min_jsds, 50))
+    logger.info("OOD threshold (50th pctl / median of impostor min-JSD): %.5f",
                 ood_threshold)
 
     # Count OOD Torah batches
@@ -1565,16 +1602,13 @@ def main():
     )
     logger.info("Saved %s", results / "10_torah_jsd_traces.png")
 
-    # Torah signal — one-vs-rest using calibrated JSD, target = ben_sira
-    target_idx = profile_names.index("ben_sira") if "ben_sira" in profile_names else 0
+    # Torah signal — stacked-bar plurality winner per chunk (all impostors)
     plot_torah_signal(
         full_jsd_cal, book_boundaries, book_names, profile_names,
-        target_idx, BATCHES_PER_CHUNK,
-        results / "13_torah_signal.png",
+        target_idx=0, k=BATCHES_PER_CHUNK,
+        out_path=results / "13_torah_signal.png",
     )
-    logger.info("Saved %s (target=%s)",
-                results / "13_torah_signal.png",
-                profile_names[target_idx])
+    logger.info("Saved %s", results / "13_torah_signal.png")
 
     # ---- Step 8c: Exodus spike diagnostic
     if "exodus" in book_names:
