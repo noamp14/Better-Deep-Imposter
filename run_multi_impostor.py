@@ -168,27 +168,39 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
         "Epistemic uncertainty  (spread of chunk μs)",
     ]
 
+    # Collect ALL chunk positions first so we can set axis limits from the
+    # scatter data only — ignoring ellipse extent.  Large aleatoric ellipses
+    # (Ben Sira, Pirkei Avot) otherwise force the axes to zoom out so far
+    # that the cluster dots become invisible.
+    all_chunks_2d = []
+    per_prof_data = []
+    for color, prof in zip(colors, profiles):
+        mus_np  = prof.chunk_mus.numpy()
+        vars_np = prof.chunk_vars.numpy()
+        chunk_2d    = pca.transform(mus_np)
+        centroid_2d = pca.transform(prof.mu.numpy().reshape(1, -1))[0]
+        mean_var_H  = vars_np.mean(axis=0)
+        cov_aleatoric = (V * mean_var_H[None, :]) @ V.T
+        cov_epistemic = np.cov(chunk_2d.T) if chunk_2d.shape[0] > 1 \
+            else np.eye(2) * 1e-6
+        all_chunks_2d.append(chunk_2d)
+        per_prof_data.append((color, prof, chunk_2d, centroid_2d,
+                              cov_aleatoric, cov_epistemic))
+
+    # Axis limits: 5th–95th percentile of chunk scatter + 10% padding
+    all_pts = np.concatenate(all_chunks_2d, axis=0)
+    pad = 0.10
+    x_lo, x_hi = np.percentile(all_pts[:, 0], [2, 98])
+    y_lo, y_hi = np.percentile(all_pts[:, 1], [2, 98])
+    xr, yr = x_hi - x_lo, y_hi - y_lo
+    xlim = (x_lo - pad * xr, x_hi + pad * xr)
+    ylim = (y_lo - pad * yr, y_hi + pad * yr)
+
     for ax, title in zip(axes, titles):
-        for color, prof in zip(colors, profiles):
-            mus_np   = prof.chunk_mus.numpy()    # (n_chunks, H)
-            vars_np  = prof.chunk_vars.numpy()   # (n_chunks, H)  — diagonal variances
+        for (color, prof, chunk_2d, centroid_2d,
+             cov_aleatoric, cov_epistemic) in per_prof_data:
 
-            chunk_2d    = pca.transform(mus_np)  # (n_chunks, 2)
-            centroid_2d = pca.transform(prof.mu.numpy().reshape(1, -1))[0]
-
-            # ---- chunk scatter ----
-            ax.scatter(chunk_2d[:, 0], chunk_2d[:, 1], c=[color], s=18,
-                       alpha=0.35, zorder=3)
-
-            # ---- aleatoric ellipse: project mean per-chunk variance into PCA ----
-            mean_var_H = vars_np.mean(axis=0)           # (H,) — mean diagonal var
-            # Projected 2×2 cov: V @ diag(mean_var_H) @ V.T
-            cov_aleatoric = (V * mean_var_H[None, :]) @ V.T   # (2, 2)
-
-            # ---- epistemic ellipse: covariance of the chunk μ cloud in PCA ----
-            cov_epistemic = np.cov(chunk_2d.T) if chunk_2d.shape[0] > 1 \
-                else np.eye(2) * 1e-6
-
+            # ---- aleatoric / epistemic ellipse (drawn first, under dots) ----
             if ax is axes[0]:
                 _variance_ellipse(ax, centroid_2d, cov_aleatoric,
                                   color=color, n_std=1.0, alpha=0.20)
@@ -196,11 +208,18 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
                 _variance_ellipse(ax, centroid_2d, cov_epistemic,
                                   color=color, n_std=1.0, alpha=0.22)
 
+            # ---- chunk scatter (drawn on top of ellipse) ----
+            ax.scatter(chunk_2d[:, 0], chunk_2d[:, 1], c=[color], s=18,
+                       alpha=0.50, zorder=4)
+
             # ---- centroid star ----
             ax.plot(*centroid_2d, "*", ms=20, color=color,
                     markeredgecolor="black", markeredgewidth=1.0,
                     zorder=5, label=prof.name)
 
+        # Lock axes to scatter range so ellipses don't zoom out
+        ax.set_xlim(xlim)
+        ax.set_ylim(ylim)
         ax.set_title(title, fontsize=11, fontweight="bold")
         ax.set_xlabel(
             f"Stylistic axis 1  ({pca.explained_variance_ratio_[0]*100:.1f}%)"
@@ -950,24 +969,32 @@ def plot_torah_jsd_traces(
     n_total = full_jsd.shape[0]
     x = np.arange(n_total)
 
-    # Z-score each impostor column independently
-    col_mean = full_jsd.mean(axis=0, keepdims=True)   # (1, n_p)
-    col_std  = full_jsd.std(axis=0, keepdims=True).clip(min=1e-8)
-    jsd_z    = (full_jsd - col_mean) / col_std         # (n_batches, n_p)
+    # Per-book normalization: for each batch subtract the mean JSD of its Torah
+    # book, then divide by the global std across all Torah batches.
+    # This shows within-book variation — whether a passage in e.g. Leviticus is
+    # closer or farther than the *average Leviticus batch* to each impostor.
+    # Book-to-book level differences become visible as baseline shifts between
+    # the vertical dividers.
+    # Step 1: build a per-batch mean vector using book membership
+    book_mean = np.zeros_like(full_jsd)   # (n_batches, n_p)
+    for bi in range(len(book_boundaries) - 1):
+        lo, hi = book_boundaries[bi], book_boundaries[bi + 1]
+        book_mean[lo:hi] = full_jsd[lo:hi].mean(axis=0, keepdims=True)
+    # Step 2: subtract per-book mean, divide by global std per impostor column
+    col_std  = full_jsd.std(axis=0).clip(min=1e-8)   # (n_p,)
+    jsd_norm = (full_jsd - book_mean) / col_std[None, :]  # (n_batches, n_p)
 
     for i, (ax, name, col) in enumerate(zip(axes, profile_names, colors)):
-        ax.plot(x, jsd_z[:, i], lw=0.6, color=col, alpha=0.4)
-        # Moving-average overlay
+        ax.plot(x, jsd_norm[:, i], lw=0.6, color=col, alpha=0.4)
         win = max(50, n_total // 200)
-        smoothed = np.convolve(jsd_z[:, i], np.ones(win) / win, mode="same")
+        smoothed = np.convolve(jsd_norm[:, i], np.ones(win) / win, mode="same")
         ax.plot(x, smoothed, lw=1.5, color=col)
         ax.axhline(0, color="gray", lw=0.8, ls="--", alpha=0.5)
-        ax.set_ylabel(f"z-JSD\n(vs {name})", fontsize=9)
+        ax.set_ylabel(f"norm-JSD\n(vs {name})", fontsize=9)
         ax.grid(True, alpha=0.3, ls="--")
         for boundary in book_boundaries[:-1]:
             ax.axvline(boundary, color="gray", lw=0.7, alpha=0.6)
 
-    # Book-name labels along the top axis
     midpoints = [(book_boundaries[i] + book_boundaries[i+1]) / 2
                  for i in range(len(book_boundaries) - 1)]
     axes[0].set_xticks(midpoints)
@@ -976,9 +1003,9 @@ def plot_torah_jsd_traces(
     axes[0].xaxis.set_label_position("top")
 
     axes[0].set_title(
-        "Plot 10 — Torah → impostors: z-scored stylistic distance trace, per impostor\n"
-        "Y-axis = z-score of JSD per impostor (0 = mean distance, negative = closer than average). "
-        "Light line = per-batch; dark line = moving average.",
+        "Plot 10 — Torah → impostors: per-book normalised JSD trace\n"
+        "Y = (JSD − book_mean) / global_std per impostor.  0 = average for that Torah book. "
+        "Negative = passage closer than average (more similar). Light = per-batch; dark = moving avg.",
         fontsize=11, pad=40, loc='left',
     )
     axes[-1].set_xlabel("Batch index across the whole Torah")
@@ -1536,17 +1563,20 @@ def main():
                         chunk_min_jsd = jsd_val
                 impostor_test_min_jsds.append(chunk_min_jsd)
 
-    # Use 50th percentile (median) instead of 95th: the 95th pctl was so tight
-    # that 60–77% of Torah batches were flagged OOD, masking all signal.
-    # The median gives a natural "half in / half out" split — Torah batches
-    # below the median of the impostor self-distances are confidently attributed;
-    # batches above it are genuinely uncertain relative to in-distribution spread.
-    ood_threshold = float(np.percentile(impostor_test_min_jsds, 50))
-    logger.info("OOD threshold (50th pctl / median of impostor min-JSD): %.5f",
+    # Torah-centric OOD threshold: use the 95th percentile of Torah's OWN
+    # min-JSD distribution instead of the impostors' self-distances.
+    # Rationale: per-book heads make impostor self-JSD collapse to ~0, so any
+    # Torah batch always looks "far" by that scale — 100% OOD regardless of
+    # the percentile used.  Torah-centric calibration asks "which Torah batches
+    # are unusually far from all profiles RELATIVE TO THE REST OF TORAH?" —
+    # the top 5% most extreme Torah batches are flagged OOD; the other 95%
+    # get attributed to the nearest impostor.
+    all_min_jsd = np.concatenate([per_book_min_jsd[b] for b in book_names])
+    ood_threshold = float(np.percentile(all_min_jsd, 95))
+    logger.info("OOD threshold (95th pctl of Torah min-JSD — Torah-centric): %.5f",
                 ood_threshold)
 
-    # Count OOD Torah batches
-    all_min_jsd = np.concatenate([per_book_min_jsd[b] for b in book_names])
+    # Count OOD Torah batches (all_min_jsd already computed above)
     n_ood_torah = int((all_min_jsd > ood_threshold).sum())
     logger.info("Torah batches marked OOD: %d / %d (%.1f%%)",
                 n_ood_torah, total_batches, 100 * n_ood_torah / total_batches)
