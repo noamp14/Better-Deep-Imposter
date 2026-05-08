@@ -1,11 +1,62 @@
-# Deep Impostor for Old Testament — Phase 0
+# Deep Impostor for Old Testament — Phase B
 
-Hardened prototype: Jacob Shulman & Noam Anteby, Braude College
+**Jacob Shulman & Noam Anteby, Braude College**  
 Advisors: Prof. Zeev Volkovich, Dr. Renata Avros
 
-This is the refactored, tested baseline before scaling to the full 10-impostor
-pipeline. Nothing here changes the methodology — it cleans up the Colab
-prototype into something modular, reproducible, and unit-tested.
+Applies the Deep Impostor method (Volkovich-Avros 2025) to Hebrew biblical authorship analysis.  
+The pipeline trains MsBERT (`dicta-il/MsBERT`) with contrastive learning using Gaussian embeddings
+and Jensen-Shannon Divergence, then compares the five Torah books against a set of impostor corpora
+to produce stylometric attribution signals.
+
+---
+
+## Architecture
+
+```
+MsBERT backbone  →  [CLS] hidden state (768-dim)
+                           ↓
+                  BookHeadBank (one head pair per impostor book)
+                  ┌─────────────────────────────────────────────┐
+                  │  book_A: mean_head_A  →  μ_A                │
+                  │          var_head_A   →  σ²_A               │
+                  │  book_B: mean_head_B  →  μ_B  ...           │
+                  └─────────────────────────────────────────────┘
+                           ↓
+              Contrastive JSD loss (same-author / diff-author pairs)
+                           ↓
+              AuthorProfile (μ, σ²) per impostor book
+                           ↓
+              Torah attribution via min-JSD + Isolation Forest OOD
+```
+
+**Key design choices:**
+- Each impostor book has its own `(mean_head, var_head)` pair → no gradient competition between μ and σ² heads; no freeze schedule needed
+- `CHUNK_SIZE = 50` tokens (one MsBERT batch); `BATCHES_PER_CHUNK = 5` (250 tokens = one signal sample)
+- Single-phase training (20 epochs); encoder LR = 2e-5, head LR = 1e-4
+- OOD threshold calibrated Torah-centrically: 95th percentile of Torah's own min-JSD distribution
+
+---
+
+## Impostor Corpora
+
+10 texts spanning ~180 BCE – ~250 CE across three genre clusters:
+
+| Corpus | Era | Genre |
+|--------|-----|-------|
+| Ben Sira | ~180 BCE | Wisdom / apocrypha |
+| Pirkei Avot | ~200 CE | Ethical maxims |
+| Mishnah Shabbat | ~200 CE | Legal halakhah |
+| Mishnah Sanhedrin | ~200 CE | Legal halakhah |
+| Mishnah Bava Kamma | ~200 CE | Civil halakhah |
+| Mishnah Bava Batra | ~200 CE | Civil halakhah |
+| Mishnah Hullin | ~200 CE | Ritual halakhah |
+| Tosefta Berakhot | ~250 CE | Tannaitic supplement |
+| Tosefta Shabbat | ~250 CE | Tannaitic supplement |
+| Tosefta Bava Batra | ~250 CE | Tannaitic supplement |
+
+All corpora are fetched from the [Sefaria API](https://www.sefaria.org/developers). The `config.py` file is the single source of truth — all corpus additions/changes go there only.
+
+---
 
 ## Installation
 
@@ -13,49 +64,100 @@ prototype into something modular, reproducible, and unit-tested.
 pip install -r requirements.txt
 ```
 
-You do **not** need a HuggingFace token. `dicta-il/MsBERT` is a public model
-and `AutoModel.from_pretrained` loads it anonymously. If you hit a 401,
-double-check the model name or pass a token via `HF_TOKEN` env var — but don't
-paste tokens into notebooks or chats.
+No HuggingFace token needed — `dicta-il/MsBERT` is a public model.
 
-## Module layout
+---
 
-| File | Purpose |
-|---|---|
-| `utils.py` | `set_seed`, `setup_logging`, project constants |
-| `preprocessing.py` | Hebrew cleaning (strip Niqqud/Teamim), token chunking |
-| `data.py` | Sefaria API fetcher, local corpus I/O |
-| `model.py` | `GaussianMsBERT`, `enable_mc_dropout`, `mc_embed` |
-| `distances.py` | JSD (moment-matched) + W2 (Phase 2 ablation) |
-| `losses.py` | `JSDContrastiveLoss`, `ImpostorPairDataset` |
-| `fetch_corpora.py` | Download all 9 impostor + 5 Torah corpora from Sefaria |
-| `tests/test_core.py` | Unit tests, no network required |
+## Running the Pipeline
 
-## Quick checks
+### On Google Colab (recommended — T4 GPU)
+
+Use `phase_b_colab.ipynb`. Steps:
+1. Set runtime to **T4 GPU** and restart
+2. Pull the latest code:
+   ```python
+   !git reset --hard origin/main
+   !rm -rf results/multi
+   ```
+3. Fetch corpora (first run only):
+   ```python
+   !python fetch_corpora.py corpora
+   ```
+4. Run all notebook cells in order
+
+### Locally
 
 ```bash
-# Run the full test suite (no network, no model download)
-python -m unittest discover tests -v
+# Fetch all corpora from Sefaria
+python fetch_corpora.py corpora
 
-# Download all corpora from Sefaria
-python fetch_corpora.py
+# Run the full pipeline
+python run_multi_impostor.py
+
+# Run unit tests (no network or model download required)
+python -m unittest discover tests -v
 ```
 
-After the fetch, all corpus files are saved to `corpora/`, ready for the pipeline.
+---
 
-## What changed vs. the Colab prototype
+## Module Layout
 
-- **Reproducibility.** `set_seed(42)` covers `random`, NumPy, PyTorch (CPU + CUDA), and cuDNN determinism.
-- **Logging.** Every module uses a named logger under `deep_impostor.*`; no more bare `print` calls in library code.
-- **Modular imports.** The monolithic script is split into six modules plus tests, so Phase 1/2 additions slot in without touching the rest.
-- **Variance floor.** `GaussianMsBERT` adds `+1e-6` after Softplus so downstream JSD/W2 never divides by zero.
-- **MC Dropout guard.** `enable_mc_dropout` returns the count of activated layers; `mc_embed` warns if it's zero (silent no-op would collapse epistemic variance).
-- **Uncertainty decomposition.** `mc_embed` returns aleatoric + epistemic + total variance separately, per Kendall & Gal (2017). Phase A documents only total variance; splitting them is genuine novelty worth writing up in Chapter 1.2.5.
-- **W2 distance.** Closed-form Wasserstein-2 between diagonal Gaussians added now so Phase 2's JSD-vs-W2 ablation is a one-line swap.
-- **Tests.** 23 unit tests covering: Niqqud+Teamim stripping (including exhaustive codepoint coverage), chunking edge cases, JSD identity/symmetry/monotonicity/batch shape, W2 identity/symmetry, and deterministic seeding across three RNGs.
+| Module | Role |
+|--------|------|
+| `config.py` | Single source of truth for all corpora. Add/replace impostors here only. |
+| `model.py` | `MsBERTEncoder` (shared backbone) + `BookHeadBank` (per-book μ/σ² heads). Also `GaussianMsBERT` for legacy/ablations. |
+| `distances.py` | `jsd_gaussian`: moment-matched JSD between diagonal Gaussians. `w2_gaussian_diag`: closed-form Wasserstein-2. |
+| `losses.py` | `JSDContrastiveLoss`: hinge loss. `ChunkPairDataset`: balanced same/diff-author pair sampler (equal pairs per author). |
+| `profiles.py` | `build_profile`: aggregates chunk embeddings via law of total variance → `AuthorProfile(μ, σ², chunk_mus, chunk_vars)`. |
+| `preprocessing.py` | `clean_hebrew`: strips Niqqud+Teamim (U+0591–U+05C7). `chunk_tokens`: non-overlapping fixed-size chunks. |
+| `data.py` | Sefaria chapter-by-chapter fetcher with exponential-backoff retry on 403/429/503. |
+| `utils.py` | `MODEL_NAME`, `CHUNK_SIZE`, `BATCHES_PER_CHUNK`, `set_seed`, `setup_logging`. |
+| `run_multi_impostor.py` | Main pipeline (Steps 1–10). Trains, profiles, evaluates, plots, runs pair tournament + Isolation Forest. |
+| `fetch_corpora.py` | CLI wrapper to download all corpora. |
+| `manifest.py` | Check which corpus files are present locally. |
 
-## Next up (Phase 1)
+---
 
-Add the other 8 impostor corpora (Arad Ostraca, Mesha Stele, 1QS, Siloam,
-Lachish, Gezer, 4QMMT, Bar Kokhba). These are epigraphic and not on Sefaria —
-need Brown's Inscriptions of Israel/Palestine, Dicta's DSS corpus, etc.
+## Output Files (`results/multi/`)
+
+| File | Description |
+|------|-------------|
+| `01_loss_curve.png` | Contrastive training loss per epoch |
+| `04_multi_pca.png` | Impostor embeddings in PCA space — chunk scatter + 1σ uncertainty ellipses (aleatoric & epistemic) |
+| `05_confusion_matrix.png` | Torah attribution by impostor — OOD-filtered (Torah-centric threshold) |
+| `05b_confusion_matrix_raw.png` | Same without OOD filter — shows full attribution signal |
+| `10_torah_jsd_traces.png` | Per-book normalised JSD trace per impostor across the Torah |
+| `13_torah_signal.png` | Stacked-bar plurality-winner impostor per chunk across all 5 Torah books |
+| `14_isolation_forest.png` | Isolation Forest anomaly scores across Torah batches |
+| `accuracy.json` | Impostor held-out test accuracy (per-author + overall) |
+| `if_scores.json` | Isolation Forest OOD breakdown per Torah book |
+| `pairs/pair_XX_A_vs_B.png` | C(8,2) = 28 pairwise Torah attribution signals |
+| `tournament/11a_tournament_heatmap.png` | Average vote share per Torah book × impostor |
+| `tournament/11b_votes_<book>.png` | Per-chunk vote distribution for each Torah book |
+| `tournament/11c_vote_matrix.json` | Raw vote data for all 483 Torah chunks |
+
+---
+
+## Key Results
+
+| Metric | Value |
+|--------|-------|
+| Impostor classification accuracy | **100%** (269/269 held-out chunks) |
+| Torah OOD (Isolation Forest) | **5.5%** (134/2417 batches) |
+| Strongest Torah stylometric match | **Tosefta Berakhot + Tosefta Shabbat** (~20% vote share each) |
+| Most distant from Torah | **Mishnah Hullin** (~3% vote share) |
+| Deuteronomy distinctiveness | Slightly higher OOD rate (9.6%) — consistent with its unique rhetorical style |
+
+### Scientific Interpretation
+
+The pair tournament shows Torah's closest stylometric neighbours are the **Tosefta texts** (Berakhot + Shabbat), which blend biblical register with Tannaitic Hebrew. **Ben Sira** (~180 BCE) ranks third — closer to Torah than any Mishnah text. **Leviticus** shows higher affinity with Mishnah Sanhedrin and Bava Kamma (legal texts), consistent with its priestly legal code. **Mishnah Hullin** (terse dietary law listings) is the most distant from Torah's narrative prose.
+
+---
+
+## Tests
+
+```bash
+python -m unittest discover tests -v
+```
+
+Unit tests cover: Niqqud/Teamim stripping, token chunking edge cases, JSD identity/symmetry/monotonicity/batch shape, W2 identity/symmetry, deterministic seeding.
