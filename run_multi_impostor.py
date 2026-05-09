@@ -150,28 +150,25 @@ def _variance_ellipse(ax, center, cov2d, color, n_std=1.0, alpha=0.18, lw=1.2):
 
 
 def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
-    """PCA scatter with full Gaussian uncertainty visualisation.
+    """Single-panel PCA scatter showing the full Gaussian distribution per book.
 
-    For every impostor profile we show:
-    - chunk μ scatter (dots) — epistemic spread of the profile
-    - 1σ confidence ellipse from *aleatoric* uncertainty (mean chunk σ² projected to PCA)
-    - 1σ confidence ellipse from *epistemic* uncertainty (covariance of chunk μs in PCA)
-    - centroid star (profile μ)
+    For every impostor profile we show (all on one axis):
+    - chunk μ scatter (small dots)  — raw epistemic spread of the corpus
+    - filled 1σ ellipse (aleatoric) — mean σ² from the var head, projected to 2-D
+    - dashed 1σ ellipse (epistemic) — covariance of chunk μs in PCA space
+    - centroid star (★)             — profile μ (aggregated mean over all chunks)
+
+    The two ellipses together give the full picture of the Gaussian distribution:
+    aleatoric = model's own uncertainty per token; epistemic = stylistic spread
+    across the corpus.  Axis limits are clamped to the 2nd–98th percentile of
+    the chunk scatter so large outlier ellipses cannot zoom the axes out.
     """
     V = pca.components_   # (2, hidden)
 
-    fig, axes = plt.subplots(1, 2, figsize=(18, 7))
+    fig, ax = plt.subplots(figsize=(12, 8))
     colors = plt.cm.tab10(np.linspace(0, 1, len(profiles)))
 
-    titles = [
-        "Aleatoric uncertainty  (mean σ² from var head)",
-        "Epistemic uncertainty  (spread of chunk μs)",
-    ]
-
-    # Collect ALL chunk positions first so we can set axis limits from the
-    # scatter data only — ignoring ellipse extent.  Large aleatoric ellipses
-    # (Ben Sira, Pirkei Avot) otherwise force the axes to zoom out so far
-    # that the cluster dots become invisible.
+    # Pre-compute everything and collect chunk positions for axis clamping
     all_chunks_2d = []
     per_prof_data = []
     for color, prof in zip(colors, profiles):
@@ -187,7 +184,9 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
         per_prof_data.append((color, prof, chunk_2d, centroid_2d,
                               cov_aleatoric, cov_epistemic))
 
-    # Axis limits: 5th–95th percentile of chunk scatter + 10% padding
+    # Axis limits: 2nd–98th percentile of chunk scatter + 10% padding.
+    # Derived from scatter positions only — ellipse extent is ignored so that
+    # large aleatoric ellipses (e.g. Ben Sira) don't zoom the axes out.
     all_pts = np.concatenate(all_chunks_2d, axis=0)
     pad = 0.10
     x_lo, x_hi = np.percentile(all_pts[:, 0], [2, 98])
@@ -196,45 +195,53 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
     xlim = (x_lo - pad * xr, x_hi + pad * xr)
     ylim = (y_lo - pad * yr, y_hi + pad * yr)
 
-    for ax, title in zip(axes, titles):
-        for (color, prof, chunk_2d, centroid_2d,
-             cov_aleatoric, cov_epistemic) in per_prof_data:
+    for (color, prof, chunk_2d, centroid_2d,
+         cov_aleatoric, cov_epistemic) in per_prof_data:
 
-            # ---- aleatoric / epistemic ellipse (drawn first, under dots) ----
-            if ax is axes[0]:
-                _variance_ellipse(ax, centroid_2d, cov_aleatoric,
-                                  color=color, n_std=1.0, alpha=0.20)
-            else:
-                _variance_ellipse(ax, centroid_2d, cov_epistemic,
-                                  color=color, n_std=1.0, alpha=0.22)
+        # 1. Aleatoric ellipse — solid fill, lower alpha (drawn first, bottom layer)
+        _variance_ellipse(ax, centroid_2d, cov_aleatoric,
+                          color=color, n_std=1.0, alpha=0.18)
 
-            # ---- chunk scatter (drawn on top of ellipse) ----
-            ax.scatter(chunk_2d[:, 0], chunk_2d[:, 1], c=[color], s=18,
-                       alpha=0.50, zorder=4)
+        # 2. Epistemic ellipse — dashed border only, no fill (drawn second)
+        _variance_ellipse(ax, centroid_2d, cov_epistemic,
+                          color=color, n_std=1.0, alpha=0.0)
+        # Re-draw the epistemic ellipse as a dashed contour on top
+        vals, vecs = np.linalg.eigh(cov_epistemic)
+        vals = np.maximum(vals, 0)
+        angle = np.degrees(np.arctan2(vecs[1, -1], vecs[0, -1]))
+        w, h = 2.0 * np.sqrt(vals[-1]), 2.0 * np.sqrt(vals[0])
+        from matplotlib.patches import Ellipse as _Ell
+        ep_ell = _Ell(xy=centroid_2d, width=w, height=h, angle=angle,
+                      edgecolor=color, facecolor="none",
+                      linewidth=1.5, linestyle="--", zorder=3)
+        ax.add_patch(ep_ell)
 
-            # ---- centroid star ----
-            ax.plot(*centroid_2d, "*", ms=20, color=color,
-                    markeredgecolor="black", markeredgewidth=1.0,
-                    zorder=5, label=prof.name)
+        # 3. Chunk scatter dots — on top of ellipses
+        ax.scatter(chunk_2d[:, 0], chunk_2d[:, 1], c=[color], s=20,
+                   alpha=0.55, zorder=4)
 
-        # Lock axes to scatter range so ellipses don't zoom out
-        ax.set_xlim(xlim)
-        ax.set_ylim(ylim)
-        ax.set_title(title, fontsize=11, fontweight="bold")
-        ax.set_xlabel(
-            f"Stylistic axis 1  ({pca.explained_variance_ratio_[0]*100:.1f}%)"
-        )
-        ax.set_ylabel(
-            f"Stylistic axis 2  ({pca.explained_variance_ratio_[1]*100:.1f}%)"
-        )
-        ax.legend(loc="best", fontsize=8, ncol=2)
-        ax.grid(True, alpha=0.3, ls="--")
+        # 4. Centroid star — top-most layer; label here for the legend
+        ax.plot(*centroid_2d, "*", ms=18, color=color,
+                markeredgecolor="black", markeredgewidth=0.8,
+                zorder=5, label=prof.name)
 
-    fig.suptitle(
-        "Impostor Gaussian embeddings in PCA space\n"
-        "stars = profile centroids  ·  dots = individual chunk μs  ·  "
-        "shaded ellipses = 1σ uncertainty regions",
-        fontsize=12,
+    ax.set_xlim(xlim)
+    ax.set_ylim(ylim)
+    ax.set_xlabel(
+        f"Stylistic axis 1  ({pca.explained_variance_ratio_[0]*100:.1f}%)",
+        fontsize=11,
+    )
+    ax.set_ylabel(
+        f"Stylistic axis 2  ({pca.explained_variance_ratio_[1]*100:.1f}%)",
+        fontsize=11,
+    )
+    ax.legend(loc="best", fontsize=9, ncol=2, framealpha=0.85)
+    ax.grid(True, alpha=0.25, ls="--")
+    ax.set_title(
+        "Impostor Gaussian distributions in PCA space\n"
+        "★ = profile centroid (μ)  ·  dots = chunk μ vectors  ·  "
+        "filled ellipse = 1σ aleatoric  ·  dashed ellipse = 1σ epistemic",
+        fontsize=11, fontweight="bold",
     )
     fig.tight_layout()
     fig.savefig(out_path, dpi=130)
