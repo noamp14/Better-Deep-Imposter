@@ -248,6 +248,12 @@ def mc_forward(
         epistemic  = var_i( mu_i )                — variance of mean outputs
         total_var  = aleatoric + epistemic
 
+    **Batched implementation**: instead of N sequential forward passes, we
+    tile the single input sequence N times into a batch of size N and run
+    ONE forward pass.  Because dropout samples an independent mask per
+    batch element, this is statistically identical to N sequential passes
+    but ~N× faster on GPU (one kernel launch instead of N).
+
     Parameters
     ----------
     ids, mask : (1, chunk_size) tensors already on the correct device.
@@ -269,25 +275,24 @@ def mc_forward(
             "epistemic variance will be zero (MsBERT has no Dropout)."
         )
 
-    mus:  list = []
-    vars_: list = []
+    # Tile (1, seq) → (N, seq) so each row gets an independent dropout mask
+    ids_n  = ids.expand(n_passes, -1)    # (N, chunk_size)
+    mask_n = mask.expand(n_passes, -1)   # (N, chunk_size)
+
     with torch.no_grad():
-        for _ in range(n_passes):
-            cls = encoder(ids, mask)
-            mu, var = head_bank(cls, book_name)
-            mus.append(mu.squeeze(0).cpu())
-            vars_.append(var.squeeze(0).cpu())
+        cls_n        = encoder(ids_n, mask_n)          # (N, hidden)
+        mu_n, var_n  = head_bank(cls_n, book_name)     # (N, hidden) each
 
     # Restore eval mode (disable dropout again)
     encoder.eval()
     head_bank.eval()
 
-    mu_stack  = torch.stack(mus)   # (n_passes, hidden)
-    var_stack = torch.stack(vars_) # (n_passes, hidden)
+    mu_n  = mu_n.cpu()   # (N, hidden)
+    var_n = var_n.cpu()  # (N, hidden)
 
-    mu_final  = mu_stack.mean(dim=0)                   # (hidden,)
-    aleatoric = var_stack.mean(dim=0)                  # mean of var_head outputs
-    epistemic = mu_stack.var(dim=0, unbiased=False)    # variance of mean outputs
+    mu_final  = mu_n.mean(dim=0)                    # (hidden,)
+    aleatoric = var_n.mean(dim=0)                   # mean of var_head outputs
+    epistemic = mu_n.var(dim=0, unbiased=False)     # variance of mean outputs
     total_var = aleatoric + epistemic
 
     return mu_final, total_var
