@@ -228,6 +228,71 @@ def mc_embed(
     return mu_final, aleatoric, epistemic, total_var
 
 
+def mc_forward(
+    ids: "torch.Tensor",
+    mask: "torch.Tensor",
+    encoder: "MsBERTEncoder",
+    head_bank: "BookHeadBank",
+    book_name: str,
+    n_passes: int = 30,
+) -> Tuple["torch.Tensor", "torch.Tensor"]:
+    """MC Dropout forward pass for a single chunk through encoder + BookHeadBank.
+
+    Implements Section 1.2.5 of Shulman & Anteby (2025):
+    'We perform N forward passes through the BERT model with dropout enabled.
+    We then derive the Gaussian parameters empirically from this set.'
+
+    Uncertainty decomposition (Kendall & Gal, 2017):
+        mu_final   = mean_i( mu_i )               — best point estimate
+        aleatoric  = mean_i( var_i )              — mean of var_head outputs
+        epistemic  = var_i( mu_i )                — variance of mean outputs
+        total_var  = aleatoric + epistemic
+
+    Parameters
+    ----------
+    ids, mask : (1, chunk_size) tensors already on the correct device.
+    encoder   : MsBERTEncoder in eval() — dropout reactivated here temporarily.
+    head_bank : BookHeadBank in eval() — dropout reactivated here temporarily.
+    book_name : key for the per-book head to use.
+    n_passes  : number of stochastic forward passes (default 30).
+
+    Returns
+    -------
+    (mu_final, total_var) each of shape (hidden,) on CPU.
+    """
+    # Temporarily reactivate dropout in both encoder and head_bank
+    n_enc  = enable_mc_dropout(encoder)
+    n_head = enable_mc_dropout(head_bank)
+    if n_enc == 0:
+        logger.warning(
+            "mc_forward: enable_mc_dropout found 0 layers in encoder — "
+            "epistemic variance will be zero (MsBERT has no Dropout)."
+        )
+
+    mus:  list = []
+    vars_: list = []
+    with torch.no_grad():
+        for _ in range(n_passes):
+            cls = encoder(ids, mask)
+            mu, var = head_bank(cls, book_name)
+            mus.append(mu.squeeze(0).cpu())
+            vars_.append(var.squeeze(0).cpu())
+
+    # Restore eval mode (disable dropout again)
+    encoder.eval()
+    head_bank.eval()
+
+    mu_stack  = torch.stack(mus)   # (n_passes, hidden)
+    var_stack = torch.stack(vars_) # (n_passes, hidden)
+
+    mu_final  = mu_stack.mean(dim=0)                   # (hidden,)
+    aleatoric = var_stack.mean(dim=0)                  # mean of var_head outputs
+    epistemic = mu_stack.var(dim=0, unbiased=False)    # variance of mean outputs
+    total_var = aleatoric + epistemic
+
+    return mu_final, total_var
+
+
 class PairHead(nn.Module):
     """Lightweight pair-specific projection head for the 10-pair tournament.
 

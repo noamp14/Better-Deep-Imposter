@@ -66,16 +66,29 @@ def embed_all_chunks(
     device: torch.device,
     chunk_size: int,
     max_chunks: int | None = None,
+    mc_passes: int = 30,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Deterministic per-chunk embedding for an entire corpus.
+    """MC-Dropout per-chunk embedding for an entire corpus.
 
-    Uses the shared ``encoder`` to get [CLS] hidden states, then routes
-    through ``head_bank`` with ``book_name`` to get (μ, σ²) in that book's
-    own projection space.
+    Implements Section 1.2.5 of Shulman & Anteby (2025): N=``mc_passes``
+    stochastic forward passes with dropout active at inference time.
+    Gaussian parameters are derived empirically from the N outputs:
+
+        mu_chunk  = mean_i( mu_i )               — point estimate
+        var_chunk = mean_i( var_i )              — aleatoric (var_head)
+                  + var_i( mu_i )                — epistemic (MC dropout)
+
+    This gives a richer, uncertainty-decomposed embedding compared to a
+    single deterministic pass — brittle embeddings that rely on a single
+    activation pattern will show high epistemic variance; stable stylometric
+    features will have low epistemic variance.
 
     Returns (chunk_mus, chunk_vars), each of shape (n_chunks, hidden).
-    Pass ``max_chunks`` to cap compute on very large texts.
+    ``chunk_mus[i]``  = MC mean of the i-th chunk's μ vectors.
+    ``chunk_vars[i]`` = aleatoric + epistemic variance for the i-th chunk.
     """
+    from model import mc_forward  # local import to avoid circular dependency
+
     encoder.eval()
     head_bank.eval()
     pad_id = tokenizer.pad_token_id or 0
@@ -90,15 +103,15 @@ def embed_all_chunks(
 
     mus: List[torch.Tensor] = []
     vars_: List[torch.Tensor] = []
-    with torch.no_grad():
-        for ch in chunks:
-            pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
-            ids = pm["input_ids"].unsqueeze(0).to(device)
-            mask = pm["attention_mask"].unsqueeze(0).to(device)
-            cls = encoder(ids, mask)
-            mu, var = head_bank(cls, book_name)
-            mus.append(mu.squeeze(0).cpu())
-            vars_.append(var.squeeze(0).cpu())
+    for ch in chunks:
+        pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
+        ids  = pm["input_ids"].unsqueeze(0).to(device)
+        mask = pm["attention_mask"].unsqueeze(0).to(device)
+        mu, total_var = mc_forward(
+            ids, mask, encoder, head_bank, book_name, n_passes=mc_passes
+        )
+        mus.append(mu)
+        vars_.append(total_var)
 
     return torch.stack(mus), torch.stack(vars_)
 
@@ -138,7 +151,7 @@ def build_profile(
     var_profile = chunk_vars.mean(dim=0) + style_spread
 
     logger.info(
-        "Profile %-12s | %3d chunks | aleatoric mean %.3e | style-spread mean %.3e",
+        "Profile %-12s | %3d chunks | total-var mean %.3e | style-spread mean %.3e  [MC dropout]",
         name,
         chunk_mus.shape[0],
         chunk_vars.mean().item(),
