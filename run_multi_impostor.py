@@ -540,46 +540,50 @@ def embed_book_batches(
     device,
     chunk_size: int,
     logger,
+    mc_passes: int = 30,
 ):
     """Tokenize a Torah book, chunk into batches, return per-batch (mu, var).
 
-    Returns a tuple (mus, vars_, n_batches). The encoder+head_bank are run in
-    eval mode with no_grad — no MC dropout, no noise injection, plain
-    deterministic forward. We need consistent embeddings to compare against the
-    profile centroids that were also built deterministically.
+    Uses MC Dropout (N=``mc_passes`` stochastic forward passes) for both the
+    encoder and every per-book head — implementing Section 1.2.5 of
+    Shulman & Anteby (2025).  Each batch is embedded through ALL impostor
+    heads so the JSD comparison uses matching projection spaces:
+    Torah-via-head_A vs profile_A, Torah-via-head_B vs profile_B, etc.
 
-    For Torah books (not in head_bank), uses the first registered book's head
-    as a proxy — the encoder CLS vector is still stylometrically informative
-    and this gives a consistent projection space for JSD comparison.
+    Per-batch variance = aleatoric (mean of var_head outputs across N passes)
+                       + epistemic (variance of mean outputs across N passes)
+
+    Returns a tuple (mus, vars_, n_batches) where mus and vars_ are dicts
+    {impostor_name -> tensor of shape (n_batches, hidden)}.
     """
+    from model import mc_forward  # local import to avoid circular dependency
+
     text = load_corpus(f"corpora/{book_name}.txt")
     tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
     batches = chunk_tokens(tokens, chunk_size)
-    pad_id = tokenizer.pad_token_id or 0
+    pad_id  = tokenizer.pad_token_id or 0
     encoder.eval()
     head_bank.eval()
-    # Torah books are not in the head_bank (trained on impostors only).
-    # We embed each Torah batch through EVERY impostor head and store a dict
-    # keyed by book name.  The JSD comparison in Step 8 then compares Torah
-    # batch through head_A against profile_A (same projection space), and
-    # Torah batch through head_B against profile_B — apples to apples.
+
     all_books = list(head_bank.mean_heads.keys())
-    # mus / vars_ are dicts: {impostor_name -> list of tensors}
     mus   = {b: [] for b in all_books}
     vars_ = {b: [] for b in all_books}
-    with torch.no_grad():
-        for ch in batches:
-            pm = pad_and_mask(ch, chunk_size, pad_id=pad_id)
-            ids = pm["input_ids"].unsqueeze(0).to(device)
-            mask = pm["attention_mask"].unsqueeze(0).to(device)
-            cls_hidden = encoder(ids, mask)
-            for b in all_books:
-                mu, var = head_bank(cls_hidden, b)
-                mus[b].append(mu.squeeze(0).cpu())
-                vars_[b].append(var.squeeze(0).cpu())
+
+    for ch in batches:
+        pm   = pad_and_mask(ch, chunk_size, pad_id=pad_id)
+        ids  = pm["input_ids"].unsqueeze(0).to(device)
+        mask = pm["attention_mask"].unsqueeze(0).to(device)
+        for b in all_books:
+            mu, total_var = mc_forward(
+                ids, mask, encoder, head_bank, b, n_passes=mc_passes
+            )
+            mus[b].append(mu)
+            vars_[b].append(total_var)
+
     mus   = {b: torch.stack(mus[b])   for b in all_books}
     vars_ = {b: torch.stack(vars_[b]) for b in all_books}
-    logger.info("  %-12s -> %d batches embedded", book_name, len(batches))
+    logger.info("  %-12s -> %d batches embedded (MC dropout N=%d)",
+                book_name, len(batches), mc_passes)
     return mus, vars_, len(batches)
 
 
