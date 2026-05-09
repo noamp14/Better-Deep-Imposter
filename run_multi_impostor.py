@@ -51,6 +51,7 @@ from transformers import AutoTokenizer
 from config import IMPOSTOR_BOOKS, TARGET_BOOKS, TRAIN_FRACTION
 from data import load_corpus
 from distances import jsd_gaussian
+from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
 from model import MsBERTEncoder, BookHeadBank, PairHead, inject_noise
 from preprocessing import chunk_tokens, group_batches_to_chunks, pad_and_mask
@@ -374,10 +375,12 @@ def plot_pair_torah(
     chunk_signal, book_boundaries, book_names,
     name_a, name_b, k, jsd_threshold, n_ood, n_total, out_path,
 ):
-    """Single-panel chunk signal for one impostor pair across the Torah.
+    """Single-panel DTW-cost signal for one impostor pair across the Torah.
 
-    Shows how Torah chunks distribute between impostors A and B.
-    0 = closer to A, 1 = closer to B. Vertical lines = book boundaries.
+    After signal averaging and DTW alignment (book flow Fig 3.1), the
+    per-chunk DTW cost represents each chunk's deviation from the neutral
+    midpoint reference.  High cost = chunk strongly attributed to one
+    impostor; low cost = ambiguous.  Vertical lines = Torah book boundaries.
     """
     fig, ax = plt.subplots(figsize=(13, 3.5))
     n_c = len(chunk_signal)
@@ -386,14 +389,13 @@ def plot_pair_torah(
     ax.plot(np.arange(n_c), chunk_signal, lw=1, color="#9467bd")
     for b in chunk_boundaries[1:-1]:
         ax.axvline(b, color="gray", lw=0.7, alpha=0.7)
-    ax.set_ylim(-0.1, 1.1)
-    ax.set_ylabel(f"Chunk signal (mean of {k} batches)\n"
-                  f"0 = {name_a}  |  1 = {name_b}")
+    ax.set_ylim(bottom=0)
+    ax.set_ylabel(f"DTW cost per chunk\n(deviation from midpoint — {name_a} vs {name_b})")
     ax.set_xlim(0, n_c)
     ax.set_xlabel("Chunk index across the Torah")
     ax.set_title(f"Separator: {name_a} vs {name_b}  |  "
                  f"JSD threshold = {jsd_threshold:.4f}  |  "
-                 f"{n_ood}/{n_total} batches OOD")
+                 f"{n_ood}/{n_total} batches OOD  |  DTW-aligned")
     ax.grid(True, alpha=0.3, ls="--")
 
     # Book labels at top
@@ -1860,13 +1862,27 @@ def main():
         raw_batch_signal = (torah_jsd_a > torah_jsd_b).astype(float)
         # OOD batches keep their score for the signal but are marked in the plot
 
-        # Group → chunk signal (internal: smooth → DTW → IF still runs for logging)
+        # Group → chunk signal → smooth → DTW align (book flow: Fig 3.1)
         grouped = group_batches_to_chunks(raw_batch_signal.tolist(), BATCHES_PER_CHUNK)
         chunk_signal = np.array([np.mean(g) for g in grouped])
 
-        # Plot — single panel chunk signal
+        # Signal Averaging (moving average over chunk scores)
+        smoothed = smooth_signal(chunk_signal, window=SMOOTHING_WINDOW)
+
+        # DTW alignment against the neutral reference (all-0.5 midpoint),
+        # Sakoe-Chiba band = DTW_WINDOW chunks.  The per-index DTW cost
+        # is the deviation of each chunk from the reference — chunks that
+        # are far from the midpoint (strongly attributed to one impostor)
+        # show high cost; ambiguous chunks near 0.5 show low cost.
+        reference = np.full_like(smoothed, 0.5)
+        dtw_cost, dtw_dist = align_with_dtw(
+            smoothed, reference=reference, window_size=DTW_WINDOW
+        )
+        logger.info("    DTW distance to midpoint reference: %.4f", dtw_dist)
+
+        # Plot using the DTW-aligned cost signal
         plot_pair_torah(
-            chunk_signal, book_boundaries, book_names,
+            dtw_cost, book_boundaries, book_names,
             name_a, name_b, BATCHES_PER_CHUNK, jsd_threshold,
             n_ood, n_torah,
             pair_results_dir / f"pair_{pair_idx+1:02d}_{name_a}_vs_{name_b}.png",
