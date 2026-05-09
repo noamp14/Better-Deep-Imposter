@@ -1108,6 +1108,137 @@ def plot_torah_signal(
     plt.close(fig)
 
 
+def run_noise_stress_test(
+    torah_mus_by_book: Dict[str, np.ndarray],
+    torah_vars_by_book: Dict[str, np.ndarray],
+    profiles: List[AuthorProfile],
+    book_names: List[str],
+    results_dir,
+    logger,
+    noise_levels=None,
+    seed: int = 42,
+) -> dict:
+    """Noise Sensitivity Stress Test — Section 4.2 of Shulman & Anteby (2025).
+
+    For each noise level λ, inject isotropic Gaussian noise η ~ N(0, λ²I)
+    into every Torah batch mu-vector, then recompute JSD attribution.
+
+    Two metrics are tracked:
+    - Flip Rate: fraction of Torah batches that change their nearest-impostor
+      attribution relative to the noiseless (λ=0) baseline.
+    - Accuracy proxy: fraction of batches that still agree with λ=0 (i.e. 1 - flip rate).
+
+    A robust model has a low flip rate even at moderate noise; a brittle one
+    flips early.  Produces ``15_noise_stress_test.png`` and returns a summary dict.
+
+    Parameters
+    ----------
+    torah_mus_by_book  : dict book → np.ndarray (n_batches, hidden)  — stored from Step 8
+    torah_vars_by_book : dict book → np.ndarray (n_batches, hidden)  — stored from Step 8
+    profiles           : list of AuthorProfile (mu, var on CPU)
+    noise_levels       : list of σ values to test; defaults to 0.00–0.50 in 0.05 steps
+    seed               : RNG seed for reproducibility
+    """
+    if noise_levels is None:
+        noise_levels = [round(x * 0.05, 2) for x in range(11)]  # 0.00 … 0.50
+
+    rng = torch.Generator()
+    rng.manual_seed(seed)
+
+    # Stack all Torah batches into one tensor  (N_total, hidden)
+    all_mus  = torch.tensor(np.vstack([torah_mus_by_book[b]  for b in book_names]))
+    all_vars = torch.tensor(np.vstack([torah_vars_by_book[b] for b in book_names]))
+
+    # Profile tensors — stacked for batched JSD
+    prof_mus  = torch.stack([p.mu  for p in profiles])   # (n_prof, hidden)
+    prof_vars = torch.stack([p.var for p in profiles])   # (n_prof, hidden)
+    n_batches = all_mus.shape[0]
+    n_prof    = len(profiles)
+
+    def _attribute(mus_noisy: torch.Tensor) -> np.ndarray:
+        """Return argmin-JSD attribution for each batch row."""
+        jsds = np.zeros((n_batches, n_prof), dtype=np.float32)
+        for j in range(n_prof):
+            pm  = prof_mus[j].unsqueeze(0).expand(n_batches, -1)
+            pv  = prof_vars[j].unsqueeze(0).expand(n_batches, -1)
+            jsds[:, j] = jsd_gaussian(mus_noisy, all_vars, pm, pv).numpy()
+        return jsds.argmin(axis=1)
+
+    # Baseline attribution at λ=0
+    baseline_attr = _attribute(all_mus)
+
+    flip_rates  = []
+    logger.info("Noise stress test — %d levels, %d Torah batches each",
+                len(noise_levels), n_batches)
+
+    for lam in noise_levels:
+        if lam == 0.0:
+            attr = baseline_attr
+        else:
+            # Fresh noise per level (independent draw)
+            eta = torch.randn(all_mus.shape, generator=rng) * lam
+            attr = _attribute(all_mus + eta)
+
+        flip_rate = float((attr != baseline_attr).mean())
+        flip_rates.append(flip_rate)
+        logger.info("  lambda=%.2f  flip_rate=%.3f  stable=%.1f%%",
+                    lam, flip_rate, 100 * (1 - flip_rate))
+
+    # ---- Plot
+    fig, ax = plt.subplots(figsize=(9, 5))
+    lams = np.array(noise_levels)
+    fr   = np.array(flip_rates)
+
+    ax.plot(lams, fr * 100, "o-", color="#d62728", lw=2, ms=7, label="Flip Rate (%)")
+    ax.fill_between(lams, 0, fr * 100, alpha=0.15, color="#d62728")
+    ax.axhline(50, color="gray", ls="--", lw=1, label="50% flip (random)")
+
+    ax2 = ax.twinx()
+    ax2.plot(lams, (1 - fr) * 100, "s--", color="#1f77b4", lw=1.5, ms=6,
+             label="Stability (%)")
+    ax2.set_ylabel("Attribution Stability (%)", fontsize=11, color="#1f77b4")
+    ax2.tick_params(axis="y", labelcolor="#1f77b4")
+    ax2.set_ylim(0, 105)
+
+    ax.set_xlabel("Noise magnitude λ  (std of injected Gaussian η ~ N(0, λ²I))",
+                  fontsize=11)
+    ax.set_ylabel("Flip Rate (% Torah batches)", fontsize=11, color="#d62728")
+    ax.tick_params(axis="y", labelcolor="#d62728")
+    ax.set_ylim(0, 105)
+    ax.set_xlim(lams[0] - 0.02, lams[-1] + 0.02)
+    ax.set_title(
+        "Noise Sensitivity Stress Test (Section 4.2)\n"
+        "Flip Rate = % Torah batches that change attribution under noise",
+        fontsize=11, fontweight="bold",
+    )
+
+    # Combine legends from both axes
+    lines1, labels1 = ax.get_legend_handles_labels()
+    lines2, labels2 = ax2.get_legend_handles_labels()
+    ax.legend(lines1 + lines2, labels1 + labels2, loc="center right", fontsize=10)
+    ax.grid(True, alpha=0.3, ls="--")
+
+    fig.tight_layout()
+    out_path = results_dir / "15_noise_stress_test.png"
+    fig.savefig(out_path, dpi=130)
+    plt.close(fig)
+    logger.info("Saved %s", out_path)
+
+    # Save JSON summary
+    import json as _json_ns
+    summary = {
+        "noise_levels": noise_levels,
+        "flip_rates":   [round(f, 5) for f in flip_rates],
+        "n_batches":    n_batches,
+        "seed":         seed,
+    }
+    json_path = results_dir / "15_noise_stress_test.json"
+    json_path.write_text(_json_ns.dumps(summary, indent=2))
+    logger.info("Saved %s", json_path)
+
+    return summary
+
+
 def plot_isolation_forest(
     if_scores: np.ndarray,
     book_boundaries: List[int],
@@ -1455,16 +1586,20 @@ def main():
     per_book_min_jsd: Dict[str, np.ndarray] = {}
     book_lengths: List[int] = []
 
-    per_book_mus: Dict[str, np.ndarray] = {}   # saved for IF scoring in Step 8a
+    per_book_mus:  Dict[str, np.ndarray] = {}   # saved for IF scoring in Step 8a
+    per_book_vars: Dict[str, np.ndarray] = {}   # saved for noise stress test in Step 9
 
     logger.info("Embedding Torah batches and computing JSD...")
     for book in book_names:
         mus_dict, vars_dict, n = embed_book_batches(
             book, tokenizer, encoder, head_bank, device, CHUNK_SIZE, logger,
         )
-        # Save one representative mu (first impostor's projection) for IF scoring
+        # Save one representative mu/var (first impostor's projection)
+        # mu  → IF scoring (Step 8a)
+        # var → noise stress test (Step 9)
         first_key = next(iter(mus_dict))
-        per_book_mus[book] = mus_dict[first_key].numpy()
+        per_book_mus[book]  = mus_dict[first_key].numpy()
+        per_book_vars[book] = vars_dict[first_key].numpy()
         M = torah_jsd_matrix(mus_dict, vars_dict, profiles)
         per_book_jsd[book] = M
 
@@ -1891,6 +2026,21 @@ def main():
                     pair_idx + 1, name_a, name_b)
 
     logger.info("All 10 pair plots saved in %s/", pair_results_dir)
+
+    # ---- Step 9: Noise Sensitivity Stress Test (Section 4.2)
+    logger.info("=" * 68)
+    logger.info("STEP 9 -- Noise Sensitivity Stress Test (lambda 0.00 -> 0.50)")
+    logger.info("=" * 68)
+    noise_levels = [round(x * 0.05, 2) for x in range(11)]  # 0.00, 0.05, ..., 0.50
+    run_noise_stress_test(
+        torah_mus_by_book=per_book_mus,
+        torah_vars_by_book=per_book_vars,
+        profiles=profiles,
+        book_names=book_names,
+        results_dir=results,
+        logger=logger,
+        noise_levels=noise_levels,
+    )
 
     # ---- Step 11: Pair Tournament vote aggregation
     logger.info("=" * 68)
