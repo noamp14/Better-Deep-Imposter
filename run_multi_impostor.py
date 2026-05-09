@@ -836,9 +836,15 @@ def run_pair_tournament(
                         pair_idx + 1, len(pair_list), name_a, name_b,
                         100 * float(votes_a.mean()))
 
-    # ---- Normalize to vote share ----
-    votes_per_chunk = len(pair_list) * BATCHES_PER_CHUNK
-    vote_share = vote_matrix / votes_per_chunk   # (n_chunks, n_impostors), row ≈ 1
+    # ---- Normalise to mean pairwise attribution rate (MPAR) ----
+    # Each chunk participated in len(pair_list) binary classifiers, each
+    # producing BATCHES_PER_CHUNK binary decisions.  Dividing by the total
+    # number of decisions per chunk gives the fraction of binary attributions
+    # won by each impostor — the Mean Pairwise Attribution Rate (MPAR).
+    # Formula: MPAR(A, x) = (1 / (n-1)) * Σ_{B≠A} 1[JSD(x,A) < JSD(x,B)]
+    # Random baseline = 1/(n_impostors) ≈ 0.111 for 9 opponents.
+    decisions_per_chunk = len(pair_list) * BATCHES_PER_CHUNK
+    mpar_matrix = vote_matrix / decisions_per_chunk   # (n_chunks, n_impostors)
 
     chunk_winner = vote_matrix.argmax(axis=1)
     logger.info("Tournament done. Plurality winner breakdown:")
@@ -847,16 +853,18 @@ def run_pair_tournament(
         logger.info("  %-28s %d chunks (%.1f%%)",
                     name, n_wins, 100 * n_wins / max(n_total_chunks, 1))
 
-    # ---- Book-level average vote share ----
+    # ---- Book-level mean MPAR ----
     chunk_bounds = [b // BATCHES_PER_CHUNK for b in book_boundaries]
-    book_vote_matrix = np.array([
-        vote_share[chunk_bounds[bi]:chunk_bounds[bi + 1], :].mean(axis=0)
+    book_mpar = np.array([
+        mpar_matrix[chunk_bounds[bi]:chunk_bounds[bi + 1], :].mean(axis=0)
         for bi in range(len(book_names))
     ])   # (n_books, n_impostors)
 
+    random_baseline = 1.0 / n_impostors   # expected MPAR under no preference
+
     # Plot 1: heatmap
     fig, ax = plt.subplots(figsize=(max(10, n_impostors * 0.9), max(4, len(book_names))))
-    im = ax.imshow(book_vote_matrix, cmap="YlOrRd", vmin=0, aspect="auto")
+    im = ax.imshow(book_mpar, cmap="YlOrRd", vmin=0, aspect="auto")
     ax.set_xticks(range(n_impostors))
     ax.set_yticks(range(len(book_names)))
     ax.set_xticklabels(profile_names, rotation=40, ha="right", fontsize=9)
@@ -864,15 +872,16 @@ def run_pair_tournament(
     ax.set_xlabel("Impostor")
     ax.set_ylabel("Torah book")
     ax.set_title(
-        "Pair Tournament — average vote share per book × impostor\n"
-        "(higher = impostor wins more pair-batch votes for that Torah book)"
+        "Round-Robin Pairwise Attribution — Mean Pairwise Attribution Rate (MPAR)\n"
+        f"Cell = fraction of binary attributions won by impostor A  ·  "
+        f"Random baseline = {random_baseline:.3f}  ·  Higher = stronger stylometric affinity"
     )
     for bi in range(len(book_names)):
         for ii in range(n_impostors):
-            v = book_vote_matrix[bi, ii]
+            v = book_mpar[bi, ii]
             ax.text(ii, bi, f"{v:.3f}", ha="center", va="center",
                     color="white" if v > 0.12 else "black", fontsize=7)
-    fig.colorbar(im, ax=ax, shrink=0.8, label="Avg vote share")
+    fig.colorbar(im, ax=ax, shrink=0.8, label="MPAR  (mean pairwise attribution rate)")
     fig.tight_layout()
     path = tournament_dir / "11a_tournament_heatmap.png"
     fig.savefig(path, dpi=120); plt.close(fig)
@@ -884,7 +893,7 @@ def run_pair_tournament(
         lo_c, hi_c = chunk_bounds[bi], chunk_bounds[bi + 1]
         if hi_c <= lo_c:
             continue
-        bk = vote_share[lo_c:hi_c, :]
+        bk = mpar_matrix[lo_c:hi_c, :]
         x  = np.arange(bk.shape[0])
         fig, ax = plt.subplots(figsize=(max(10, bk.shape[0] * 0.25 + 2), 4.5))
         bottom = np.zeros(bk.shape[0])
@@ -894,8 +903,12 @@ def run_pair_tournament(
             bottom += bk[:, ii]
         ax.set_xlim(-0.5, bk.shape[0] - 0.5)
         ax.set_ylim(0, 1.05)
-        ax.set_xlabel("Chunk index"); ax.set_ylabel("Vote share")
-        ax.set_title(f"Pair Tournament vote distribution — {bname}")
+        ax.set_xlabel("Chunk index")
+        ax.set_ylabel("MPAR  (mean pairwise attribution rate)")
+        ax.set_title(
+            f"Round-Robin Attribution — pairwise attribution distribution — {bname}\n"
+            f"Each bar sums to 1.0  ·  random baseline per impostor = {random_baseline:.3f}"
+        )
         ax.legend(loc="upper right", fontsize=7, ncol=2)
         ax.grid(axis="y", alpha=0.3, ls="--")
         fig.tight_layout()
@@ -909,9 +922,10 @@ def run_pair_tournament(
         "profile_names": profile_names,
         "book_names": book_names,
         "n_chunks": int(n_total_chunks),
-        "votes_per_chunk_total": int(votes_per_chunk),
-        "book_avg_vote_share": {
-            bname: {profile_names[ii]: round(float(book_vote_matrix[bi, ii]), 5)
+        "decisions_per_chunk_total": int(decisions_per_chunk),
+        "random_baseline_mpar": round(random_baseline, 5),
+        "book_avg_mpar": {
+            bname: {profile_names[ii]: round(float(book_mpar[bi, ii]), 5)
                     for ii in range(n_impostors)}
             for bi, bname in enumerate(book_names)
         },
