@@ -1,0 +1,262 @@
+{
+  "jsd_display_scale": 1000,
+  "ood_threshold_scaled": 2.1808,
+  "per_book": [
+    {
+      "book": "genesis",
+      "classification": "ATTRIBUTED",
+      "primary_influence": "mishnah_sanhedrin",
+      "closest_impostor_jsd_scaled": 1.6485,
+      "ood_threshold_scaled": 2.1808,
+      "similar": true,
+      "ranking": [
+        {
+          "impostor": "mishnah_sanhedrin",
+          "jsd_scaled": 1.6485
+        },
+        {
+          "impostor": "pirkei_avot",
+          "jsd_scaled": 2.2843
+        },
+        {
+          "impostor": "mishnah_hullin",
+          "jsd_scaled": 2.3066
+        },
+        {
+          "impostor": "mishnah_shabbat",
+          "jsd_scaled": 2.3997
+        },
+        {
+          "impostor": "mishnah_bava_batra",
+          "jsd_scaled": 2.4986
+        },
+        {
+          "impostor": "tosefta_berakhot",
+          "jsd_scaled": 2.5374
+        },
+        {
+          "impostor": "tosefta_shabbat",
+          "jsd_scaled": 2.6029
+        },
+        {
+          "impostor": "mishnah_bava_kamma",
+          "jsd_scaled": 2.6098
+        },
+        {
+          "impostor": "tosefta_bava_batra",
+          "jsd_scaled": 2.6436
+        },
+        {
+          "impostor": "ben_sira",
+          "jsd_scaled": 3.1136
+        }
+      ]
+    },
+    {
+      "book": "exodus",
+      "classification": "ATTRIBUTED",
+      "primary_influence": "mishnah_sanhedrin",
+      "closest_impostor_jsd_scaled": 1.585,
+      "ood_threshold_scaled": 2.1808,
+      "similar": true,
+      "ranking": [
+        {
+          "impostor": "mishnah_sanhedrin",
+          "jsd_scaled": 1.585
+        },
+        {
+          "impostor": "mishnah_hullin",
+          "jsd_scaled": 2.148
+        },
+        {
+          "impostor": "pirkei_avot",
+          "jsd_scaled": 2.1968
+        },
+        {
+          "impostor": "mishnah_shabbat",
+          "jsd_scaled": 2.2751
+        },
+        {
+          "impostor": "mishnah_bava_batra",
+          "jsd_scaled": 2.364
+        },
+        {
+          "impostor": "tosefta_berakhot",
+          "jsd_scaled": 2.4338
+        },
+        {
+          "impostor": "tosefta_shabbat",
+          "jsd_scaled": 2.4546
+        },
+        {
+          "impostor": "mishnah_bava_kamma",
+          "jsd_scaled": 2.4768
+        },
+        {
+          "impostor": "tosefta_bava_batra",
+          "jsd_scaled": 2.5342
+        },
+        {
+          "impostor": "ben_sira",
+          "jsd_scaled": 3.0067
+        }
+      ]
+    },
+    {
+      "book": "leviticus",
+      "classification": "ATTRIBUTED",
+      "primary_influence": "mishnah_sanhedrin",
+      "closest_impostor_jsd_scaled": 1.5432,
+      "ood_threshold_scaled": 2.1808,
+      "similar": true,
+      "ranking": [
+        {
+          "impostor": "mishnah_sanhedrin",
+          "jsd_scaled": 1.5432
+        },
+        {
+          "impostor": "mishnah_hullin",
+          "jsd_scaled": 2.1007
+        },
+        {
+          "impostor": "pirkei_avot",
+          "jsd_scaled": 2.1911
+        },
+        {
+          "impostor": "mishnah_shabbat",
+          "jsd_scaled": 2.2616
+        },
+        {
+          "impostor": "mishnah_bava_batra",
+          "jsd_scaled": 2.3
+        },
+        {
+          "impostor": "mishnah_bava_kamma",
+          "jsd_scaled": 2.4209
+        },
+        {
+          "impostor": "tosefta_berakhot",
+          "jsd_scaled": 2.4274
+        },
+        {
+          "impostor": "tosefta_shabbat",
+          "jsd_scaled": 2.4739
+        },
+        {
+          "impostor": "tosefta_bava_batra",
+          "jsd_scaled": 2.4828
+        },
+        {
+          "impostor": "ben_sira",
+          "jsd_scaled": 2.9238
+        }
+      ]
+    },
+    {
+      "book": "numbers",
+      "classification": "ATTRIBUTED",
+      "primary_influence": "mishnah_sanhedrin",
+      "closest_impostor_jsd_scaled": 1.6255,
+      "ood_threshold_scaled": 2.1808,
+      "similar": true,
+      "ranking": [
+        {
+          "impostor": "mishnah_sanhedrin",
+          "jsd_scaled": 1.6255
+        },
+        {
+          "impostor": "mishnah_hullin",
+          "jsd_scaled": 2.2246
+        },
+        {
+          "impostor": "pirkei_avot",
+          "jsd_scaled": 2.2629
+        },
+        {
+          "impostor": "mishnah_shabbat",
+          "jsd_scaled": 2.3457
+        },
+        {
+          "impostor": "mishnah_bava_batra",
+          "jsd_scaled": 2.4365
+        },
+        {
+          "impostor": "tosefta_berakhot",
+          "jsd_scaled": 2.4929
+        },
+        {
+          "impostor": "tosefta_shabbat",
+          "jsd_scaled": 2.5212
+        },
+        {
+          "impostor": "mishnah_bava_kamma",
+          "jsd_scaled": 2.5521
+        },
+        {
+          "impostor": "tosefta_bava_batra",
+          "jsd_scaled": 2.5759
+        },
+        {
+          "impostor": "ben_sira",
+          "jsd_scaled": 3.0474
+        }
+      ]
+    },
+    {
+      "book": "deuteronomy",
+      "classification": "ATTRIBUTED",
+      "primary_influence": "mishnah_sanhedrin",
+      "closest_impostor_jsd_scaled": 1.553,
+      "ood_threshold_scaled": 2.1808,
+      "similar": true,
+      "ranking": [
+        {
+          "impostor": "mishnah_sanhedrin",
+          "jsd_scaled": 1.553
+        },
+        {
+          "impostor": "mishnah_hullin",
+          "jsd_scaled": 2.1131
+        },
+        {
+          "impostor": "pirkei_avot",
+          "jsd_scaled": 2.1592
+        },
+        {
+          "impostor": "mishnah_shabbat",
+          "jsd_scaled": 2.2122
+        },
+        {
+          "impostor": "mishnah_bava_batra",
+          "jsd_scaled": 2.3377
+        },
+        {
+          "impostor": "tosefta_shabbat",
+          "jsd_scaled": 2.3943
+        },
+        {
+          "impostor": "tosefta_berakhot",
+          "jsd_scaled": 2.3955
+        },
+        {
+          "impostor": "mishnah_bava_kamma",
+          "jsd_scaled": 2.4196
+        },
+        {
+          "impostor": "tosefta_bava_batra",
+          "jsd_scaled": 2.5159
+        },
+        {
+          "impostor": "ben_sira",
+          "jsd_scaled": 2.9875
+        }
+      ]
+    }
+  ],
+  "torah_overall": {
+    "classification": "ATTRIBUTED",
+    "primary_influence": "mishnah_sanhedrin",
+    "closest_jsd_scaled": 1.5941
+  },
+  "held_out_accuracy": 1.0
+}
