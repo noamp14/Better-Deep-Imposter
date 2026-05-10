@@ -104,10 +104,11 @@ def fetch_and_cache(name: str, refs: List[str], logger) -> str:
         logger.info("  [cache] %s", cache_path)
         return load_corpus(str(cache_path))
     logger.info("  [fetch] %s  refs=%s", name, refs)
-    raw = fetch_sefaria_book_safe(refs, logger)
-    if not raw:
+    text, ref_used = fetch_sefaria_book_safe(refs)
+    if text is None:
         raise RuntimeError(f"Could not fetch {name} from Sefaria (refs={refs})")
-    cleaned = clean_hebrew(raw)
+    logger.info("  Fetched via ref %r (%d chars)", ref_used, len(text))
+    cleaned = clean_hebrew(text)
     save_corpus(cleaned, str(cache_path))
     logger.info("  Saved %d chars → %s", len(cleaned), cache_path)
     return cleaned
