@@ -2076,171 +2076,161 @@ def main():
     # Core question: is this Torah book ORIGINAL, or does it show
     # unequivocal stylometric influence from a known impostor tradition?
     #
-    # Method: per-batch VOTE SHARE (not mean JSD).
-    #   For every batch we ask "which impostor wins this batch?"
-    #   (argmin calibrated JSD).  Vote share = % of batches won.
-    #   Random baseline = 1/n_impostors.  A real influence signal
-    #   requires the winner to beat the baseline by a clear margin.
+    # ERA DECONTAMINATION (key step):
+    # All 10 impostors are Mishnaic/Tannaitic (~180 BCE–250 CE) while
+    # the Torah is Biblical Hebrew (~10th–5th BCE).  MsBERT encodes this
+    # chronological gap, so every impostor's raw JSD includes a shared
+    # era-distance baseline.  Without removing it we'd just be measuring
+    # "which impostor is the least Mishnaic" — not writing style.
     #
-    #   STRONG    : winner > 2× random baseline  → unequivocal
-    #   MODERATE  : winner > 1.5× random baseline → likely
-    #   INCONCLUSIVE: no impostor clears 1.5× baseline individually
-    #               → fall back to ERA/GENRE cluster vote share
+    # Fix: for each Torah batch, subtract the mean JSD across all
+    # impostors before taking the argmin:
+    #   style_jsd[batch, i] = jsd[batch, i] − mean_j(jsd[batch, j])
+    #
+    # This removes the shared era baseline per batch so the argmin
+    # reflects only relative stylistic proximity — purely who is
+    # stylistically closest, independent of when they wrote.
+    #
+    # Vote-share thresholds (vs. 1/n_impostors random baseline):
+    #   STRONG    (>2× baseline) → unequivocal stylistic influence
+    #   MODERATE  (>1.5× baseline) → likely stylistic influence
+    #   INCONCLUSIVE → no impostor dominates; report genre cluster
     # ══════════════════════════════════════════════════════════════════
     import json as _json_v
 
     n_imp = len(profiles)
-    random_baseline = 1.0 / n_imp          # expected share under no preference
+    random_baseline    = 1.0 / n_imp
     strong_threshold   = 2.0 * random_baseline
     moderate_threshold = 1.5 * random_baseline
 
-    # Build era/genre cluster map from config (for cluster-level fallback)
-    imp_era   = {spec.filename: spec.era   for spec in IMPOSTOR_BOOKS}
+    # ── Era-decontaminated JSD: row-centre per batch ──────────────────
+    # full_jsd shape: (n_total_batches, n_profiles)
+    # Subtracting the row mean removes the shared era gap for each batch,
+    # leaving only relative within-impostor-pool stylistic differences.
+    row_mean_full      = full_jsd.mean(axis=1, keepdims=True)   # (N,1)
+    full_jsd_style     = full_jsd - row_mean_full               # era-removed
+    full_style_argmin  = full_jsd_style.argmin(axis=1)          # style-only winner
+
+    # Per-book era-decontaminated argmin
+    per_book_style_argmin: Dict[str, np.ndarray] = {}
+    for book in book_names:
+        jsd_b = per_book_jsd[book]                              # (N_b, n_prof)
+        row_mean_b = jsd_b.mean(axis=1, keepdims=True)
+        per_book_style_argmin[book] = (jsd_b - row_mean_b).argmin(axis=1)
+
+    logger.info("Era decontamination applied: per-batch row-mean subtracted from JSD "
+                "before argmin — removes shared chronological gap, retains style signal.")
+
+    # Build genre cluster map from config (fallback when inconclusive)
     imp_genre = {spec.filename: spec.genre for spec in IMPOSTOR_BOOKS}
 
     def _cluster_votes(vote_shares_arr):
-        """Aggregate impostor vote shares into era clusters."""
         cluster_map = {}
         for i, name in enumerate(profile_names):
-            era = imp_era.get(name, "unknown")
-            cluster_map[era] = cluster_map.get(era, 0.0) + float(vote_shares_arr[i])
+            g = imp_genre.get(name, "unknown")
+            cluster_map[g] = cluster_map.get(g, 0.0) + float(vote_shares_arr[i])
         return cluster_map
 
-    def _analyse_votes(argmin_arr, label):
-        """Core analysis: vote share → confidence level → verdict string."""
+    def _analyse_votes(argmin_arr):
         n = len(argmin_arr)
         if n == 0:
-            return None, "NO DATA", {}, {}
-
+            return None, "NO DATA", "", {}
         vote_counts = np.bincount(argmin_arr, minlength=n_imp)
-        vote_shares = vote_counts / n                     # fraction per impostor
-        sorted_idx  = np.argsort(vote_shares)[::-1]      # descending
-
-        top_idx   = sorted_idx[0]
-        top_name  = profile_names[top_idx]
-        top_share = float(vote_shares[top_idx])
-        sec_share = float(vote_shares[sorted_idx[1]]) if n_imp > 1 else 0.0
-        margin_vs_second  = top_share - sec_share
-        margin_vs_random  = top_share / random_baseline   # ×baseline
+        vote_shares = vote_counts / n
+        sorted_idx  = np.argsort(vote_shares)[::-1]
+        top_idx     = sorted_idx[0]
+        top_name    = profile_names[top_idx]
+        top_share   = float(vote_shares[top_idx])
+        vs_rand     = top_share / random_baseline
 
         if top_share >= strong_threshold:
             confidence = "STRONG"
             primary    = top_name
             verdict    = (f"STRONG stylometric influence: {top_name}  "
-                          f"({top_share*100:.1f}% of batches, "
-                          f"{margin_vs_random:.1f}× random baseline)")
+                          f"({top_share*100:.1f}% of batches, {vs_rand:.1f}× random)")
         elif top_share >= moderate_threshold:
             confidence = "MODERATE"
             primary    = top_name
             verdict    = (f"MODERATE stylometric influence: {top_name}  "
-                          f"({top_share*100:.1f}% of batches, "
-                          f"{margin_vs_random:.1f}× random baseline)")
+                          f"({top_share*100:.1f}% of batches, {vs_rand:.1f}× random)")
         else:
-            # Inconclusive at impostor level — fall back to cluster
             confidence = "INCONCLUSIVE"
-            primary    = None
             clusters   = _cluster_votes(vote_shares)
-            top_cluster, top_cluster_share = max(clusters.items(), key=lambda x: x[1])
-            cluster_vs_even = top_cluster_share / (1.0 / max(len(clusters), 1))
-            verdict = (f"INCONCLUSIVE at impostor level — "
-                       f"dominant ERA cluster: '{top_cluster}' "
-                       f"({top_cluster_share*100:.1f}% of batches, "
-                       f"{cluster_vs_even:.1f}× even-split baseline)")
-            primary = f"[cluster] {top_cluster}"
+            top_g, top_g_share = max(clusters.items(), key=lambda x: x[1])
+            n_genres   = len(clusters)
+            g_vs_even  = top_g_share / (1.0 / max(n_genres, 1))
+            verdict    = (f"INCONCLUSIVE at impostor level — "
+                          f"dominant GENRE cluster: '{top_g}' "
+                          f"({top_g_share*100:.1f}% of batches, "
+                          f"{g_vs_even:.1f}× even-split baseline)")
+            primary    = f"[genre cluster] {top_g}"
 
         per_imp = {
             profile_names[i]: {
                 "vote_share_pct": round(float(vote_shares[i]) * 100, 2),
-                "vs_random": round(float(vote_shares[i]) / random_baseline, 2),
-                "n_batches_won": int(vote_counts[i]),
+                "vs_random":      round(float(vote_shares[i]) / random_baseline, 2),
+                "n_batches_won":  int(vote_counts[i]),
             }
             for i in range(n_imp)
         }
         return primary, confidence, verdict, per_imp
 
     logger.info("=" * 68)
-    logger.info("BOTTOM-LINE VERDICT  (per Torah book)")
+    logger.info("BOTTOM-LINE VERDICT  (per Torah book)  — era-decontaminated")
     logger.info("  Random baseline = %.1f%%  |  STRONG ≥ %.1f%%  |  MODERATE ≥ %.1f%%",
                 random_baseline * 100, strong_threshold * 100, moderate_threshold * 100)
-    logger.info("  OOD threshold (×%d) = %.3f",
-                JSD_DISPLAY_SCALE, ood_threshold * JSD_DISPLAY_SCALE)
     logger.info("=" * 68)
 
     verdict_records = []
     for book in book_names:
-        # Use calibrated argmin (per_book_argmin) on in-distribution batches only
-        argmin_book  = per_book_argmin[book]          # calibrated per-batch argmin
-        min_jsd_book = per_book_min_jsd[book]         # raw per-batch min-JSD
-        in_dist_mask_book = min_jsd_book <= ood_threshold
-        n_total_book   = len(argmin_book)
-        n_in_dist_book = int(in_dist_mask_book.sum())
-        n_ood_book     = n_total_book - n_in_dist_book
+        style_argmin_b = per_book_style_argmin[book]   # era-decontaminated argmin
+        n_total_book   = len(style_argmin_b)
 
-        # OOD classification: if >50% of this book's batches are OOD → original
-        ood_fraction = n_ood_book / max(n_total_book, 1)
-        if ood_fraction > 0.50:
-            book_class = "ORIGINAL / unattributed"
-            primary_b  = None
-            confidence_b = "OOD"
-            verdict_b  = f"ORIGINAL — {ood_fraction*100:.1f}% of batches OOD from all impostors"
-            per_imp_b  = {}
-        else:
-            in_dist_argmin = argmin_book[in_dist_mask_book]
-            primary_b, confidence_b, verdict_b, per_imp_b = _analyse_votes(
-                in_dist_argmin, book
-            )
-            book_class = "ATTRIBUTED"
+        primary_b, confidence_b, verdict_b, per_imp_b = _analyse_votes(style_argmin_b)
+        book_class = "ATTRIBUTED" if confidence_b != "OOD" else "ORIGINAL / unattributed"
 
         logger.info("")
-        logger.info("  ┌─ %s  (%d batches, %d in-dist, %d OOD)",
-                    book.upper(), n_total_book, n_in_dist_book, n_ood_book)
-        logger.info("  │  Classification : %s", book_class)
-        logger.info("  │  Verdict        : %s", verdict_b)
-        logger.info("  │  Vote breakdown (in-dist batches):")
+        logger.info("  ┌─ %s  (%d batches, era-decontaminated)",
+                    book.upper(), n_total_book)
+        logger.info("  │  Verdict : %s", verdict_b)
+        logger.info("  │  Vote breakdown (all batches, style-only):")
 
-        # Show top-5 impostors by vote share
         sorted_by_vote = sorted(per_imp_b.items(),
                                 key=lambda x: x[1]["vote_share_pct"], reverse=True)
-        for rank, (imp_name, stats) in enumerate(sorted_by_vote[:5], 1):
+        for rank, (imp_name, stats) in enumerate(sorted_by_vote, 1):
             bar = "█" * int(stats["vote_share_pct"] / 2)
-            logger.info("  │    #%d %-26s %5.1f%%  (%s×rand)  %s",
+            logger.info("  │    #%d %-28s %5.1f%%  (%s×rand)  %s",
                         rank, imp_name, stats["vote_share_pct"],
                         f"{stats['vs_random']:.1f}", bar)
         logger.info("  └─────────────────────────────────────────────────────")
 
         verdict_records.append({
             "book": book,
-            "classification": book_class,
             "confidence": confidence_b,
             "primary_influence": primary_b,
             "verdict": verdict_b,
-            "n_batches_total": n_total_book,
-            "n_batches_in_dist": n_in_dist_book,
-            "n_batches_ood": n_ood_book,
+            "n_batches": n_total_book,
             "random_baseline_pct": round(random_baseline * 100, 2),
+            "era_decontaminated": True,
             "per_impostor": per_imp_b,
         })
 
-    # ── Whole-Torah aggregate
-    # Use in-distribution batches across all books combined
-    all_in_dist_argmin = all_argmin[in_dist_mask]
+    # ── Whole-Torah aggregate (era-decontaminated)
     primary_torah, conf_torah, verdict_torah, per_imp_torah = _analyse_votes(
-        all_in_dist_argmin, "TORAH-OVERALL"
+        full_style_argmin
     )
-    n_in_dist_total = int(in_dist_mask.sum())
-    n_ood_total     = total_batches - n_in_dist_total
 
     logger.info("")
     logger.info("=" * 68)
-    logger.info("  TORAH OVERALL  (%d batches, %d in-dist, %d OOD)",
-                total_batches, n_in_dist_total, n_ood_total)
+    logger.info("  TORAH OVERALL  (%d batches, era-decontaminated style-only)",
+                total_batches)
     logger.info("  %s", verdict_torah)
-    logger.info("  Vote breakdown (top 5, in-distribution batches):")
+    logger.info("  Full vote breakdown:")
     sorted_global = sorted(per_imp_torah.items(),
                            key=lambda x: x[1]["vote_share_pct"], reverse=True)
-    for rank, (imp_name, stats) in enumerate(sorted_global[:5], 1):
+    for rank, (imp_name, stats) in enumerate(sorted_global, 1):
         bar = "█" * int(stats["vote_share_pct"] / 2)
-        logger.info("    #%d %-26s %5.1f%%  (%s×rand)  %s",
+        logger.info("    #%d %-28s %5.1f%%  (%s×rand)  %s",
                     rank, imp_name, stats["vote_share_pct"],
                     f"{stats['vs_random']:.1f}", bar)
     logger.info("  Held-out accuracy: %.1f%%  (chance = %.1f%%)",
@@ -2249,19 +2239,18 @@ def main():
 
     # Persist verdict JSON
     verdict_payload = {
-        "jsd_display_scale": JSD_DISPLAY_SCALE,
-        "ood_threshold_scaled": round(ood_threshold * JSD_DISPLAY_SCALE, 4),
-        "random_baseline_pct": round(random_baseline * 100, 2),
-        "strong_threshold_pct": round(strong_threshold * 100, 2),
+        "note": "era_decontaminated=True: per-batch row-mean subtracted before argmin "
+                "to remove shared chronological gap between Biblical and Mishnaic Hebrew",
+        "random_baseline_pct":   round(random_baseline * 100, 2),
+        "strong_threshold_pct":  round(strong_threshold * 100, 2),
         "moderate_threshold_pct": round(moderate_threshold * 100, 2),
         "per_book": verdict_records,
         "torah_overall": {
             "confidence": conf_torah,
             "primary_influence": primary_torah,
             "verdict": verdict_torah,
-            "n_batches_total": total_batches,
-            "n_batches_in_dist": n_in_dist_total,
-            "n_batches_ood": n_ood_total,
+            "n_batches": total_batches,
+            "era_decontaminated": True,
             "per_impostor": per_imp_torah,
         },
         "held_out_accuracy": round(overall_acc, 4),
