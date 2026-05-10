@@ -55,6 +55,7 @@ from losses import ChunkPairDataset, JSDContrastiveLoss
 from model import MsBERTEncoder, BookHeadBank, mc_forward
 from preprocessing import clean_hebrew, chunk_tokens, pad_and_mask
 from profiles import AuthorProfile, build_profile
+import logging as _logging
 from utils import CHUNK_SIZE, MODEL_NAME, set_seed, setup_logging
 
 # ─────────────────────────────────────────────
@@ -286,7 +287,8 @@ def main():
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     CORPORA_DIR.mkdir(parents=True, exist_ok=True)
 
-    logger = setup_logging("deep_impostor.control")
+    setup_logging()
+    logger = _logging.getLogger("deep_impostor.control")
     logger.info("=" * 68)
     logger.info("CONTROL TEST — Ground Truth Validation")
     logger.info("Target: Isaiah   |   5 Impostors: Jeremiah, Ezekiel, Psalms, "

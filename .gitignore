@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 *.pyo
 .ipynb_checkpoints/
+
+# Corpus files are downloaded at runtime from Sefaria — not stored in git
+corpora/*.txt
+corpora/manifest.csv
