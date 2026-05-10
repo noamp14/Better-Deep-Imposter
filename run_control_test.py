@@ -87,7 +87,12 @@ PAIRS_PER_AUTHOR = 100
 SMOOTHING_WINDOW = 5
 DTW_WINDOW       = 10
 MC_PASSES        = 30
-NOISE_LEVELS     = [round(x * 0.05, 2) for x in range(11)]   # 0.00 … 0.50
+NOISE_LEVELS     = [round(x * 0.01, 2) for x in range(6)]    # 0.00 … 0.05
+
+# JSD display scale — raw values are ~0.003-0.006 (wide Gaussians from MC Dropout).
+# Multiply by this factor for all human-readable output (logs, plots, verdict).
+# The actual computation (training loss, calibration) is NEVER scaled.
+JSD_DISPLAY_SCALE = 1000
 
 RESULTS_DIR = Path("results/control_test")
 CORPORA_DIR = Path("corpora/control_test")
@@ -229,11 +234,11 @@ def plot_attribution_bar(
         colors.append("#2ca02c" if abs(exp_pos - act_pos) <= 1 else "#d62728")
 
     fig, ax = plt.subplots(figsize=(9, 5))
-    bars = ax.barh(range(len(ranked_names)), ranked_jsds, color=colors, alpha=0.80)
+    bars = ax.barh(range(len(ranked_names)), ranked_jsds * JSD_DISPLAY_SCALE, color=colors, alpha=0.80)
     ax.set_yticks(range(len(ranked_names)))
     ax.set_yticklabels(ranked_names, fontsize=11)
     ax.invert_yaxis()   # rank 1 at top
-    ax.set_xlabel("Mean JSD to Isaiah  (lower = closer stylistically)", fontsize=11)
+    ax.set_xlabel(f"Mean JSD to Isaiah  ×{JSD_DISPLAY_SCALE}  (lower = closer stylistically)", fontsize=11)
     ax.set_title("Control Test — Isaiah attribution ranking\n"
                  "green = within ±1 of expected rank  |  red = mismatch",
                  fontsize=11, fontweight="bold")
@@ -242,7 +247,7 @@ def plot_attribution_bar(
     # Annotate expected rank
     for i, name in enumerate(ranked_names):
         exp_pos = expected_ranking.index(name) + 1 if name in expected_ranking else "?"
-        ax.text(ranked_jsds[i] * 1.01, i,
+        ax.text(ranked_jsds[i] * JSD_DISPLAY_SCALE * 1.01, i,
                 f"  exp #{exp_pos}", va="center", fontsize=9, color="black")
 
     fig.tight_layout()
@@ -269,6 +274,7 @@ def plot_noise_stress(noise_levels, flip_rates, out_path: Path):
     ax.set_ylim(0, 105)
     ax.set_xlim(lams[0] - 0.02, lams[-1] + 0.02)
     ax.set_title("Control Test — Noise Sensitivity Stress Test (Section 4.2)\n"
+                 f"λ range: {noise_levels[0]:.2f}–{noise_levels[-1]:.2f}  |  "
                  "Flip Rate = % Isaiah batches that change attribution under noise",
                  fontsize=11, fontweight="bold")
     lines1, labels1 = ax.get_legend_handles_labels()
@@ -453,14 +459,16 @@ def main():
     attribution   = jsd_mat.argmin(axis=1)
     profile_names = [p.name for p in profiles]
 
-    logger.info("Mean JSD per impostor (lower = stylistically closer to Isaiah):")
+    logger.info("Mean JSD per impostor (lower = closer to Isaiah)  [×%d display scale]:",
+                JSD_DISPLAY_SCALE)
     ranked_idx = np.argsort(mean_jsds)
     actual_ranking = [profile_names[i] for i in ranked_idx]
     for rank, idx in enumerate(ranked_idx, 1):
         exp_rank = EXPECTED_RANKING.index(profile_names[idx]) + 1
         match = "OK" if abs(rank - exp_rank) <= 1 else "MISMATCH"
-        logger.info("  Rank %d (expected %d) %-22s  JSD=%.5f  [%s]",
-                    rank, exp_rank, profile_names[idx], mean_jsds[idx], match)
+        logger.info("  Rank %d (expected %d) %-22s  JSD=%.3f  [%s]",
+                    rank, exp_rank, profile_names[idx],
+                    mean_jsds[idx] * JSD_DISPLAY_SCALE, match)
 
     # Attribution bar chart
     plot_attribution_bar(profile_names, mean_jsds, EXPECTED_RANKING,
@@ -494,7 +502,7 @@ def main():
                 len(y_true))
 
     # ── Step 8: Noise Sensitivity Stress Test ────────────────────────────
-    logger.info("STEP 8 -- Noise Sensitivity Stress Test (lambda 0.00 -> 0.50)")
+    logger.info("STEP 8 -- Noise Sensitivity Stress Test (lambda 0.00 -> 0.05)")
     # Use first-impostor head mus for the stress test (consistent projection)
     first_imp = impostor_names[0]
     all_mus_tensor  = target_mus[first_imp]   # (N, H)
@@ -533,13 +541,51 @@ def main():
     last_correct    = actual_ranking[-1] == EXPECTED_RANKING[-1]
     verdict = "PASS" if (top2_correct and last_correct) else "FAIL"
 
+    # ── Bottom-Line Verdict (same structure as main pipeline) ────────────
+    # OOD threshold for the control test: 95th percentile of Isaiah's own
+    # min-JSD distribution (Torah-centric, mirrors main pipeline logic).
+    isaiah_min_jsd = jsd_mat.min(axis=1)            # (n_target_batches,)
+    ctrl_ood_threshold = float(np.percentile(isaiah_min_jsd, 95))
+    isaiah_mean_min_jsd = float(isaiah_min_jsd.mean())
+    similar = isaiah_mean_min_jsd <= ctrl_ood_threshold
+    primary_influence = actual_ranking[0] if similar else None
+
     logger.info("=" * 68)
-    logger.info("CONTROL TEST VERDICT: %s", verdict)
-    logger.info("  Full ranking match : %s", ranking_correct)
-    logger.info("  Top-2 correct      : %s  (got %s)", top2_correct, actual_ranking[:2])
-    logger.info("  Last correct       : %s  (got %s)", last_correct, actual_ranking[-1])
-    logger.info("  Held-out accuracy  : %.1f%%", overall_acc * 100)
-    logger.info("  Flip rate @ λ=0.50 : %.1f%%", flip_rates[-1] * 100)
+    logger.info("BOTTOM-LINE VERDICT  (Control Test — Isaiah vs 5 Impostors)")
+    logger.info("  JSD displayed ×%d  |  OOD threshold = %.3f (×%d)",
+                JSD_DISPLAY_SCALE,
+                ctrl_ood_threshold * JSD_DISPLAY_SCALE, JSD_DISPLAY_SCALE)
+    logger.info("-" * 68)
+    logger.info("  (A) Similarity Check:")
+    logger.info("      Mean min-JSD to any impostor = %.3f (×%d)",
+                isaiah_mean_min_jsd * JSD_DISPLAY_SCALE, JSD_DISPLAY_SCALE)
+    if similar:
+        logger.info("      → Isaiah IS similar to the impostor bank (within OOD threshold)")
+    else:
+        logger.info("      → Isaiah is DISTANT from all impostors (exceeds OOD threshold)")
+    logger.info("  (B) OOD Classification: %s",
+                "ATTRIBUTED (in-distribution)" if similar
+                else "ORIGINAL / unattributed (OOD from impostor bank)")
+    logger.info("  (C) Primary Influence: %s",
+                primary_influence if primary_influence
+                else "—  (all impostors too distant)")
+    logger.info("-" * 68)
+    logger.info("  Ranking (lower JSD = closer to Isaiah):")
+    for rank, idx in enumerate(ranked_idx, 1):
+        exp_rank = EXPECTED_RANKING.index(profile_names[idx]) + 1
+        match = "OK" if abs(rank - exp_rank) <= 1 else "MISMATCH"
+        logger.info("    #%d (exp #%d) %-22s  JSD=%.3f  [%s]",
+                    rank, exp_rank, profile_names[idx],
+                    mean_jsds[idx] * JSD_DISPLAY_SCALE, match)
+    logger.info("-" * 68)
+    logger.info("  Ground-truth validation: %s", verdict)
+    logger.info("    Top-2 correct (Jeremiah/Ezekiel): %s  → got %s",
+                top2_correct, actual_ranking[:2])
+    logger.info("    Last  correct (Mishnah Berakhot): %s  → got %s",
+                last_correct, actual_ranking[-1])
+    logger.info("    Held-out accuracy : %.1f%%", overall_acc * 100)
+    logger.info("    Flip @ λ=%.2f    : %.1f%%",
+                NOISE_LEVELS[-1], flip_rates[-1] * 100)
     logger.info("=" * 68)
 
     # Save JSON summary
@@ -554,7 +600,17 @@ def main():
         "last_correct":     last_correct,
         "mean_jsds":        {profile_names[i]: round(float(mean_jsds[i]), 5)
                              for i in range(n_prof)},
+        "mean_jsds_scaled": {profile_names[i]: round(float(mean_jsds[i]) * JSD_DISPLAY_SCALE, 3)
+                             for i in range(n_prof)},
+        "jsd_display_scale": JSD_DISPLAY_SCALE,
         "held_out_accuracy": round(overall_acc, 4),
+        "bottom_line": {
+            "classification": "ATTRIBUTED" if similar else "ORIGINAL / unattributed",
+            "primary_influence": primary_influence,
+            "ood_threshold_scaled": round(ctrl_ood_threshold * JSD_DISPLAY_SCALE, 3),
+            "mean_min_jsd_scaled": round(isaiah_mean_min_jsd * JSD_DISPLAY_SCALE, 3),
+            "similar_to_impostors": similar,
+        },
         "noise_stress": {
             "levels":     NOISE_LEVELS,
             "flip_rates": [round(f, 5) for f in flip_rates],

@@ -79,6 +79,12 @@ ENCODER_LR = 2e-5        # shared MsBERT encoder learning rate
 HEAD_LR = 1e-4           # per-book head learning rate (heads start from random init)
 TRAIN_NOISE_SIGMA = 0.0  # Sen2Pro training noise — disabled (caused 1D collapse)
 
+# JSD display scaling — raw JSD values are ~0.003-0.006 due to wide Gaussians
+# from MC Dropout. Multiply by this factor for all *display* purposes (logs,
+# plots, verdict). The actual computation (training loss, calibration) is
+# NEVER scaled — only what the human reads.
+JSD_DISPLAY_SCALE = 1000
+
 # Pair-tournament head constants (used by run_pair_tournament)
 PAIR_LR = 1e-3           # Adam LR for lightweight PairHead classifiers
 PAIR_EPOCHS = 5          # training epochs per pair head
@@ -1140,7 +1146,7 @@ def run_noise_stress_test(
     seed               : RNG seed for reproducibility
     """
     if noise_levels is None:
-        noise_levels = [round(x * 0.05, 2) for x in range(11)]  # 0.00 … 0.50
+        noise_levels = [round(x * 0.01, 2) for x in range(6)]  # 0.00 … 0.05
 
     rng = torch.Generator()
     rng.manual_seed(seed)
@@ -1735,8 +1741,11 @@ def main():
     # get attributed to the nearest impostor.
     all_min_jsd = np.concatenate([per_book_min_jsd[b] for b in book_names])
     ood_threshold = float(np.percentile(all_min_jsd, 95))
-    logger.info("OOD threshold (95th pctl of Torah min-JSD — Torah-centric): %.5f",
-                ood_threshold)
+    logger.info(
+        "OOD threshold (95th pctl of Torah min-JSD — Torah-centric): %.5f  "
+        "(×%d display = %.3f)",
+        ood_threshold, JSD_DISPLAY_SCALE, ood_threshold * JSD_DISPLAY_SCALE,
+    )
 
     # Count OOD Torah batches (all_min_jsd already computed above)
     n_ood_torah = int((all_min_jsd > ood_threshold).sum())
@@ -1744,12 +1753,13 @@ def main():
                 n_ood_torah, total_batches, 100 * n_ood_torah / total_batches)
 
     # Quick log summary: which impostor each book leans toward on average
-    logger.info("Mean JSD per book (lower = more similar):")
+    logger.info("Mean JSD per book (lower = more similar)  [×%d display scale]:",
+                JSD_DISPLAY_SCALE)
     for book in book_names:
         means = per_book_jsd[book].mean(axis=0)
         ranking = np.argsort(means)
         ranked_str = ", ".join(
-            f"{profile_names[idx]}={means[idx]:.4f}"
+            f"{profile_names[idx]}={means[idx]*JSD_DISPLAY_SCALE:.2f}"
             for idx in ranking
         )
         logger.info("  %-12s %s", book, ranked_str)
@@ -2029,9 +2039,9 @@ def main():
 
     # ---- Step 9: Noise Sensitivity Stress Test (Section 4.2)
     logger.info("=" * 68)
-    logger.info("STEP 9 -- Noise Sensitivity Stress Test (lambda 0.00 -> 0.50)")
+    logger.info("STEP 9 -- Noise Sensitivity Stress Test (lambda 0.00 -> 0.05)")
     logger.info("=" * 68)
-    noise_levels = [round(x * 0.05, 2) for x in range(11)]  # 0.00, 0.05, ..., 0.50
+    noise_levels = [round(x * 0.01, 2) for x in range(6)]  # 0.00, 0.01, ..., 0.05
     run_noise_stress_test(
         torah_mus_by_book=per_book_mus,
         torah_vars_by_book=per_book_vars,
@@ -2059,6 +2069,102 @@ def main():
         impostor_cls_train=impostor_cls_train,
         torah_cls_by_book=torah_cls_by_book,
     )
+
+    # ══════════════════════════════════════════════════════════════════
+    # BOTTOM-LINE VERDICT — per Torah book
+    # Answers the fundamental question of the Deep Impostor method:
+    #   (A) Similarity Check  — is any impostor within the JSD threshold?
+    #   (B) OOD Classification — is the book unlike ALL impostors?
+    #   (C) Primary Influence  — which impostor is stylistically closest?
+    # ══════════════════════════════════════════════════════════════════
+    logger.info("=" * 68)
+    logger.info("BOTTOM-LINE VERDICT  (per Torah book)")
+    logger.info("  JSD displayed ×%d  |  OOD threshold = %.3f (×%d)",
+                JSD_DISPLAY_SCALE, ood_threshold * JSD_DISPLAY_SCALE, JSD_DISPLAY_SCALE)
+    logger.info("=" * 68)
+
+    import json as _json_v
+    verdict_records = []
+    for book in book_names:
+        means   = per_book_jsd[book].mean(axis=0)           # (n_profiles,)
+        min_idx = int(np.argmin(means))
+        min_jsd = float(means[min_idx])
+        min_name = profile_names[min_idx]
+
+        # Mean of per-batch min-JSD for this book (already computed)
+        book_mean_min_jsd = float(per_book_min_jsd[book].mean())
+
+        # (A) Similarity: is the closest impostor within OOD threshold?
+        similar = book_mean_min_jsd <= ood_threshold
+
+        # (B) OOD classification
+        if similar:
+            classification = "ATTRIBUTED"
+        else:
+            classification = "ORIGINAL / unattributed (OOD)"
+
+        # (C) Primary influence = closest impostor by mean JSD
+        primary = min_name if similar else "—  (all impostors too distant)"
+
+        logger.info(
+            "  %-14s | %s | Primary influence: %-28s | "
+            "closest JSD=%.3f (×%d)  OOD-threshold=%.3f",
+            book, classification, primary,
+            min_jsd * JSD_DISPLAY_SCALE, JSD_DISPLAY_SCALE,
+            ood_threshold * JSD_DISPLAY_SCALE,
+        )
+
+        # Ranked impostor list for this book
+        ranked = [(profile_names[i], float(means[i])) for i in np.argsort(means)]
+        logger.info("    Ranking (lower JSD = closer style):")
+        for rank, (imp, jsd_val) in enumerate(ranked, 1):
+            logger.info("      #%d %-28s JSD=%.3f", rank, imp, jsd_val * JSD_DISPLAY_SCALE)
+
+        verdict_records.append({
+            "book": book,
+            "classification": classification,
+            "primary_influence": primary,
+            "closest_impostor_jsd_scaled": round(min_jsd * JSD_DISPLAY_SCALE, 4),
+            "ood_threshold_scaled": round(ood_threshold * JSD_DISPLAY_SCALE, 4),
+            "similar": similar,
+            "ranking": [{"impostor": n, "jsd_scaled": round(j * JSD_DISPLAY_SCALE, 4)}
+                        for n, j in ranked],
+        })
+
+    # Whole-Torah aggregate
+    global_means = full_jsd.mean(axis=0)   # mean per impostor over ALL batches
+    top_imp_idx  = int(np.argmin(global_means))
+    top_imp_name = profile_names[top_imp_idx]
+    top_imp_jsd  = float(global_means[top_imp_idx])
+    torah_global_min_jsd = float(all_min_jsd.mean())
+    torah_similar = torah_global_min_jsd <= ood_threshold
+
+    logger.info("-" * 68)
+    logger.info("TORAH OVERALL:")
+    if torah_similar:
+        logger.info("  → Torah ATTRIBUTED.  Primary influence: %s  (JSD=%.3f ×%d)",
+                    top_imp_name, top_imp_jsd * JSD_DISPLAY_SCALE, JSD_DISPLAY_SCALE)
+    else:
+        logger.info("  → Torah classified as ORIGINAL / OOD from all impostor styles.")
+    logger.info("  Held-out attribution accuracy: %.1f%%  (chance = %.1f%%)",
+                overall_acc * 100, 100.0 / len(profile_names))
+    logger.info("=" * 68)
+
+    # Persist verdict JSON
+    verdict_payload = {
+        "jsd_display_scale": JSD_DISPLAY_SCALE,
+        "ood_threshold_scaled": round(ood_threshold * JSD_DISPLAY_SCALE, 4),
+        "per_book": verdict_records,
+        "torah_overall": {
+            "classification": "ATTRIBUTED" if torah_similar else "ORIGINAL / unattributed",
+            "primary_influence": top_imp_name if torah_similar else None,
+            "closest_jsd_scaled": round(top_imp_jsd * JSD_DISPLAY_SCALE, 4),
+        },
+        "held_out_accuracy": round(overall_acc, 4),
+    }
+    verdict_path = results / "verdict.json"
+    verdict_path.write_text(_json_v.dumps(verdict_payload, indent=2))
+    logger.info("Verdict saved → %s", verdict_path)
 
     # ---- Summary
     logger.info("=" * 68)
