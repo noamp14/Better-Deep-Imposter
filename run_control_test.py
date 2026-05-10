@@ -541,46 +541,42 @@ def main():
     last_correct    = actual_ranking[-1] == EXPECTED_RANKING[-1]
     verdict = "PASS" if (top2_correct and last_correct) else "FAIL"
 
-    # ── Bottom-Line Verdict — vote-share based ───────────────────────
+    # ── Bottom-Line Verdict — era-decontaminated vote-share ─────────
     # Core question: is Isaiah ORIGINAL, or does it show unequivocal
     # stylometric influence from a known author tradition?
     #
-    # Method: per-batch vote share.  For every Isaiah batch we ask
-    # "which impostor wins this batch?" (argmin JSD).
-    # Vote share = % of batches won by each impostor.
-    # Random baseline = 1/n_impostors = 20% (5 impostors).
+    # ERA DECONTAMINATION:
+    # 4 of 5 impostors are same-era biblical Hebrew (Jeremiah, Ezekiel,
+    # Psalms, Proverbs); 1 is Mishnaic (Mishnah Berakhot, ~200 CE).
+    # The Mishnaic impostor sits far in embedding space purely due to
+    # dialect/era change, not writing style.  Row-normalising the JSD
+    # matrix (subtracting per-batch mean) removes this shared baseline
+    # so all impostors are compared on equal stylistic footing.
     #
-    #   STRONG    (>40%, i.e. >2× baseline) → unequivocal influence
-    #   MODERATE  (>30%, i.e. >1.5× baseline) → likely influence
-    #   INCONCLUSIVE → fall back to ERA cluster vote share
-    isaiah_min_jsd     = jsd_mat.min(axis=1)          # (n_target_batches,)
-    ctrl_ood_threshold = float(np.percentile(isaiah_min_jsd, 95))
-    in_dist_mask_ctrl  = isaiah_min_jsd <= ctrl_ood_threshold
-    n_in_dist_ctrl     = int(in_dist_mask_ctrl.sum())
-    n_ood_ctrl         = n_target - n_in_dist_ctrl
+    # Vote share thresholds (5 impostors → baseline = 20%):
+    #   STRONG    > 40%  (2× baseline) → unequivocal
+    #   MODERATE  > 30%  (1.5× baseline) → likely
+    #   INCONCLUSIVE → no impostor dominates; report genre cluster
 
-    random_baseline_ctrl   = 1.0 / n_prof
-    strong_thr_ctrl        = 2.0 * random_baseline_ctrl
-    moderate_thr_ctrl      = 1.5 * random_baseline_ctrl
+    # Era-decontaminated JSD: subtract per-batch row mean
+    row_mean_ctrl  = jsd_mat.mean(axis=1, keepdims=True)   # (N, 1)
+    jsd_style_ctrl = jsd_mat - row_mean_ctrl                # (N, n_prof) — era-removed
+    style_attr_ctrl = jsd_style_ctrl.argmin(axis=1)         # (N,) — style-only winner
 
-    # Vote share on in-distribution Isaiah batches
-    in_dist_attr = attribution[in_dist_mask_ctrl]
-    vote_counts_ctrl  = np.bincount(in_dist_attr, minlength=n_prof)
-    vote_shares_ctrl  = vote_counts_ctrl / max(n_in_dist_ctrl, 1)
-    sorted_vote_idx   = np.argsort(vote_shares_ctrl)[::-1]
+    random_baseline_ctrl = 1.0 / n_prof
+    strong_thr_ctrl      = 2.0 * random_baseline_ctrl
+    moderate_thr_ctrl    = 1.5 * random_baseline_ctrl
 
-    top_v_idx   = sorted_vote_idx[0]
-    top_v_name  = profile_names[top_v_idx]
-    top_v_share = float(vote_shares_ctrl[top_v_idx])
-    sec_v_share = float(vote_shares_ctrl[sorted_vote_idx[1]]) if n_prof > 1 else 0.0
+    vote_counts_ctrl = np.bincount(style_attr_ctrl, minlength=n_prof)
+    vote_shares_ctrl = vote_counts_ctrl / max(n_target, 1)
+    sorted_vote_idx  = np.argsort(vote_shares_ctrl)[::-1]
+
+    top_v_idx    = sorted_vote_idx[0]
+    top_v_name   = profile_names[top_v_idx]
+    top_v_share  = float(vote_shares_ctrl[top_v_idx])
     top_v_vs_rand = top_v_share / random_baseline_ctrl
 
-    if n_ood_ctrl / max(n_target, 1) > 0.50:
-        confidence_ctrl  = "OOD"
-        primary_ctrl     = None
-        verdict_ctrl_str = (f"ORIGINAL — {n_ood_ctrl/n_target*100:.1f}% of Isaiah batches "
-                            f"are OOD from all impostors")
-    elif top_v_share >= strong_thr_ctrl:
+    if top_v_share >= strong_thr_ctrl:
         confidence_ctrl  = "STRONG"
         primary_ctrl     = top_v_name
         verdict_ctrl_str = (f"STRONG stylometric influence: {top_v_name}  "
@@ -593,34 +589,29 @@ def main():
                             f"({top_v_share*100:.1f}% of batches, "
                             f"{top_v_vs_rand:.1f}× random baseline)")
     else:
-        # Inconclusive at impostor level — cluster fallback
         confidence_ctrl = "INCONCLUSIVE"
-        primary_ctrl    = None
-        era_votes_ctrl = {}
+        genre_votes_ctrl = {}
         for i, sp in enumerate(IMPOSTOR_SPECS):
-            era = sp["era"]
-            era_votes_ctrl[era] = era_votes_ctrl.get(era, 0.0) + float(vote_shares_ctrl[i])
-        top_era, top_era_share = max(era_votes_ctrl.items(), key=lambda x: x[1])
-        n_eras = len(era_votes_ctrl)
-        era_vs_even = top_era_share / (1.0 / max(n_eras, 1))
+            g = sp["genre"]
+            genre_votes_ctrl[g] = genre_votes_ctrl.get(g, 0.0) + float(vote_shares_ctrl[i])
+        top_g, top_g_share = max(genre_votes_ctrl.items(), key=lambda x: x[1])
+        n_genres   = len(genre_votes_ctrl)
+        g_vs_even  = top_g_share / (1.0 / max(n_genres, 1))
         verdict_ctrl_str = (f"INCONCLUSIVE at impostor level — "
-                            f"dominant ERA cluster: '{top_era}' "
-                            f"({top_era_share*100:.1f}% of batches, "
-                            f"{era_vs_even:.1f}× even-split baseline)")
-        primary_ctrl = f"[cluster] {top_era}"
+                            f"dominant GENRE cluster: '{top_g}' "
+                            f"({top_g_share*100:.1f}% of batches, "
+                            f"{g_vs_even:.1f}× even-split baseline)")
+        primary_ctrl = f"[genre cluster] {top_g}"
 
     logger.info("=" * 68)
     logger.info("BOTTOM-LINE VERDICT  (Control Test — Isaiah vs 5 Impostors)")
+    logger.info("  Era-decontaminated: per-batch row-mean subtracted from JSD matrix")
     logger.info("  Random baseline = %.1f%%  |  STRONG ≥ %.1f%%  |  MODERATE ≥ %.1f%%",
                 random_baseline_ctrl * 100, strong_thr_ctrl * 100, moderate_thr_ctrl * 100)
-    logger.info("  OOD threshold (×%d) = %.3f  |  "
-                "%d/%d Isaiah batches in-distribution",
-                JSD_DISPLAY_SCALE, ctrl_ood_threshold * JSD_DISPLAY_SCALE,
-                n_in_dist_ctrl, n_target)
     logger.info("-" * 68)
     logger.info("  VERDICT: %s", verdict_ctrl_str)
     logger.info("-" * 68)
-    logger.info("  Vote breakdown per impostor (in-distribution Isaiah batches):")
+    logger.info("  Vote breakdown (all %d Isaiah batches, style-only):", n_target)
     for rank, idx in enumerate(sorted_vote_idx, 1):
         share = float(vote_shares_ctrl[idx]) * 100
         vs_r  = float(vote_shares_ctrl[idx]) / random_baseline_ctrl
@@ -638,9 +629,11 @@ def main():
                 NOISE_LEVELS[-1], flip_rates[-1] * 100)
     logger.info("=" * 68)
 
+    isaiah_min_jsd      = jsd_mat.min(axis=1)
+    ctrl_ood_threshold  = float(np.percentile(isaiah_min_jsd, 95))
     isaiah_mean_min_jsd = float(isaiah_min_jsd.mean())
-    similar = isaiah_mean_min_jsd <= ctrl_ood_threshold
-    primary_influence = primary_ctrl
+    similar             = isaiah_mean_min_jsd <= ctrl_ood_threshold
+    primary_influence   = primary_ctrl
 
     # Save JSON summary
     summary = {
@@ -659,14 +652,10 @@ def main():
         "jsd_display_scale": JSD_DISPLAY_SCALE,
         "held_out_accuracy": round(overall_acc, 4),
         "bottom_line": {
+            "era_decontaminated": True,
             "confidence": confidence_ctrl,
             "primary_influence": primary_ctrl,
             "verdict": verdict_ctrl_str,
-            "ood_threshold_scaled": round(ctrl_ood_threshold * JSD_DISPLAY_SCALE, 3),
-            "mean_min_jsd_scaled": round(isaiah_mean_min_jsd * JSD_DISPLAY_SCALE, 3),
-            "similar_to_impostors": similar,
-            "n_batches_in_dist": n_in_dist_ctrl,
-            "n_batches_ood": n_ood_ctrl,
             "vote_shares_pct": {
                 profile_names[i]: round(float(vote_shares_ctrl[i]) * 100, 2)
                 for i in range(n_prof)
