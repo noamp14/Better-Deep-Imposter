@@ -1,17 +1,23 @@
 {
-  "note": "era_decontaminated=True: per-batch row-mean subtracted before argmin to remove shared chronological gap between Biblical and Mishnaic Hebrew",
+  "note": "era_decontaminated=True + pair_tournament=True: per-batch row-mean subtracted (removes Biblical/Mishnaic era gap), then C(n,2) binary tournament used for attribution (neutralises hubness). OOD: winner must win \u22656/9 matchups.",
   "random_baseline_pct": 10.0,
   "strong_threshold_pct": 20.0,
   "moderate_threshold_pct": 15.0,
+  "tournament_majority_votes": 6,
+  "n_matchups_per_impostor": 9,
   "per_book": [
     {
       "book": "genesis",
       "confidence": "STRONG",
-      "primary_influence": "mishnah_sanhedrin",
-      "verdict": "STRONG stylometric influence: mishnah_sanhedrin  (99.3% of batches, 9.9\u00d7 random)",
-      "n_batches": 534,
+      "primary_influence": "mishnah_bava_batra",
+      "verdict": "STRONG stylometric influence: mishnah_bava_batra  (74.9% of batches, 7.5\u00d7 random)",
+      "n_batches_total": 534,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 534,
       "random_baseline_pct": 10.0,
       "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 6,
       "per_impostor": {
         "ben_sira": {
           "vote_share_pct": 0.0,
@@ -24,29 +30,29 @@
           "n_batches_won": 0
         },
         "mishnah_bava_batra": {
-          "vote_share_pct": 0.0,
-          "vs_random": 0.0,
-          "n_batches_won": 0
+          "vote_share_pct": 74.91,
+          "vs_random": 7.49,
+          "n_batches_won": 400
         },
         "mishnah_shabbat": {
-          "vote_share_pct": 0.19,
-          "vs_random": 0.02,
-          "n_batches_won": 1
-        },
-        "mishnah_sanhedrin": {
-          "vote_share_pct": 99.25,
-          "vs_random": 9.93,
-          "n_batches_won": 530
-        },
-        "mishnah_bava_kamma": {
           "vote_share_pct": 0.0,
           "vs_random": 0.0,
           "n_batches_won": 0
         },
+        "mishnah_sanhedrin": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "mishnah_bava_kamma": {
+          "vote_share_pct": 25.09,
+          "vs_random": 2.51,
+          "n_batches_won": 134
+        },
         "mishnah_hullin": {
-          "vote_share_pct": 0.56,
-          "vs_random": 0.06,
-          "n_batches_won": 3
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
         },
         "tosefta_berakhot": {
           "vote_share_pct": 0.0,
@@ -68,11 +74,15 @@
     {
       "book": "exodus",
       "confidence": "STRONG",
-      "primary_influence": "mishnah_sanhedrin",
-      "verdict": "STRONG stylometric influence: mishnah_sanhedrin  (98.2% of batches, 9.8\u00d7 random)",
-      "n_batches": 544,
+      "primary_influence": "mishnah_bava_batra",
+      "verdict": "STRONG stylometric influence: mishnah_bava_batra  (69.3% of batches, 6.9\u00d7 random)",
+      "n_batches_total": 544,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 544,
       "random_baseline_pct": 10.0,
       "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 6,
       "per_impostor": {
         "ben_sira": {
           "vote_share_pct": 0.0,
@@ -80,39 +90,39 @@
           "n_batches_won": 0
         },
         "pirkei_avot": {
-          "vote_share_pct": 0.55,
-          "vs_random": 0.06,
-          "n_batches_won": 3
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
         },
         "mishnah_bava_batra": {
-          "vote_share_pct": 0.0,
-          "vs_random": 0.0,
-          "n_batches_won": 0
+          "vote_share_pct": 69.3,
+          "vs_random": 6.93,
+          "n_batches_won": 377
         },
         "mishnah_shabbat": {
-          "vote_share_pct": 0.18,
-          "vs_random": 0.02,
-          "n_batches_won": 1
-        },
-        "mishnah_sanhedrin": {
-          "vote_share_pct": 98.16,
-          "vs_random": 9.82,
-          "n_batches_won": 534
-        },
-        "mishnah_bava_kamma": {
           "vote_share_pct": 0.0,
           "vs_random": 0.0,
           "n_batches_won": 0
         },
+        "mishnah_sanhedrin": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "mishnah_bava_kamma": {
+          "vote_share_pct": 30.7,
+          "vs_random": 3.07,
+          "n_batches_won": 167
+        },
         "mishnah_hullin": {
-          "vote_share_pct": 0.92,
-          "vs_random": 0.09,
-          "n_batches_won": 5
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
         },
         "tosefta_berakhot": {
-          "vote_share_pct": 0.18,
-          "vs_random": 0.02,
-          "n_batches_won": 1
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
         },
         "tosefta_shabbat": {
           "vote_share_pct": 0.0,
@@ -129,11 +139,15 @@
     {
       "book": "leviticus",
       "confidence": "STRONG",
-      "primary_influence": "mishnah_sanhedrin",
-      "verdict": "STRONG stylometric influence: mishnah_sanhedrin  (98.5% of batches, 9.8\u00d7 random)",
-      "n_batches": 327,
+      "primary_influence": "mishnah_bava_batra",
+      "verdict": "STRONG stylometric influence: mishnah_bava_batra  (74.0% of batches, 7.4\u00d7 random)",
+      "n_batches_total": 327,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 327,
       "random_baseline_pct": 10.0,
       "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 6,
       "per_impostor": {
         "ben_sira": {
           "vote_share_pct": 0.0,
@@ -141,14 +155,14 @@
           "n_batches_won": 0
         },
         "pirkei_avot": {
-          "vote_share_pct": 0.31,
-          "vs_random": 0.03,
-          "n_batches_won": 1
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
         },
         "mishnah_bava_batra": {
-          "vote_share_pct": 0.31,
-          "vs_random": 0.03,
-          "n_batches_won": 1
+          "vote_share_pct": 74.01,
+          "vs_random": 7.4,
+          "n_batches_won": 242
         },
         "mishnah_shabbat": {
           "vote_share_pct": 0.0,
@@ -156,19 +170,19 @@
           "n_batches_won": 0
         },
         "mishnah_sanhedrin": {
-          "vote_share_pct": 98.47,
-          "vs_random": 9.85,
-          "n_batches_won": 322
-        },
-        "mishnah_bava_kamma": {
           "vote_share_pct": 0.0,
           "vs_random": 0.0,
           "n_batches_won": 0
         },
+        "mishnah_bava_kamma": {
+          "vote_share_pct": 25.99,
+          "vs_random": 2.6,
+          "n_batches_won": 85
+        },
         "mishnah_hullin": {
-          "vote_share_pct": 0.92,
-          "vs_random": 0.09,
-          "n_batches_won": 3
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
         },
         "tosefta_berakhot": {
           "vote_share_pct": 0.0,
@@ -190,11 +204,15 @@
     {
       "book": "numbers",
       "confidence": "STRONG",
-      "primary_influence": "mishnah_sanhedrin",
-      "verdict": "STRONG stylometric influence: mishnah_sanhedrin  (98.7% of batches, 9.9\u00d7 random)",
-      "n_batches": 470,
+      "primary_influence": "mishnah_bava_batra",
+      "verdict": "STRONG stylometric influence: mishnah_bava_batra  (68.5% of batches, 6.9\u00d7 random)",
+      "n_batches_total": 470,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 470,
       "random_baseline_pct": 10.0,
       "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 6,
       "per_impostor": {
         "ben_sira": {
           "vote_share_pct": 0.0,
@@ -202,14 +220,14 @@
           "n_batches_won": 0
         },
         "pirkei_avot": {
-          "vote_share_pct": 0.21,
-          "vs_random": 0.02,
-          "n_batches_won": 1
-        },
-        "mishnah_bava_batra": {
           "vote_share_pct": 0.0,
           "vs_random": 0.0,
           "n_batches_won": 0
+        },
+        "mishnah_bava_batra": {
+          "vote_share_pct": 68.51,
+          "vs_random": 6.85,
+          "n_batches_won": 322
         },
         "mishnah_shabbat": {
           "vote_share_pct": 0.0,
@@ -217,19 +235,19 @@
           "n_batches_won": 0
         },
         "mishnah_sanhedrin": {
-          "vote_share_pct": 98.72,
-          "vs_random": 9.87,
-          "n_batches_won": 464
-        },
-        "mishnah_bava_kamma": {
           "vote_share_pct": 0.0,
           "vs_random": 0.0,
           "n_batches_won": 0
         },
+        "mishnah_bava_kamma": {
+          "vote_share_pct": 31.49,
+          "vs_random": 3.15,
+          "n_batches_won": 148
+        },
         "mishnah_hullin": {
-          "vote_share_pct": 1.06,
-          "vs_random": 0.11,
-          "n_batches_won": 5
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
         },
         "tosefta_berakhot": {
           "vote_share_pct": 0.0,
@@ -251,11 +269,15 @@
     {
       "book": "deuteronomy",
       "confidence": "STRONG",
-      "primary_influence": "mishnah_sanhedrin",
-      "verdict": "STRONG stylometric influence: mishnah_sanhedrin  (97.0% of batches, 9.7\u00d7 random)",
-      "n_batches": 542,
+      "primary_influence": "mishnah_bava_batra",
+      "verdict": "STRONG stylometric influence: mishnah_bava_batra  (72.5% of batches, 7.3\u00d7 random)",
+      "n_batches_total": 542,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 542,
       "random_baseline_pct": 10.0,
       "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 6,
       "per_impostor": {
         "ben_sira": {
           "vote_share_pct": 0.0,
@@ -263,39 +285,39 @@
           "n_batches_won": 0
         },
         "pirkei_avot": {
-          "vote_share_pct": 1.11,
-          "vs_random": 0.11,
-          "n_batches_won": 6
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
         },
         "mishnah_bava_batra": {
-          "vote_share_pct": 0.0,
-          "vs_random": 0.0,
-          "n_batches_won": 0
+          "vote_share_pct": 72.51,
+          "vs_random": 7.25,
+          "n_batches_won": 393
         },
         "mishnah_shabbat": {
-          "vote_share_pct": 0.18,
-          "vs_random": 0.02,
-          "n_batches_won": 1
-        },
-        "mishnah_sanhedrin": {
-          "vote_share_pct": 97.05,
-          "vs_random": 9.7,
-          "n_batches_won": 526
-        },
-        "mishnah_bava_kamma": {
           "vote_share_pct": 0.0,
           "vs_random": 0.0,
           "n_batches_won": 0
         },
+        "mishnah_sanhedrin": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "mishnah_bava_kamma": {
+          "vote_share_pct": 27.49,
+          "vs_random": 2.75,
+          "n_batches_won": 149
+        },
         "mishnah_hullin": {
-          "vote_share_pct": 1.48,
-          "vs_random": 0.15,
-          "n_batches_won": 8
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
         },
         "tosefta_berakhot": {
-          "vote_share_pct": 0.18,
-          "vs_random": 0.02,
-          "n_batches_won": 1
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
         },
         "tosefta_shabbat": {
           "vote_share_pct": 0.0,
@@ -312,10 +334,13 @@
   ],
   "torah_overall": {
     "confidence": "STRONG",
-    "primary_influence": "mishnah_sanhedrin",
-    "verdict": "STRONG stylometric influence: mishnah_sanhedrin  (98.3% of batches, 9.8\u00d7 random)",
-    "n_batches": 2417,
+    "primary_influence": "mishnah_bava_batra",
+    "verdict": "STRONG stylometric influence: mishnah_bava_batra  (71.7% of batches, 7.2\u00d7 random)",
+    "n_batches_total": 2417,
+    "n_batches_ood": 0,
+    "n_batches_attributed": 2417,
     "era_decontaminated": true,
+    "pair_tournament": true,
     "per_impostor": {
       "ben_sira": {
         "vote_share_pct": 0.0,
@@ -323,39 +348,39 @@
         "n_batches_won": 0
       },
       "pirkei_avot": {
-        "vote_share_pct": 0.46,
-        "vs_random": 0.05,
-        "n_batches_won": 11
-      },
-      "mishnah_bava_batra": {
-        "vote_share_pct": 0.04,
-        "vs_random": 0.0,
-        "n_batches_won": 1
-      },
-      "mishnah_shabbat": {
-        "vote_share_pct": 0.12,
-        "vs_random": 0.01,
-        "n_batches_won": 3
-      },
-      "mishnah_sanhedrin": {
-        "vote_share_pct": 98.3,
-        "vs_random": 9.83,
-        "n_batches_won": 2376
-      },
-      "mishnah_bava_kamma": {
         "vote_share_pct": 0.0,
         "vs_random": 0.0,
         "n_batches_won": 0
       },
+      "mishnah_bava_batra": {
+        "vote_share_pct": 71.74,
+        "vs_random": 7.17,
+        "n_batches_won": 1734
+      },
+      "mishnah_shabbat": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "mishnah_sanhedrin": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "mishnah_bava_kamma": {
+        "vote_share_pct": 28.26,
+        "vs_random": 2.83,
+        "n_batches_won": 683
+      },
       "mishnah_hullin": {
-        "vote_share_pct": 0.99,
-        "vs_random": 0.1,
-        "n_batches_won": 24
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
       },
       "tosefta_berakhot": {
-        "vote_share_pct": 0.08,
-        "vs_random": 0.01,
-        "n_batches_won": 2
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
       },
       "tosefta_shabbat": {
         "vote_share_pct": 0.0,
