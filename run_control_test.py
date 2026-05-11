@@ -95,6 +95,11 @@ NOISE_LEVELS     = [round(x * 0.01, 2) for x in range(6)]    # 0.00 … 0.05
 # The actual computation (training loss, calibration) is NEVER scaled.
 JSD_DISPLAY_SCALE = 1000
 
+# ── Pre-tournament absolute-distance OOD gate ─────────────────────────────
+OOD_ABS_MULTIPLIER = 1.5    # Torah batch further than 1.5× inter-impostor JSD → pre-OOD
+# ── Tournament margin-of-victory ──────────────────────────────────────────
+TOURNAMENT_MARGIN = 0.0002  # raw JSD units; winner needs this margin to claim a matchup
+
 RESULTS_DIR = Path("results/control_test")
 CORPORA_DIR = Path("corpora/control_test")
 
@@ -121,7 +126,8 @@ def fetch_and_cache(name: str, refs: List[str], logger) -> str:
 
 
 def tokenise_and_chunk(text: str, tokenizer, chunk_size: int) -> List[List[int]]:
-    ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+    """Defensively clean diacritics, tokenise, chunk."""
+    ids = tokenizer(clean_hebrew(text), add_special_tokens=False)["input_ids"]
     return chunk_tokens(ids, chunk_size)
 
 
@@ -154,18 +160,23 @@ def embed_batches(
 #  Helpers
 # ─────────────────────────────────────────────
 
-def pair_tournament_votes(jsd_mat: np.ndarray) -> np.ndarray:
-    """C(n,2) binary tournament for every row in *jsd_mat*.
+def pair_tournament_votes(
+    jsd_mat: np.ndarray,
+    confidence_margin: float = TOURNAMENT_MARGIN,
+) -> np.ndarray:
+    """C(n,2) margin-of-victory tournament for every row in *jsd_mat*.
 
-    Returns votes of shape (n_batches, n_prof); votes[b, i] = number of
-    pairwise matchups impostor i won for batch b.  Max = n_prof − 1.
-    Ties (equal JSD) award neither impostor.
+    Impostor A wins 1-vs-1 against B only when jsd[B] − jsd[A] > confidence_margin.
+    Near-ties (|jsd[A] − jsd[B]| ≤ margin) award no votes to either side.
+
+    Returns votes of shape (n_batches, n_prof); max votes per impostor = n_prof − 1.
     """
     n_batches, n_prof = jsd_mat.shape
     votes = np.zeros((n_batches, n_prof), dtype=np.int32)
     for a, b in combinations(range(n_prof), 2):
-        a_wins = jsd_mat[:, a] < jsd_mat[:, b]
-        b_wins = jsd_mat[:, b] < jsd_mat[:, a]
+        margin_ab = jsd_mat[:, b] - jsd_mat[:, a]   # positive → A is closer
+        a_wins = margin_ab >  confidence_margin
+        b_wins = margin_ab < -confidence_margin
         votes[:, a] += a_wins.astype(np.int32)
         votes[:, b] += b_wins.astype(np.int32)
     return votes
@@ -589,12 +600,38 @@ def main():
     #   MODERATE  > 30%  (1.5× baseline) → likely
     #   INCONCLUSIVE → no impostor dominates; report genre cluster
 
+    # ── Absolute-distance OOD baseline ──────────────────────────────────
+    # Compute inter-impostor JSD baseline from profile centroids
+    n_profs = len(profiles)
+    inter_jsd_ctrl = np.zeros((n_profs, n_profs))
+    for ii in range(n_profs):
+        for jj in range(n_profs):
+            if ii == jj:
+                continue
+            inter_jsd_ctrl[ii, jj] = jsd_gaussian(
+                profiles[ii].mu.unsqueeze(0), profiles[ii].var.unsqueeze(0),
+                profiles[jj].mu.unsqueeze(0), profiles[jj].var.unsqueeze(0),
+            ).item()
+    inter_baseline_ctrl = float(inter_jsd_ctrl[inter_jsd_ctrl > 0].mean())
+    abs_ood_thr_ctrl    = inter_baseline_ctrl * OOD_ABS_MULTIPLIER
+
+    # Pre-tournament absolute OOD gate
+    min_jsd_ctrl = jsd_mat.min(axis=1)                          # (N,)
+    abs_ood_ctrl = min_jsd_ctrl > abs_ood_thr_ctrl              # (N,) bool
+    n_abs_ood_ctrl = int(abs_ood_ctrl.sum())
+    logger.info(
+        "Inter-impostor JSD baseline: %.5f  →  abs-OOD threshold: %.5f (×%.1f)",
+        inter_baseline_ctrl, abs_ood_thr_ctrl, OOD_ABS_MULTIPLIER,
+    )
+    logger.info("Pre-tournament abs-OOD: %d/%d Isaiah batches rejected",
+                n_abs_ood_ctrl, n_target)
+
     # ── Era-decontaminated Pair Tournament ──────────────────────────────
     # Step 1: subtract per-batch row mean to remove shared era gap.
     row_mean_ctrl  = jsd_mat.mean(axis=1, keepdims=True)       # (N, 1)
     jsd_style_ctrl = jsd_mat - row_mean_ctrl                    # (N, n_prof)
 
-    # Step 2: C(n_prof, 2) binary tournament.
+    # Step 2: C(n_prof, 2) margin-of-victory tournament.
     votes_ctrl     = pair_tournament_votes(jsd_style_ctrl)      # (N, n_prof)
     style_attr_ctrl = votes_ctrl.argmax(axis=1)                 # tournament winner
 
@@ -602,12 +639,18 @@ def main():
     n_matchups_ctrl   = n_prof - 1                              # 4 for 5 impostors
     majority_ctrl     = (n_matchups_ctrl + 1) // 2 + 1         # 4 for 5 impostors
     winner_votes_ctrl = votes_ctrl[np.arange(n_target), style_attr_ctrl]
-    ood_mask_ctrl     = winner_votes_ctrl < majority_ctrl
+    vote_ood_ctrl     = winner_votes_ctrl < majority_ctrl
+    ood_mask_ctrl     = abs_ood_ctrl | vote_ood_ctrl            # combined
     attributed_ctrl   = style_attr_ctrl[~ood_mask_ctrl]
     n_ood_ctrl        = int(ood_mask_ctrl.sum())
+    n_vote_ood_ctrl   = int((vote_ood_ctrl & ~abs_ood_ctrl).sum())
 
-    logger.info("Pair-tournament OOD: %d/%d batches unattributed (winner won < %d/%d matchups)",
-                n_ood_ctrl, n_target, majority_ctrl, n_matchups_ctrl)
+    logger.info(
+        "OOD breakdown: %d abs-dist + %d vote-fragmentation = %d/%d total OOD  "
+        "(margin=%.5f, majority=%d/%d)",
+        n_abs_ood_ctrl, n_vote_ood_ctrl, n_ood_ctrl, n_target,
+        TOURNAMENT_MARGIN, majority_ctrl, n_matchups_ctrl,
+    )
 
     random_baseline_ctrl = 1.0 / n_prof
     strong_thr_ctrl      = 2.0 * random_baseline_ctrl
@@ -703,16 +746,22 @@ def main():
         "jsd_display_scale": JSD_DISPLAY_SCALE,
         "held_out_accuracy": round(overall_acc, 4),
         "bottom_line": {
-            "era_decontaminated":   True,
-            "pair_tournament":      True,
-            "tournament_majority":  majority_ctrl,
-            "n_matchups_per_imp":   n_matchups_ctrl,
-            "n_batches_total":      n_target,
-            "n_batches_ood":        n_ood_ctrl,
-            "n_batches_attributed": len(attributed_ctrl),
-            "confidence":           confidence_ctrl,
-            "primary_influence":    primary_ctrl,
-            "verdict":              verdict_ctrl_str,
+            "era_decontaminated":        True,
+            "pair_tournament":           True,
+            "abs_ood_gate":              True,
+            "tournament_majority":       majority_ctrl,
+            "n_matchups_per_imp":        n_matchups_ctrl,
+            "tournament_margin":         round(TOURNAMENT_MARGIN, 6),
+            "inter_impostor_baseline":   round(inter_baseline_ctrl, 6),
+            "abs_ood_threshold":         round(abs_ood_thr_ctrl, 6),
+            "n_batches_total":           n_target,
+            "n_batches_ood_abs":         n_abs_ood_ctrl,
+            "n_batches_ood_vote":        n_vote_ood_ctrl,
+            "n_batches_ood_total":       n_ood_ctrl,
+            "n_batches_attributed":      len(attributed_ctrl),
+            "confidence":                confidence_ctrl,
+            "primary_influence":         primary_ctrl,
+            "verdict":                   verdict_ctrl_str,
             "vote_shares_pct": {
                 profile_names[i]: round(float(vote_shares_ctrl[i]) * 100, 2)
                 for i in range(n_prof)

@@ -9,7 +9,6 @@ smoothing → DTW alignment → Isolation Forest. Produces plots in
     01_loss_curve.png                    — balanced contrastive training
     04_multi_pca.png                     — impostor Gaussian distribution (PCA + uncertainty ellipses)
     05_confusion_matrix.png              — Torah target distribution by impostor (OOD-filtered)
-    05b_confusion_matrix_raw.png         — same without OOD filter (always shows full signal)
     10_torah_jsd_traces.png              — JSD trace vs each impostor
     13_torah_signal.png                  — stacked-bar plurality-winner impostor per chunk
 
@@ -84,6 +83,25 @@ TRAIN_NOISE_SIGMA = 0.0  # Sen2Pro training noise — disabled (caused 1D collap
 # plots, verdict). The actual computation (training loss, calibration) is
 # NEVER scaled — only what the human reads.
 JSD_DISPLAY_SCALE = 1000
+
+# ── Pre-tournament absolute-distance OOD gate ─────────────────────────────
+# A Torah batch is classified OOD *before* the tournament if its minimum
+# raw JSD to any impostor exceeds  OOD_ABS_MULTIPLIER × (mean inter-impostor JSD).
+# Rationale: if Torah sits further from every impostor than the impostors sit
+# from each other, the tournament would be comparing noise — the text is
+# genuinely outside the latent space covered by the impostor pool.
+# 1.5 = "50% further than the impostor cluster diameter" → conservative gate.
+OOD_ABS_MULTIPLIER = 1.5
+
+# ── Tournament margin-of-victory ──────────────────────────────────────────
+# Impostor A wins the 1-vs-1 matchup vs B only when:
+#   jsd_style[batch, B] - jsd_style[batch, A] > TOURNAMENT_MARGIN
+# This filters out near-ties (Torah equidistant from two impostors in the
+# centre of the latent space).  In the era-decontaminated JSD scale the
+# typical spread between impostors is ~0.001–0.003 (raw JSD); 0.0002 means
+# the winner must be at least 0.2 raw JSD units closer (×1000 display: 0.2).
+# Ties award no votes to either side.
+TOURNAMENT_MARGIN = 0.0002   # raw JSD units  (= 0.2 in ×1000 display scale)
 
 # Pair-tournament head constants (used by run_pair_tournament)
 PAIR_LR = 1e-3           # Adam LR for lightweight PairHead classifiers
@@ -423,8 +441,16 @@ def plot_pair_torah(
 def chunks_for_corpus(
     corpus_name: str, tokenizer, chunk_size: int
 ) -> List[List[int]]:
-    """Tokenize + chunk a corpus file. Returns every full-size chunk."""
-    text = load_corpus(f"corpora/{corpus_name}.txt")
+    """Tokenize + chunk a corpus file. Returns every full-size chunk.
+
+    Applies ``clean_hebrew`` defensively before tokenisation so that any
+    residual cantillation marks (Teamim U+0591–U+05C7) or niqqud that
+    survived disk I/O do not push embeddings to OOD centre.  Corpora fetched
+    via ``fetch_sefaria_book_safe`` are already clean; this is a no-op for
+    them but protects against manually-placed corpus files.
+    """
+    from preprocessing import clean_hebrew
+    text = clean_hebrew(load_corpus(f"corpora/{corpus_name}.txt"))
     tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
     return chunk_tokens(tokens, chunk_size)
 
@@ -469,29 +495,43 @@ def jsd_matrix(profiles: List[AuthorProfile]) -> np.ndarray:
     return M
 
 
-def pair_tournament_votes(jsd_mat: np.ndarray) -> np.ndarray:
+def pair_tournament_votes(
+    jsd_mat: np.ndarray,
+    confidence_margin: float = TOURNAMENT_MARGIN,
+) -> np.ndarray:
     """C(n,2) binary tournament for every batch in *jsd_mat*.
 
-    For each of the C(n_prof, 2) = 45 (for 10 impostors) pairwise matchups,
-    the impostor with the lower JSD to the Torah batch wins 1 vote. Ties go
-    to neither (both get 0 for that matchup).
+    For each of the C(n_prof, 2) pairwise matchups, impostor A wins against
+    impostor B only when its JSD is **lower by at least** ``confidence_margin``:
+
+        A wins  iff  jsd[B] − jsd[A]  >  confidence_margin
+        B wins  iff  jsd[A] − jsd[B]  >  confidence_margin
+        tie     otherwise → no votes awarded to either side
+
+    The margin filters out near-ties that occur when Torah sits equidistant
+    from two impostors at the center of the latent space.  Strict less-than
+    (margin=0) is the previous behaviour and a valid special case.
 
     Parameters
     ----------
     jsd_mat : ndarray, shape (n_batches, n_prof)
-        JSD (or era-decontaminated JSD) of each batch against each impostor.
+        Raw or era-decontaminated JSD of each batch vs each impostor.
+    confidence_margin : float
+        Minimum JSD difference for a win (in the same units as *jsd_mat*).
+        Module constant ``TOURNAMENT_MARGIN`` is the default.
 
     Returns
     -------
     votes : ndarray of int32, shape (n_batches, n_prof)
-        votes[b, i] = number of matchups impostor i won for batch b.
+        votes[b, i] = number of decisive matchup wins for impostor i, batch b.
         Max possible = n_prof − 1  (= 9 for 10 impostors).
     """
     n_batches, n_prof = jsd_mat.shape
     votes = np.zeros((n_batches, n_prof), dtype=np.int32)
     for a, b in combinations(range(n_prof), 2):
-        a_wins = jsd_mat[:, a] < jsd_mat[:, b]
-        b_wins = jsd_mat[:, b] < jsd_mat[:, a]
+        margin_ab = jsd_mat[:, b] - jsd_mat[:, a]   # positive → A is closer
+        a_wins = margin_ab >  confidence_margin
+        b_wins = margin_ab < -confidence_margin
         votes[:, a] += a_wins.astype(np.int32)
         votes[:, b] += b_wins.astype(np.int32)
     return votes
@@ -600,8 +640,9 @@ def embed_book_batches(
     {impostor_name -> tensor of shape (n_batches, hidden)}.
     """
     from model import mc_forward  # local import to avoid circular dependency
+    from preprocessing import clean_hebrew  # defensive strip of any residual diacritics
 
-    text = load_corpus(f"corpora/{book_name}.txt")
+    text = clean_hebrew(load_corpus(f"corpora/{book_name}.txt"))
     tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
     batches = chunk_tokens(tokens, chunk_size)
     pad_id  = tokenizer.pad_token_id or 0
@@ -1563,22 +1604,54 @@ def main():
     plot_multi_pca(profiles, pca, results / "04_multi_pca.png")
     logger.info("Saved %s", results / "04_multi_pca.png")
 
-    # Fit Isolation Forest on ALL impostor train chunk mu-vectors.
-    # contamination=0.05 means IF expects 5% of its own training data to be
-    # anomalous — a conservative prior that keeps the decision boundary tight.
-    # random_state fixed for reproducibility.
+    # ── Build n_prof-dimensional JSD feature vectors for Isolation Forest ──
+    # Rather than fitting the IF on raw 768-D mu-vectors (sparse, hard to
+    # separate), we use the n_prof-D JSD distance vector for each impostor
+    # train chunk: feature[i] = JSD(chunk_i, profile_j) for j in 0..n_prof-1.
+    # Anomalies are much easier to detect in this compact, semantically
+    # meaningful space — a genuinely in-distribution chunk will have at least
+    # one very low JSD (close to its own profile) while OOD text will be
+    # uniformly far from ALL profiles.
+    logger.info("Building n_prof=%d JSD feature vectors for Isolation Forest...",
+                len(profiles))
+    impostor_jsd_features: List[np.ndarray] = []
+    pad_id_if = tokenizer.pad_token_id or 0
+    encoder.eval(); head_bank.eval()
+    with torch.no_grad():
+        for spec in IMPOSTOR_BOOKS:
+            if spec.filename not in train_chunks:
+                continue
+            for ch in train_chunks[spec.filename]:
+                pm   = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id_if)
+                ids  = pm["input_ids"].unsqueeze(0).to(device)
+                mask = pm["attention_mask"].unsqueeze(0).to(device)
+                mu_t, var_t = head_bank(encoder(ids, mask), spec.filename)
+                row = np.array([
+                    float(jsd_gaussian(
+                        mu_t, var_t,
+                        profiles[pi].mu.unsqueeze(0).to(device),
+                        profiles[pi].var.unsqueeze(0).to(device),
+                    ).item())
+                    for pi in range(len(profiles))
+                ])
+                impostor_jsd_features.append(row)
+
+    impostor_jsd_features = np.vstack(impostor_jsd_features)  # (N_train, n_prof)
+    logger.info("IF training matrix: %s", impostor_jsd_features.shape)
+
+    # Fit Isolation Forest on the n_prof-D JSD feature vectors.
     iso_forest = IsolationForest(
         n_estimators=200,
         contamination=0.05,
         random_state=42,
     )
-    iso_forest.fit(all_mus)
-    # Sanity-check: in-distribution score on impostor embeddings
-    impostor_scores = iso_forest.decision_function(all_mus)
+    iso_forest.fit(impostor_jsd_features)
+    # Sanity-check: in-distribution score on impostor training JSD vectors
+    impostor_scores = iso_forest.decision_function(impostor_jsd_features)
     logger.info(
-        "IF fit on %d impostor chunks  |  "
+        "IF fit on %d impostor chunks (JSD-vector space, %d dims)  |  "
         "in-dist score: mean=%.4f  min=%.4f  pct_flagged=%.1f%%",
-        len(all_mus),
+        len(impostor_jsd_features), len(profiles),
         float(impostor_scores.mean()),
         float(impostor_scores.min()),
         100 * (impostor_scores < 0).mean(),
@@ -1647,12 +1720,27 @@ def main():
     # For 9 matchups: ceil((9+1)/2) = 5  → require ≥6 to be more decisive.
     # We use (n+1)//2 + 1 so a hub that wins exactly half is still flagged OOD.
     tournament_majority = (n_matchups_each + 1) // 2 + 1   # 6 for 10 impostors
+
+    # ── Absolute-distance OOD baseline from inter-impostor JSD matrix ────────
+    # Use the Step-5 inter-profile JSD matrix M (already computed above).
+    # Average JSD across all ordered off-diagonal pairs → cluster diameter.
+    inter_jsd_vals = M[M > 0]         # off-diagonal values only (M is the Step-5 matrix)
+    inter_jsd_baseline = float(inter_jsd_vals.mean())
+    abs_ood_threshold = inter_jsd_baseline * OOD_ABS_MULTIPLIER
     logger.info(
-        "Pair-tournament OOD threshold: winner needs ≥%d/%d matchup wins to be attributed.",
+        "Pair-tournament OOD thresholds:\n"
+        "  tournament_majority  = %d/%d matchup wins\n"
+        "  confidence_margin    = %.5f raw JSD  (×%d display = %.3f)\n"
+        "  abs_ood_threshold    = %.5f raw JSD  (×%d display = %.3f)  "
+        "[inter-impostor baseline %.5f × %.1f]",
         tournament_majority, n_matchups_each,
+        TOURNAMENT_MARGIN, JSD_DISPLAY_SCALE, TOURNAMENT_MARGIN * JSD_DISPLAY_SCALE,
+        abs_ood_threshold, JSD_DISPLAY_SCALE, abs_ood_threshold * JSD_DISPLAY_SCALE,
+        inter_jsd_baseline, OOD_ABS_MULTIPLIER,
     )
 
     logger.info("Embedding Torah batches and computing JSD...")
+    per_book_abs_ood: Dict[str, np.ndarray] = {}   # pre-tournament absolute-OOD mask
     for book in book_names:
         mus_dict, vars_dict, n = embed_book_batches(
             book, tokenizer, encoder, head_bank, device, CHUNK_SIZE, logger,
@@ -1663,21 +1751,33 @@ def main():
         first_key = next(iter(mus_dict))
         per_book_mus[book]  = mus_dict[first_key].numpy()
         per_book_vars[book] = vars_dict[first_key].numpy()
-        M = torah_jsd_matrix(mus_dict, vars_dict, profiles)
-        per_book_jsd[book] = M
+        M_torah = torah_jsd_matrix(mus_dict, vars_dict, profiles)
+        per_book_jsd[book] = M_torah
 
-        # ---- Era-decontaminated pair tournament ────────────────────────────
+        # ── Pre-tournament absolute-distance OOD gate ──────────────────────
+        # Any batch whose closest impostor is still further than
+        # abs_ood_threshold is outside the latent space covered by the pool.
+        # Running the tournament on such a batch would be comparing noise.
+        min_jsd_per_batch = M_torah.min(axis=1)         # (n_batches,)
+        abs_ood_mask = min_jsd_per_batch > abs_ood_threshold
+        per_book_abs_ood[book] = abs_ood_mask
+        n_abs_ood = int(abs_ood_mask.sum())
+        logger.info(
+            "  %s abs-OOD pre-gate: %d/%d batches rejected (min-JSD > %.4f)",
+            book, n_abs_ood, n, abs_ood_threshold,
+        )
+
+        # ── Era-decontaminated pair tournament (on non-OOD batches) ────────
         # Step 1: subtract per-batch row mean → removes shared chronological gap.
-        M_style = M - M.mean(axis=1, keepdims=True)      # (n_batches, n_prof)
+        M_style = M_torah - M_torah.mean(axis=1, keepdims=True)   # (n_batches, n_prof)
 
-        # Step 2: run C(n,2) binary tournament on style-only JSD.
-        # Lower JSD = stylistically closer = wins the matchup.
+        # Step 2: run C(n,2) margin-of-victory tournament on style-only JSD.
         votes = pair_tournament_votes(M_style)            # (n_batches, n_prof)
         per_book_votes[book] = votes
 
-        # Tournament winner = impostor with most 1v1 wins per batch.
+        # Tournament winner = impostor with most decisive 1v1 wins per batch.
         per_book_argmin[book] = votes.argmax(axis=1)      # tournament attribution
-        per_book_min_jsd[book] = M.min(axis=1)            # raw min JSD for OOD
+        per_book_min_jsd[book] = min_jsd_per_batch        # raw min JSD for OOD
         book_lengths.append(n)
 
     total_batches = sum(book_lengths)
@@ -1691,25 +1791,26 @@ def main():
     logger.info("Total Torah batches: %d", total_batches)
     logger.info("JSD calibration applied — Tosefta baseline suppressed.")
 
-    # ---- Isolation Forest scoring of Torah batches
-    # Apply the Isolation Forest (fitted on impostor embeddings in Step 6)
-    # to every Torah batch mu-vector. Score < 0 → anomaly (OOD from
-    # the impostor distribution). This is a model-level OOD detector
-    # complementary to the JSD threshold approach in Step 8b.
+    # ---- Isolation Forest scoring of Torah batches (JSD-vector space)
+    # Apply the Isolation Forest (fitted on n_prof-D JSD feature vectors in
+    # Step 6) to every Torah batch.  The Torah JSD matrix is already computed
+    # as full_jsd — we use it directly, matching the feature space the IF was
+    # trained on (JSD distance to each impostor profile).
     logger.info("=" * 68)
-    logger.info("STEP 8a -- Isolation Forest scoring of Torah batches")
+    logger.info("STEP 8a -- Isolation Forest scoring of Torah batches (JSD-vector space)")
     logger.info("=" * 68)
 
-    # Reuse mu-vectors already computed during Step 8 embedding — no re-embed needed.
-    torah_mus_np = np.vstack([per_book_mus[b] for b in book_names])  # (n_batches, hidden)
-    if_scores = iso_forest.decision_function(torah_mus_np)
-    if_labels = iso_forest.predict(torah_mus_np)    # +1 = normal, -1 = anomaly
+    # full_jsd: (n_total_batches, n_prof) — already assembled above.
+    # Each row is the n_prof-D JSD feature vector for one Torah batch,
+    # exactly matching the space the IF was trained on.
+    if_scores = iso_forest.decision_function(full_jsd)   # (N,)
+    if_labels = iso_forest.predict(full_jsd)              # +1 normal / -1 anomaly
 
     n_anom_if  = int((if_labels == -1).sum())
     pct_anom_if = 100 * n_anom_if / len(if_labels)
     logger.info(
-        "IF Torah results: %d/%d batches anomalous (%.1f%%)",
-        n_anom_if, len(if_labels), pct_anom_if,
+        "IF Torah results: %d/%d batches anomalous (%.1f%%)  [%d-D JSD feature space]",
+        n_anom_if, len(if_labels), pct_anom_if, len(profiles),
     )
     logger.info("IF score stats: mean=%.4f  min=%.4f  max=%.4f",
                 float(if_scores.mean()), float(if_scores.min()),
@@ -1846,16 +1947,6 @@ def main():
         ood_threshold=ood_threshold,
     )
     logger.info("Saved %s", results / "05_confusion_matrix.png")
-
-    # Raw attribution matrix (no OOD filter) — always shows the full signal
-    # even when the model is very confident and most Torah lands in OOD.
-    plot_confusion(
-        per_book_argmin, book_names, profile_names,
-        results / "05b_confusion_matrix_raw.png",
-        per_book_min_jsd=None,
-        ood_threshold=None,
-    )
-    logger.info("Saved %s", results / "05b_confusion_matrix_raw.png")
 
     plot_torah_jsd_traces(
         full_jsd, book_boundaries, book_names, profile_names,
@@ -2168,31 +2259,44 @@ def main():
     # Here we aggregate across all Torah books for the whole-Torah view.
     full_votes = np.vstack([per_book_votes[b] for b in book_names])   # (N, n_prof)
     full_tournament_winner = full_votes.argmax(axis=1)                 # (N,)
+    full_abs_ood = np.concatenate([per_book_abs_ood[b] for b in book_names])  # (N,)
 
-    # Vote-fragmentation OOD: winner must win a majority of its own matchups.
-    # tournament_majority is computed above (= 6 for 10 impostors).
+    # Two-stage OOD mask:
+    #   Stage 1 — absolute-distance gate (pre-tournament): batch's nearest
+    #             impostor is further than OOD_ABS_MULTIPLIER × inter-impostor
+    #             baseline.  Text is outside the latent space entirely.
+    #   Stage 2 — vote-fragmentation (post-tournament): winner did not secure
+    #             a decisive majority of its own matchups.  Text sits at the
+    #             centre of mass — equidistant from multiple impostors.
     full_winner_votes = full_votes[np.arange(len(full_votes)),
                                    full_tournament_winner]             # (N,)
-    full_ood_mask = full_winner_votes < tournament_majority            # True = OOD
+    full_vote_ood     = full_winner_votes < tournament_majority        # True = OOD
+    full_ood_mask     = full_abs_ood | full_vote_ood                   # combined
 
-    # Per-book tournament OOD masks
+    # Per-book combined OOD masks
     per_book_ood_mask: Dict[str, np.ndarray] = {}
     per_book_style_argmin: Dict[str, np.ndarray] = {}
     for book in book_names:
         v_b = per_book_votes[book]                                     # (N_b, n_prof)
         winner_b = per_book_argmin[book]                               # (N_b,) already computed
         winner_votes_b = v_b[np.arange(len(v_b)), winner_b]
-        per_book_ood_mask[book] = winner_votes_b < tournament_majority
+        vote_ood_b = winner_votes_b < tournament_majority
+        per_book_ood_mask[book] = per_book_abs_ood[book] | vote_ood_b
         per_book_style_argmin[book] = winner_b   # tournament winner IS the style argmin
 
+    n_ood_abs        = int(full_abs_ood.sum())
+    n_ood_vote       = int((full_vote_ood & ~full_abs_ood).sum())
     n_ood_tournament = int(full_ood_mask.sum())
     logger.info(
-        "Pair-tournament verdict: %d/%d batches are OOD (winner won < %d/%d matchups).",
-        n_ood_tournament, len(full_tournament_winner),
-        tournament_majority, n_matchups_each,
+        "OOD breakdown: %d abs-distance + %d vote-fragmentation = %d/%d total OOD.",
+        n_ood_abs, n_ood_vote, n_ood_tournament, len(full_tournament_winner),
     )
-    logger.info("Era decontamination + pair tournament applied: hubness neutralised, "
-                "OOD detection based on vote-fragmentation.")
+    logger.info(
+        "  abs_ood_threshold=%.5f (×%d=%.3f)  margin=%.5f  majority=%d/%d",
+        abs_ood_threshold, JSD_DISPLAY_SCALE, abs_ood_threshold * JSD_DISPLAY_SCALE,
+        TOURNAMENT_MARGIN, tournament_majority, n_matchups_each,
+    )
+    logger.info("Era decontamination + margin tournament + abs-OOD gate applied.")
 
     # Build genre cluster map from config (fallback when inconclusive)
     imp_genre = {spec.filename: spec.genre for spec in IMPOSTOR_BOOKS}
@@ -2324,27 +2428,37 @@ def main():
     # Persist verdict JSON
     verdict_payload = {
         "note": (
-            "era_decontaminated=True + pair_tournament=True: "
+            "era_decontaminated=True + pair_tournament=True + abs_ood_gate=True: "
             "per-batch row-mean subtracted (removes Biblical/Mishnaic era gap), "
-            "then C(n,2) binary tournament used for attribution (neutralises hubness). "
-            f"OOD: winner must win ≥{tournament_majority}/{n_matchups_each} matchups."
+            f"C(n,2) margin-of-victory tournament (margin={TOURNAMENT_MARGIN:.5f}), "
+            f"pre-tournament abs-OOD gate (threshold={abs_ood_threshold:.5f}, "
+            f"= {OOD_ABS_MULTIPLIER}× inter-impostor baseline {inter_jsd_baseline:.5f}). "
+            f"OOD classified if: (1) min-JSD > abs_ood_threshold  OR  "
+            f"(2) winner wins < {tournament_majority}/{n_matchups_each} decisive matchups."
         ),
         "random_baseline_pct":        round(random_baseline * 100, 2),
         "strong_threshold_pct":       round(strong_threshold * 100, 2),
         "moderate_threshold_pct":     round(moderate_threshold * 100, 2),
         "tournament_majority_votes":  tournament_majority,
         "n_matchups_per_impostor":    n_matchups_each,
+        "tournament_margin":          round(TOURNAMENT_MARGIN, 6),
+        "abs_ood_multiplier":         OOD_ABS_MULTIPLIER,
+        "inter_impostor_jsd_baseline": round(inter_jsd_baseline, 6),
+        "abs_ood_threshold":          round(abs_ood_threshold, 6),
         "per_book": verdict_records,
         "torah_overall": {
-            "confidence":           conf_torah,
-            "primary_influence":    primary_torah,
-            "verdict":              verdict_torah,
-            "n_batches_total":      total_batches,
-            "n_batches_ood":        n_ood_tournament,
-            "n_batches_attributed": len(attributed_full),
-            "era_decontaminated":   True,
-            "pair_tournament":      True,
-            "per_impostor":         per_imp_torah,
+            "confidence":              conf_torah,
+            "primary_influence":       primary_torah,
+            "verdict":                 verdict_torah,
+            "n_batches_total":         total_batches,
+            "n_batches_ood_abs":       n_ood_abs,
+            "n_batches_ood_vote":      n_ood_vote,
+            "n_batches_ood_total":     n_ood_tournament,
+            "n_batches_attributed":    len(attributed_full),
+            "era_decontaminated":      True,
+            "pair_tournament":         True,
+            "abs_ood_gate":            True,
+            "per_impostor":            per_imp_torah,
         },
         "held_out_accuracy": round(overall_acc, 4),
     }
