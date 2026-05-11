@@ -42,11 +42,17 @@
   "jsd_display_scale": 1000,
   "held_out_accuracy": 1.0,
   "bottom_line": {
-    "classification": "ATTRIBUTED",
+    "era_decontaminated": true,
+    "confidence": "STRONG",
     "primary_influence": "psalms",
-    "ood_threshold_scaled": 3.496,
-    "mean_min_jsd_scaled": 3.053,
-    "similar_to_impostors": true
+    "verdict": "STRONG stylometric influence: psalms  (44.7% of batches, 2.2\u00d7 random baseline)",
+    "vote_shares_pct": {
+      "jeremiah": 19.32,
+      "ezekiel": 16.44,
+      "psalms": 44.75,
+      "proverbs": 19.49,
+      "mishnah_berakhot": 0.0
+    }
   },
   "noise_stress": {
     "levels": [
