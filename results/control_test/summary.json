@@ -16,41 +16,47 @@
     "mishnah_berakhot"
   ],
   "actual_ranking": [
-    "psalms",
-    "jeremiah",
     "proverbs",
+    "jeremiah",
+    "mishnah_berakhot",
     "ezekiel",
-    "mishnah_berakhot"
+    "psalms"
   ],
   "ranking_correct": false,
   "top2_correct": false,
-  "last_correct": true,
+  "last_correct": false,
   "mean_jsds": {
-    "jeremiah": 0.00341,
-    "ezekiel": 0.0035,
-    "psalms": 0.00322,
+    "jeremiah": 0.02373,
+    "ezekiel": 0.06772,
+    "psalms": 0.09499,
     "proverbs": 0.00342,
-    "mishnah_berakhot": 0.00586
+    "mishnah_berakhot": 0.05145
   },
   "mean_jsds_scaled": {
-    "jeremiah": 3.407,
-    "ezekiel": 3.496,
-    "psalms": 3.222,
+    "jeremiah": 23.726,
+    "ezekiel": 67.715,
+    "psalms": 94.986,
     "proverbs": 3.422,
-    "mishnah_berakhot": 5.859
+    "mishnah_berakhot": 51.454
   },
   "jsd_display_scale": 1000,
   "held_out_accuracy": 1.0,
   "bottom_line": {
     "era_decontaminated": true,
+    "pair_tournament": true,
+    "tournament_majority": 3,
+    "n_matchups_per_imp": 4,
+    "n_batches_total": 590,
+    "n_batches_ood": 0,
+    "n_batches_attributed": 590,
     "confidence": "STRONG",
-    "primary_influence": "psalms",
-    "verdict": "STRONG stylometric influence: psalms  (44.7% of batches, 2.2\u00d7 random baseline)",
+    "primary_influence": "proverbs",
+    "verdict": "STRONG stylometric influence: proverbs  (100.0% of attributed batches, 5.0\u00d7 random baseline)",
     "vote_shares_pct": {
-      "jeremiah": 19.32,
-      "ezekiel": 16.44,
-      "psalms": 44.75,
-      "proverbs": 19.49,
+      "jeremiah": 0.0,
+      "ezekiel": 0.0,
+      "psalms": 0.0,
+      "proverbs": 100.0,
       "mishnah_berakhot": 0.0
     }
   },
@@ -65,11 +71,11 @@
     ],
     "flip_rates": [
       0.0,
-      0.80678,
-      0.80678,
-      0.80678,
-      0.80678,
-      0.80678
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
     ]
   }
 }
