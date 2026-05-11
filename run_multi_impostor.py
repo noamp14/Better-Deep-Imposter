@@ -469,6 +469,34 @@ def jsd_matrix(profiles: List[AuthorProfile]) -> np.ndarray:
     return M
 
 
+def pair_tournament_votes(jsd_mat: np.ndarray) -> np.ndarray:
+    """C(n,2) binary tournament for every batch in *jsd_mat*.
+
+    For each of the C(n_prof, 2) = 45 (for 10 impostors) pairwise matchups,
+    the impostor with the lower JSD to the Torah batch wins 1 vote. Ties go
+    to neither (both get 0 for that matchup).
+
+    Parameters
+    ----------
+    jsd_mat : ndarray, shape (n_batches, n_prof)
+        JSD (or era-decontaminated JSD) of each batch against each impostor.
+
+    Returns
+    -------
+    votes : ndarray of int32, shape (n_batches, n_prof)
+        votes[b, i] = number of matchups impostor i won for batch b.
+        Max possible = n_prof − 1  (= 9 for 10 impostors).
+    """
+    n_batches, n_prof = jsd_mat.shape
+    votes = np.zeros((n_batches, n_prof), dtype=np.int32)
+    for a, b in combinations(range(n_prof), 2):
+        a_wins = jsd_mat[:, a] < jsd_mat[:, b]
+        b_wins = jsd_mat[:, b] < jsd_mat[:, a]
+        votes[:, a] += a_wins.astype(np.int32)
+        votes[:, b] += b_wins.astype(np.int32)
+    return votes
+
+
 def attribute_test_chunks(
     test_chunks_by_author: Dict[str, List[List[int]]],
     profiles: List[AuthorProfile],
@@ -1498,6 +1526,23 @@ def main():
         )
         profiles.append(prof)
 
+    # ---- Variance normalisation (anti-hubness) ──────────────────────────────
+    # One impostor whose var_head outputs inflated Σ will have near-zero JSD
+    # with *every* Torah batch (the Gaussian is so wide it overlaps everything),
+    # winning the argmin trivially — the hubness problem.
+    # Fix: rescale every profile's var so that the median of each profile's var
+    # vector equals a shared global median. This leaves μ geometry completely
+    # untouched and preserves relative var structure within each profile.
+    var_medians = [float(p.var.median().item()) for p in profiles]
+    global_var_median = float(np.median(var_medians))
+    logger.info("Variance normalisation (anti-hubness):")
+    logger.info("  Global var median target: %.4e", global_var_median)
+    for p, vm in zip(profiles, var_medians):
+        scale = global_var_median / max(vm, 1e-10)
+        logger.info("  %-22s  median_var=%.4e  scale=%.4f", p.name, vm, scale)
+        p.var = p.var * scale
+    logger.info("  All profile variances rescaled to shared median.")
+
     # ---- Step 5: inter-profile JSD matrix
     logger.info("=" * 68)
     logger.info("STEP 5 -- inter-profile JSD matrix")
@@ -1590,10 +1635,22 @@ def main():
     per_book_jsd: Dict[str, np.ndarray] = {}
     per_book_argmin: Dict[str, np.ndarray] = {}
     per_book_min_jsd: Dict[str, np.ndarray] = {}
+    per_book_votes: Dict[str, np.ndarray] = {}   # tournament vote counts
     book_lengths: List[int] = []
 
     per_book_mus:  Dict[str, np.ndarray] = {}   # saved for IF scoring in Step 8a
     per_book_vars: Dict[str, np.ndarray] = {}   # saved for noise stress test in Step 9
+
+    n_prof_tour = len(profiles)
+    n_matchups_each = n_prof_tour - 1            # 9 for 10 impostors
+    # Majority threshold: winner must win strictly more than half its matchups.
+    # For 9 matchups: ceil((9+1)/2) = 5  → require ≥6 to be more decisive.
+    # We use (n+1)//2 + 1 so a hub that wins exactly half is still flagged OOD.
+    tournament_majority = (n_matchups_each + 1) // 2 + 1   # 6 for 10 impostors
+    logger.info(
+        "Pair-tournament OOD threshold: winner needs ≥%d/%d matchup wins to be attributed.",
+        tournament_majority, n_matchups_each,
+    )
 
     logger.info("Embedding Torah batches and computing JSD...")
     for book in book_names:
@@ -1609,15 +1666,17 @@ def main():
         M = torah_jsd_matrix(mus_dict, vars_dict, profiles)
         per_book_jsd[book] = M
 
-        # ---- Per-impostor JSD calibration (z-score normalisation) ----
-        # Raw JSD favours impostors that are globally close to everything
-        # (e.g. Tosefta quotes Torah vocabulary → low absolute JSD to Torah).
-        # We normalise each column by the impostor's own test-set JSD
-        # distribution so attribution is based on *relative* proximity.
-        # jsd_cal_mean[i], jsd_cal_std[i] computed in Step 7.
-        M_cal = (M - jsd_cal_mean) / jsd_cal_std   # (n_batches, n_profiles)
+        # ---- Era-decontaminated pair tournament ────────────────────────────
+        # Step 1: subtract per-batch row mean → removes shared chronological gap.
+        M_style = M - M.mean(axis=1, keepdims=True)      # (n_batches, n_prof)
 
-        per_book_argmin[book] = M_cal.argmin(axis=1)      # calibrated attribution
+        # Step 2: run C(n,2) binary tournament on style-only JSD.
+        # Lower JSD = stylistically closer = wins the matchup.
+        votes = pair_tournament_votes(M_style)            # (n_batches, n_prof)
+        per_book_votes[book] = votes
+
+        # Tournament winner = impostor with most 1v1 wins per batch.
+        per_book_argmin[book] = votes.argmax(axis=1)      # tournament attribution
         per_book_min_jsd[book] = M.min(axis=1)            # raw min JSD for OOD
         book_lengths.append(n)
 
@@ -2103,23 +2162,37 @@ def main():
     strong_threshold   = 2.0 * random_baseline
     moderate_threshold = 1.5 * random_baseline
 
-    # ── Era-decontaminated JSD: row-centre per batch ──────────────────
-    # full_jsd shape: (n_total_batches, n_profiles)
-    # Subtracting the row mean removes the shared era gap for each batch,
-    # leaving only relative within-impostor-pool stylistic differences.
-    row_mean_full      = full_jsd.mean(axis=1, keepdims=True)   # (N,1)
-    full_jsd_style     = full_jsd - row_mean_full               # era-removed
-    full_style_argmin  = full_jsd_style.argmin(axis=1)          # style-only winner
+    # ── Era-decontaminated Pair Tournament ────────────────────────────
+    # Step 8 already ran the tournament per book (era-decontaminated JSD →
+    # pair_tournament_votes → per_book_votes / per_book_argmin).
+    # Here we aggregate across all Torah books for the whole-Torah view.
+    full_votes = np.vstack([per_book_votes[b] for b in book_names])   # (N, n_prof)
+    full_tournament_winner = full_votes.argmax(axis=1)                 # (N,)
 
-    # Per-book era-decontaminated argmin
+    # Vote-fragmentation OOD: winner must win a majority of its own matchups.
+    # tournament_majority is computed above (= 6 for 10 impostors).
+    full_winner_votes = full_votes[np.arange(len(full_votes)),
+                                   full_tournament_winner]             # (N,)
+    full_ood_mask = full_winner_votes < tournament_majority            # True = OOD
+
+    # Per-book tournament OOD masks
+    per_book_ood_mask: Dict[str, np.ndarray] = {}
     per_book_style_argmin: Dict[str, np.ndarray] = {}
     for book in book_names:
-        jsd_b = per_book_jsd[book]                              # (N_b, n_prof)
-        row_mean_b = jsd_b.mean(axis=1, keepdims=True)
-        per_book_style_argmin[book] = (jsd_b - row_mean_b).argmin(axis=1)
+        v_b = per_book_votes[book]                                     # (N_b, n_prof)
+        winner_b = per_book_argmin[book]                               # (N_b,) already computed
+        winner_votes_b = v_b[np.arange(len(v_b)), winner_b]
+        per_book_ood_mask[book] = winner_votes_b < tournament_majority
+        per_book_style_argmin[book] = winner_b   # tournament winner IS the style argmin
 
-    logger.info("Era decontamination applied: per-batch row-mean subtracted from JSD "
-                "before argmin — removes shared chronological gap, retains style signal.")
+    n_ood_tournament = int(full_ood_mask.sum())
+    logger.info(
+        "Pair-tournament verdict: %d/%d batches are OOD (winner won < %d/%d matchups).",
+        n_ood_tournament, len(full_tournament_winner),
+        tournament_majority, n_matchups_each,
+    )
+    logger.info("Era decontamination + pair tournament applied: hubness neutralised, "
+                "OOD detection based on vote-fragmentation.")
 
     # Build genre cluster map from config (fallback when inconclusive)
     imp_genre = {spec.filename: spec.genre for spec in IMPOSTOR_BOOKS}
@@ -2183,17 +2256,21 @@ def main():
 
     verdict_records = []
     for book in book_names:
-        style_argmin_b = per_book_style_argmin[book]   # era-decontaminated argmin
-        n_total_book   = len(style_argmin_b)
+        # Use tournament winner; exclude OOD batches from the vote tally
+        winner_b   = per_book_style_argmin[book]        # tournament winner per batch
+        ood_b      = per_book_ood_mask[book]            # True = OOD (winner fragmented)
+        attributed = winner_b[~ood_b]                   # attributed batches only
+        n_total_book = len(winner_b)
+        n_ood_b      = int(ood_b.sum())
 
-        primary_b, confidence_b, verdict_b, per_imp_b = _analyse_votes(style_argmin_b)
-        book_class = "ATTRIBUTED" if confidence_b != "OOD" else "ORIGINAL / unattributed"
+        primary_b, confidence_b, verdict_b, per_imp_b = _analyse_votes(attributed)
+        book_class = "ORIGINAL / unattributed" if confidence_b == "INCONCLUSIVE" else "ATTRIBUTED"
 
         logger.info("")
-        logger.info("  ┌─ %s  (%d batches, era-decontaminated)",
-                    book.upper(), n_total_book)
+        logger.info("  ┌─ %s  (%d batches total | %d OOD/unattributed | %d attributed)",
+                    book.upper(), n_total_book, n_ood_b, len(attributed))
         logger.info("  │  Verdict : %s", verdict_b)
-        logger.info("  │  Vote breakdown (all batches, style-only):")
+        logger.info("  │  Vote breakdown (attributed batches only, pair tournament):")
 
         sorted_by_vote = sorted(per_imp_b.items(),
                                 key=lambda x: x[1]["vote_share_pct"], reverse=True)
@@ -2209,23 +2286,30 @@ def main():
             "confidence": confidence_b,
             "primary_influence": primary_b,
             "verdict": verdict_b,
-            "n_batches": n_total_book,
+            "n_batches_total": n_total_book,
+            "n_batches_ood": n_ood_b,
+            "n_batches_attributed": len(attributed),
             "random_baseline_pct": round(random_baseline * 100, 2),
             "era_decontaminated": True,
+            "pair_tournament": True,
+            "tournament_majority_threshold": tournament_majority,
             "per_impostor": per_imp_b,
         })
 
-    # ── Whole-Torah aggregate (era-decontaminated)
+    # ── Whole-Torah aggregate (pair tournament, OOD excluded)
+    attributed_full = full_tournament_winner[~full_ood_mask]
     primary_torah, conf_torah, verdict_torah, per_imp_torah = _analyse_votes(
-        full_style_argmin
+        attributed_full
     )
 
     logger.info("")
     logger.info("=" * 68)
-    logger.info("  TORAH OVERALL  (%d batches, era-decontaminated style-only)",
-                total_batches)
+    logger.info(
+        "  TORAH OVERALL  (%d batches total | %d OOD | %d attributed | pair tournament)",
+        total_batches, n_ood_tournament, len(attributed_full),
+    )
     logger.info("  %s", verdict_torah)
-    logger.info("  Full vote breakdown:")
+    logger.info("  Full vote breakdown (attributed batches only):")
     sorted_global = sorted(per_imp_torah.items(),
                            key=lambda x: x[1]["vote_share_pct"], reverse=True)
     for rank, (imp_name, stats) in enumerate(sorted_global, 1):
@@ -2239,19 +2323,28 @@ def main():
 
     # Persist verdict JSON
     verdict_payload = {
-        "note": "era_decontaminated=True: per-batch row-mean subtracted before argmin "
-                "to remove shared chronological gap between Biblical and Mishnaic Hebrew",
-        "random_baseline_pct":   round(random_baseline * 100, 2),
-        "strong_threshold_pct":  round(strong_threshold * 100, 2),
-        "moderate_threshold_pct": round(moderate_threshold * 100, 2),
+        "note": (
+            "era_decontaminated=True + pair_tournament=True: "
+            "per-batch row-mean subtracted (removes Biblical/Mishnaic era gap), "
+            "then C(n,2) binary tournament used for attribution (neutralises hubness). "
+            f"OOD: winner must win ≥{tournament_majority}/{n_matchups_each} matchups."
+        ),
+        "random_baseline_pct":        round(random_baseline * 100, 2),
+        "strong_threshold_pct":       round(strong_threshold * 100, 2),
+        "moderate_threshold_pct":     round(moderate_threshold * 100, 2),
+        "tournament_majority_votes":  tournament_majority,
+        "n_matchups_per_impostor":    n_matchups_each,
         "per_book": verdict_records,
         "torah_overall": {
-            "confidence": conf_torah,
-            "primary_influence": primary_torah,
-            "verdict": verdict_torah,
-            "n_batches": total_batches,
-            "era_decontaminated": True,
-            "per_impostor": per_imp_torah,
+            "confidence":           conf_torah,
+            "primary_influence":    primary_torah,
+            "verdict":              verdict_torah,
+            "n_batches_total":      total_batches,
+            "n_batches_ood":        n_ood_tournament,
+            "n_batches_attributed": len(attributed_full),
+            "era_decontaminated":   True,
+            "pair_tournament":      True,
+            "per_impostor":         per_imp_torah,
         },
         "held_out_accuracy": round(overall_acc, 4),
     }

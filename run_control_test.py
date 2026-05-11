@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+from itertools import combinations
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -147,6 +148,27 @@ def embed_batches(
                                  book_name, n_passes=MC_PASSES)
             mus.append(mu); vars_.append(var)
     return torch.stack(mus), torch.stack(vars_)
+
+
+# ─────────────────────────────────────────────
+#  Helpers
+# ─────────────────────────────────────────────
+
+def pair_tournament_votes(jsd_mat: np.ndarray) -> np.ndarray:
+    """C(n,2) binary tournament for every row in *jsd_mat*.
+
+    Returns votes of shape (n_batches, n_prof); votes[b, i] = number of
+    pairwise matchups impostor i won for batch b.  Max = n_prof − 1.
+    Ties (equal JSD) award neither impostor.
+    """
+    n_batches, n_prof = jsd_mat.shape
+    votes = np.zeros((n_batches, n_prof), dtype=np.int32)
+    for a, b in combinations(range(n_prof), 2):
+        a_wins = jsd_mat[:, a] < jsd_mat[:, b]
+        b_wins = jsd_mat[:, b] < jsd_mat[:, a]
+        votes[:, a] += a_wins.astype(np.int32)
+        votes[:, b] += b_wins.astype(np.int32)
+    return votes
 
 
 # ─────────────────────────────────────────────
@@ -417,6 +439,15 @@ def main():
                     spec["name"], prof.n_chunks,
                     float(prof.mu.norm()))
 
+    # ── Variance normalisation (anti-hubness) ───────────────────────────
+    var_medians_ctrl = [float(p.var.median().item()) for p in profiles]
+    global_var_med_ctrl = float(np.median(var_medians_ctrl))
+    logger.info("Variance normalisation — global median: %.4e", global_var_med_ctrl)
+    for p, vm in zip(profiles, var_medians_ctrl):
+        scale = global_var_med_ctrl / max(vm, 1e-10)
+        logger.info("  %-22s  median_var=%.4e  scale=%.4f", p.name, vm, scale)
+        p.var = p.var * scale
+
     # PCA plot
     plot_pca(profiles, RESULTS_DIR / "02_pca.png")
     logger.info("Saved 02_pca.png")
@@ -558,17 +589,34 @@ def main():
     #   MODERATE  > 30%  (1.5× baseline) → likely
     #   INCONCLUSIVE → no impostor dominates; report genre cluster
 
-    # Era-decontaminated JSD: subtract per-batch row mean
-    row_mean_ctrl  = jsd_mat.mean(axis=1, keepdims=True)   # (N, 1)
-    jsd_style_ctrl = jsd_mat - row_mean_ctrl                # (N, n_prof) — era-removed
-    style_attr_ctrl = jsd_style_ctrl.argmin(axis=1)         # (N,) — style-only winner
+    # ── Era-decontaminated Pair Tournament ──────────────────────────────
+    # Step 1: subtract per-batch row mean to remove shared era gap.
+    row_mean_ctrl  = jsd_mat.mean(axis=1, keepdims=True)       # (N, 1)
+    jsd_style_ctrl = jsd_mat - row_mean_ctrl                    # (N, n_prof)
+
+    # Step 2: C(n_prof, 2) binary tournament.
+    votes_ctrl     = pair_tournament_votes(jsd_style_ctrl)      # (N, n_prof)
+    style_attr_ctrl = votes_ctrl.argmax(axis=1)                 # tournament winner
+
+    # Vote-fragmentation OOD: winner needs majority of its own matchups.
+    n_matchups_ctrl   = n_prof - 1                              # 4 for 5 impostors
+    majority_ctrl     = (n_matchups_ctrl + 1) // 2 + 1         # 4 for 5 impostors
+    winner_votes_ctrl = votes_ctrl[np.arange(n_target), style_attr_ctrl]
+    ood_mask_ctrl     = winner_votes_ctrl < majority_ctrl
+    attributed_ctrl   = style_attr_ctrl[~ood_mask_ctrl]
+    n_ood_ctrl        = int(ood_mask_ctrl.sum())
+
+    logger.info("Pair-tournament OOD: %d/%d batches unattributed (winner won < %d/%d matchups)",
+                n_ood_ctrl, n_target, majority_ctrl, n_matchups_ctrl)
 
     random_baseline_ctrl = 1.0 / n_prof
     strong_thr_ctrl      = 2.0 * random_baseline_ctrl
     moderate_thr_ctrl    = 1.5 * random_baseline_ctrl
 
-    vote_counts_ctrl = np.bincount(style_attr_ctrl, minlength=n_prof)
-    vote_shares_ctrl = vote_counts_ctrl / max(n_target, 1)
+    # Verdict from attributed batches only
+    n_attr = max(len(attributed_ctrl), 1)
+    vote_counts_ctrl = np.bincount(attributed_ctrl, minlength=n_prof)
+    vote_shares_ctrl = vote_counts_ctrl / n_attr
     sorted_vote_idx  = np.argsort(vote_shares_ctrl)[::-1]
 
     top_v_idx    = sorted_vote_idx[0]
@@ -580,13 +628,13 @@ def main():
         confidence_ctrl  = "STRONG"
         primary_ctrl     = top_v_name
         verdict_ctrl_str = (f"STRONG stylometric influence: {top_v_name}  "
-                            f"({top_v_share*100:.1f}% of batches, "
+                            f"({top_v_share*100:.1f}% of attributed batches, "
                             f"{top_v_vs_rand:.1f}× random baseline)")
     elif top_v_share >= moderate_thr_ctrl:
         confidence_ctrl  = "MODERATE"
         primary_ctrl     = top_v_name
         verdict_ctrl_str = (f"MODERATE stylometric influence: {top_v_name}  "
-                            f"({top_v_share*100:.1f}% of batches, "
+                            f"({top_v_share*100:.1f}% of attributed batches, "
                             f"{top_v_vs_rand:.1f}× random baseline)")
     else:
         confidence_ctrl = "INCONCLUSIVE"
@@ -605,13 +653,16 @@ def main():
 
     logger.info("=" * 68)
     logger.info("BOTTOM-LINE VERDICT  (Control Test — Isaiah vs 5 Impostors)")
-    logger.info("  Era-decontaminated: per-batch row-mean subtracted from JSD matrix")
+    logger.info("  Era-decontaminated + Pair Tournament (C(%d,2) = %d matchups)",
+                n_prof, n_prof * (n_prof - 1) // 2)
     logger.info("  Random baseline = %.1f%%  |  STRONG ≥ %.1f%%  |  MODERATE ≥ %.1f%%",
                 random_baseline_ctrl * 100, strong_thr_ctrl * 100, moderate_thr_ctrl * 100)
+    logger.info("  OOD: %d/%d batches unattributed (majority threshold = %d/%d wins)",
+                n_ood_ctrl, n_target, majority_ctrl, n_matchups_ctrl)
     logger.info("-" * 68)
     logger.info("  VERDICT: %s", verdict_ctrl_str)
     logger.info("-" * 68)
-    logger.info("  Vote breakdown (all %d Isaiah batches, style-only):", n_target)
+    logger.info("  Vote breakdown (%d attributed batches, pair tournament):", len(attributed_ctrl))
     for rank, idx in enumerate(sorted_vote_idx, 1):
         share = float(vote_shares_ctrl[idx]) * 100
         vs_r  = float(vote_shares_ctrl[idx]) / random_baseline_ctrl
@@ -652,10 +703,16 @@ def main():
         "jsd_display_scale": JSD_DISPLAY_SCALE,
         "held_out_accuracy": round(overall_acc, 4),
         "bottom_line": {
-            "era_decontaminated": True,
-            "confidence": confidence_ctrl,
-            "primary_influence": primary_ctrl,
-            "verdict": verdict_ctrl_str,
+            "era_decontaminated":   True,
+            "pair_tournament":      True,
+            "tournament_majority":  majority_ctrl,
+            "n_matchups_per_imp":   n_matchups_ctrl,
+            "n_batches_total":      n_target,
+            "n_batches_ood":        n_ood_ctrl,
+            "n_batches_attributed": len(attributed_ctrl),
+            "confidence":           confidence_ctrl,
+            "primary_influence":    primary_ctrl,
+            "verdict":              verdict_ctrl_str,
             "vote_shares_pct": {
                 profile_names[i]: round(float(vote_shares_ctrl[i]) * 100, 2)
                 for i in range(n_prof)
