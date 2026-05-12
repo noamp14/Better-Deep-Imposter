@@ -1,14 +1,15 @@
 {
-  "note": "era_decontaminated=True + pair_tournament=True + abs_ood_gate=True: per-batch row-mean subtracted (removes Biblical/Mishnaic era gap), C(n,2) margin-of-victory tournament (margin=0.00020), pre-tournament abs-OOD gate (threshold=11.32393, = 1.5\u00d7 inter-impostor baseline 7.54929). OOD classified if: (1) min-JSD > abs_ood_threshold  OR  (2) winner wins < 6/9 decisive matchups.",
+  "note": "era_decontaminated=True + pair_tournament=True + abs_ood_gate=True: per-batch row-mean subtracted (removes Biblical/Mishnaic era gap), C(n,2) margin-of-victory tournament (margin=0.00020), pre-tournament abs-OOD gate: MAD-strong threshold (median=7.52707 + 3.0\u00d7MAD=0.37292 = 8.64582). OOD classified if: (1) min-JSD > abs_ood_threshold  OR  (2) winner wins < 6/9 decisive matchups.",
   "random_baseline_pct": 10.0,
   "strong_threshold_pct": 20.0,
   "moderate_threshold_pct": 15.0,
   "tournament_majority_votes": 6,
   "n_matchups_per_impostor": 9,
   "tournament_margin": 0.0002,
-  "abs_ood_multiplier": 1.5,
-  "inter_impostor_jsd_baseline": 7.549287,
-  "abs_ood_threshold": 11.323931,
+  "ood_method": "MAD-strong (median + 3.0\u00d7MAD)",
+  "inter_impostor_jsd_median": 7.527069,
+  "inter_impostor_jsd_mad": 0.372917,
+  "abs_ood_threshold": 8.645821,
   "per_book": [
     {
       "book": "genesis",
