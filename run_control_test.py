@@ -96,7 +96,9 @@ NOISE_LEVELS     = [round(x * 0.01, 2) for x in range(6)]    # 0.00 … 0.05
 JSD_DISPLAY_SCALE = 1000
 
 # ── Pre-tournament absolute-distance OOD gate ─────────────────────────────
-OOD_ABS_MULTIPLIER = 1.5    # Torah batch further than 1.5× inter-impostor JSD → pre-OOD
+# MAD-based strong threshold: median + OOD_MAD_MULTIPLIER × MAD
+# (mirrors run_multi_impostor.py — robust to outlier impostor pairs)
+OOD_MAD_MULTIPLIER = 3.0    # median + 3×MAD  (~99.7% coverage, strong gate)
 # ── Tournament margin-of-victory ──────────────────────────────────────────
 TOURNAMENT_MARGIN = 0.0002  # raw JSD units; winner needs this margin to claim a matchup
 
@@ -612,16 +614,19 @@ def main():
                 profiles[ii].mu.unsqueeze(0), profiles[ii].var.unsqueeze(0),
                 profiles[jj].mu.unsqueeze(0), profiles[jj].var.unsqueeze(0),
             ).item()
-    inter_baseline_ctrl = float(inter_jsd_ctrl[inter_jsd_ctrl > 0].mean())
-    abs_ood_thr_ctrl    = inter_baseline_ctrl * OOD_ABS_MULTIPLIER
+    _ctrl_vals   = inter_jsd_ctrl[inter_jsd_ctrl > 0]
+    _ctrl_median = float(np.median(_ctrl_vals))
+    _ctrl_mad    = float(np.median(np.abs(_ctrl_vals - _ctrl_median)))
+    abs_ood_thr_ctrl = _ctrl_median + OOD_MAD_MULTIPLIER * _ctrl_mad
 
     # Pre-tournament absolute OOD gate
     min_jsd_ctrl = jsd_mat.min(axis=1)                          # (N,)
     abs_ood_ctrl = min_jsd_ctrl > abs_ood_thr_ctrl              # (N,) bool
     n_abs_ood_ctrl = int(abs_ood_ctrl.sum())
     logger.info(
-        "Inter-impostor JSD baseline: %.5f  →  abs-OOD threshold: %.5f (×%.1f)",
-        inter_baseline_ctrl, abs_ood_thr_ctrl, OOD_ABS_MULTIPLIER,
+        "Inter-impostor JSD: median=%.5f  MAD=%.5f  "
+        "abs-OOD threshold (MAD-strong): %.5f",
+        _ctrl_median, _ctrl_mad, abs_ood_thr_ctrl,
     )
     logger.info("Pre-tournament abs-OOD: %d/%d Isaiah batches rejected",
                 n_abs_ood_ctrl, n_target)
@@ -724,7 +729,9 @@ def main():
     logger.info("=" * 68)
 
     isaiah_min_jsd      = jsd_mat.min(axis=1)
-    ctrl_ood_threshold  = float(np.percentile(isaiah_min_jsd, 95))
+    _isa_med            = float(np.median(isaiah_min_jsd))
+    _isa_mad            = float(np.median(np.abs(isaiah_min_jsd - _isa_med)))
+    ctrl_ood_threshold  = _isa_med + OOD_MAD_MULTIPLIER * _isa_mad
     isaiah_mean_min_jsd = float(isaiah_min_jsd.mean())
     similar             = isaiah_mean_min_jsd <= ctrl_ood_threshold
     primary_influence   = primary_ctrl
