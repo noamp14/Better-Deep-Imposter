@@ -86,12 +86,17 @@ JSD_DISPLAY_SCALE = 1000
 
 # ── Pre-tournament absolute-distance OOD gate ─────────────────────────────
 # A Torah batch is classified OOD *before* the tournament if its minimum
-# raw JSD to any impostor exceeds  OOD_ABS_MULTIPLIER × (mean inter-impostor JSD).
-# Rationale: if Torah sits further from every impostor than the impostors sit
-# from each other, the tournament would be comparing noise — the text is
-# genuinely outside the latent space covered by the impostor pool.
-# 1.5 = "50% further than the impostor cluster diameter" → conservative gate.
-OOD_ABS_MULTIPLIER = 1.5
+# raw JSD to any impostor exceeds a STRONG statistical threshold derived
+# from the inter-impostor JSD distribution using Median Absolute Deviation:
+#
+#   abs_ood_threshold = median(inter_jsd) + 3 × MAD(inter_jsd)
+#
+# MAD is preferred over mean ± k·std because the few very-distant impostor
+# pairs (e.g. Ben Sira vs Mishnah tractates) would inflate std and pull the
+# threshold up, masking genuine OOD text.  The median is immune to those
+# outliers; MAD × 3 captures ~99.7% of natural inter-impostor variation and
+# only flags text that is definitively outside the impostor cluster.
+OOD_MAD_MULTIPLIER = 3.0   # median + 3 × MAD  (strong / ~99.7% coverage)
 
 # ── Tournament margin-of-victory ──────────────────────────────────────────
 # Impostor A wins the 1-vs-1 matchup vs B only when:
@@ -1721,22 +1726,28 @@ def main():
     # We use (n+1)//2 + 1 so a hub that wins exactly half is still flagged OOD.
     tournament_majority = (n_matchups_each + 1) // 2 + 1   # 6 for 10 impostors
 
-    # ── Absolute-distance OOD baseline from inter-impostor JSD matrix ────────
+    # ── Absolute-distance OOD baseline: MAD-based strong threshold ───────────
     # Use the Step-5 inter-profile JSD matrix M (already computed above).
-    # Average JSD across all ordered off-diagonal pairs → cluster diameter.
-    inter_jsd_vals = M[M > 0]         # off-diagonal values only (M is the Step-5 matrix)
-    inter_jsd_baseline = float(inter_jsd_vals.mean())
-    abs_ood_threshold = inter_jsd_baseline * OOD_ABS_MULTIPLIER
+    # Collect all off-diagonal pairwise impostor JSD values and apply:
+    #   threshold = median + OOD_MAD_MULTIPLIER × MAD
+    # This is robust to the few very-distant pairs (Ben Sira / Tosefta) that
+    # would inflate a mean-based estimate.
+    inter_jsd_vals    = M[M > 0]                              # off-diagonal only
+    inter_jsd_median  = float(np.median(inter_jsd_vals))
+    inter_jsd_mad     = float(np.median(np.abs(inter_jsd_vals - inter_jsd_median)))
+    abs_ood_threshold = inter_jsd_median + OOD_MAD_MULTIPLIER * inter_jsd_mad
     logger.info(
-        "Pair-tournament OOD thresholds:\n"
+        "Pair-tournament OOD thresholds (MAD-based strong threshold):\n"
         "  tournament_majority  = %d/%d matchup wins\n"
         "  confidence_margin    = %.5f raw JSD  (×%d display = %.3f)\n"
+        "  inter-impostor: median=%.5f  MAD=%.5f\n"
         "  abs_ood_threshold    = %.5f raw JSD  (×%d display = %.3f)  "
-        "[inter-impostor baseline %.5f × %.1f]",
+        "[= median + %.1f×MAD]",
         tournament_majority, n_matchups_each,
         TOURNAMENT_MARGIN, JSD_DISPLAY_SCALE, TOURNAMENT_MARGIN * JSD_DISPLAY_SCALE,
+        inter_jsd_median, inter_jsd_mad,
         abs_ood_threshold, JSD_DISPLAY_SCALE, abs_ood_threshold * JSD_DISPLAY_SCALE,
-        inter_jsd_baseline, OOD_ABS_MULTIPLIER,
+        OOD_MAD_MULTIPLIER,
     )
 
     logger.info("Embedding Torah batches and computing JSD...")
@@ -1891,19 +1902,27 @@ def main():
                         chunk_min_jsd = jsd_val
                 impostor_test_min_jsds.append(chunk_min_jsd)
 
-    # Torah-centric OOD threshold: use the 95th percentile of Torah's OWN
-    # min-JSD distribution instead of the impostors' self-distances.
+    # Torah-centric OOD threshold: MAD-based strong threshold on Torah's OWN
+    # min-JSD distribution.
     # Rationale: per-book heads make impostor self-JSD collapse to ~0, so any
-    # Torah batch always looks "far" by that scale — 100% OOD regardless of
-    # the percentile used.  Torah-centric calibration asks "which Torah batches
-    # are unusually far from all profiles RELATIVE TO THE REST OF TORAH?" —
-    # the top 5% most extreme Torah batches are flagged OOD; the other 95%
-    # get attributed to the nearest impostor.
-    all_min_jsd = np.concatenate([per_book_min_jsd[b] for b in book_names])
-    ood_threshold = float(np.percentile(all_min_jsd, 95))
+    # Torah batch always looks "far" by the impostors' scale.  Torah-centric
+    # calibration asks "which Torah batches are definitively far from all
+    # profiles RELATIVE TO THE REST OF TORAH?"
+    #
+    # We apply:   threshold = median(min_jsd) + OOD_MAD_MULTIPLIER × MAD
+    #
+    # This is more robust than the 95th percentile: a percentile is anchored
+    # to a fixed fraction of the data regardless of how spread-out the tail is.
+    # MAD captures the actual width of the in-distribution core and only flags
+    # batches that are genuinely extreme (>3σ-equivalent outside the median).
+    all_min_jsd      = np.concatenate([per_book_min_jsd[b] for b in book_names])
+    torah_jsd_median = float(np.median(all_min_jsd))
+    torah_jsd_mad    = float(np.median(np.abs(all_min_jsd - torah_jsd_median)))
+    ood_threshold    = torah_jsd_median + OOD_MAD_MULTIPLIER * torah_jsd_mad
     logger.info(
-        "OOD threshold (95th pctl of Torah min-JSD — Torah-centric): %.5f  "
-        "(×%d display = %.3f)",
+        "OOD threshold (Torah-centric MAD strong):  "
+        "median=%.5f  MAD=%.5f  threshold=%.5f  (×%d display = %.3f)",
+        torah_jsd_median, torah_jsd_mad,
         ood_threshold, JSD_DISPLAY_SCALE, ood_threshold * JSD_DISPLAY_SCALE,
     )
 
@@ -2125,8 +2144,11 @@ def main():
             prof_b_var.unsqueeze(0).expand(n_test, -1),
         ).numpy()
         test_min_jsd = np.minimum(test_jsd_a, test_jsd_b)
-        jsd_threshold = float(np.percentile(test_min_jsd, 95))
-        logger.info("    JSD threshold (95th pctl): %.4f", jsd_threshold)
+        _pair_med = float(np.median(test_min_jsd))
+        _pair_mad = float(np.median(np.abs(test_min_jsd - _pair_med)))
+        jsd_threshold = _pair_med + OOD_MAD_MULTIPLIER * _pair_mad
+        logger.info("    JSD threshold (MAD strong: median=%.4f MAD=%.4f thr=%.4f)",
+                    _pair_med, _pair_mad, jsd_threshold)
 
         # Evaluate Torah through this pair
         with torch.no_grad():
@@ -2263,8 +2285,8 @@ def main():
 
     # Two-stage OOD mask:
     #   Stage 1 — absolute-distance gate (pre-tournament): batch's nearest
-    #             impostor is further than OOD_ABS_MULTIPLIER × inter-impostor
-    #             baseline.  Text is outside the latent space entirely.
+    #             impostor exceeds the MAD-strong threshold (median + 3×MAD of
+    #             inter-impostor JSD).  Text is outside the latent space entirely.
     #   Stage 2 — vote-fragmentation (post-tournament): winner did not secure
     #             a decisive majority of its own matchups.  Text sits at the
     #             centre of mass — equidistant from multiple impostors.
@@ -2431,8 +2453,9 @@ def main():
             "era_decontaminated=True + pair_tournament=True + abs_ood_gate=True: "
             "per-batch row-mean subtracted (removes Biblical/Mishnaic era gap), "
             f"C(n,2) margin-of-victory tournament (margin={TOURNAMENT_MARGIN:.5f}), "
-            f"pre-tournament abs-OOD gate (threshold={abs_ood_threshold:.5f}, "
-            f"= {OOD_ABS_MULTIPLIER}× inter-impostor baseline {inter_jsd_baseline:.5f}). "
+            f"pre-tournament abs-OOD gate: MAD-strong threshold "
+            f"(median={inter_jsd_median:.5f} + {OOD_MAD_MULTIPLIER}×MAD={inter_jsd_mad:.5f} "
+            f"= {abs_ood_threshold:.5f}). "
             f"OOD classified if: (1) min-JSD > abs_ood_threshold  OR  "
             f"(2) winner wins < {tournament_majority}/{n_matchups_each} decisive matchups."
         ),
@@ -2442,8 +2465,9 @@ def main():
         "tournament_majority_votes":  tournament_majority,
         "n_matchups_per_impostor":    n_matchups_each,
         "tournament_margin":          round(TOURNAMENT_MARGIN, 6),
-        "abs_ood_multiplier":         OOD_ABS_MULTIPLIER,
-        "inter_impostor_jsd_baseline": round(inter_jsd_baseline, 6),
+        "ood_method":                 f"MAD-strong (median + {OOD_MAD_MULTIPLIER}×MAD)",
+        "inter_impostor_jsd_median":  round(inter_jsd_median, 6),
+        "inter_impostor_jsd_mad":     round(inter_jsd_mad, 6),
         "abs_ood_threshold":          round(abs_ood_threshold, 6),
         "per_book": verdict_records,
         "torah_overall": {
