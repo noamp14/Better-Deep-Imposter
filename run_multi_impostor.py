@@ -2468,6 +2468,105 @@ def main():
     _dtw_json_path.write_text(_json_dtw.dumps(_dtw_payload, indent=2))
     logger.info("Saved DTW-IF results → %s", _dtw_json_path)
 
+    # ── Graph 12a: DTW-IF anomaly scores (all 15 texts) ─────────────────
+    # Bar chart: impostors (blue) + Torah books (red/green) vs. decision boundary
+    _fig_a, _ax_a = plt.subplots(figsize=(12, 5))
+    _all_names  = profile_names + book_names
+    _all_scores = list(imp_dtw_if_scores) + list(torah_dtw_if_scores)
+    _all_labels = list(iso_dtw.predict(X_imp_dtw)) + list(torah_dtw_if_labels)
+    _colors = []
+    for _n, _s, _l in zip(_all_names, _all_scores, _all_labels):
+        if _n in book_names:
+            _colors.append("#2ca02c" if _l == 1 else "#d62728")   # green=in-dist, red=OOD
+        else:
+            _colors.append("#1f77b4")                              # blue=impostor
+    _xpos = np.arange(len(_all_names))
+    _bars = _ax_a.bar(_xpos, _all_scores, color=_colors, edgecolor="white", linewidth=0.5)
+    _ax_a.axhline(0, color="black", linewidth=1.2, linestyle="--", label="IF decision boundary (0)")
+    _ax_a.set_xticks(_xpos)
+    _ax_a.set_xticklabels(
+        [n.replace("_", "\n") for n in _all_names],
+        fontsize=8, rotation=0, ha="center"
+    )
+    _ax_a.set_ylabel("DTW-IF Anomaly Score")
+    _ax_a.set_title(
+        "Step 12 — DTW-IF Anomaly Scores\n"
+        "Blue = Impostor (train)  |  Green = Torah in-distribution  |  Red = Torah OOD",
+        fontsize=11
+    )
+    # Vertical separator between impostors and Torah
+    _ax_a.axvline(len(profile_names) - 0.5, color="grey", linewidth=1, linestyle=":")
+    _ax_a.text(len(profile_names) - 0.5 - 0.3, _ax_a.get_ylim()[1] * 0.95,
+               "Impostors →", ha="right", fontsize=8, color="grey")
+    _ax_a.text(len(profile_names) - 0.5 + 0.3, _ax_a.get_ylim()[1] * 0.95,
+               "← Torah", ha="left", fontsize=8, color="grey")
+    _ax_a.legend(fontsize=9)
+    _fig_a.tight_layout()
+    _fig_a.savefig(results / "12a_dtw_if_scores.png", dpi=150)
+    plt.close(_fig_a)
+    logger.info("Saved DTW-IF score bar chart → 12a_dtw_if_scores.png")
+
+    # ── Graph 12b: DTW vote heatmap (5 Torah books × 10 impostors) ──────
+    _vote_matrix = np.array([book_dtw_votes[b] for b in book_names])  # (5, 10)
+    _fig_b, _ax_b = plt.subplots(figsize=(11, 4))
+    _im = _ax_b.imshow(_vote_matrix, aspect="auto", cmap="YlOrRd")
+    _ax_b.set_xticks(range(len(profile_names)))
+    _ax_b.set_xticklabels(
+        [n.replace("_", "\n") for n in profile_names], fontsize=8
+    )
+    _ax_b.set_yticks(range(len(book_names)))
+    _ax_b.set_yticklabels([b.capitalize() for b in book_names], fontsize=9)
+    # Annotate each cell with vote count
+    for _r in range(len(book_names)):
+        for _c in range(len(profile_names)):
+            _v = int(_vote_matrix[_r, _c])
+            _ax_b.text(_c, _r, str(_v), ha="center", va="center",
+                       fontsize=8, color="black" if _v < _vote_matrix.max() * 0.7 else "white")
+    plt.colorbar(_im, ax=_ax_b, label="DTW pair wins")
+    _ax_b.set_title(
+        "Step 12 — DTW Attribution Votes: Torah Books × Impostors\n"
+        "(value = number of pairs in which this impostor's signal best matched Torah)",
+        fontsize=10
+    )
+    _fig_b.tight_layout()
+    _fig_b.savefig(results / "12b_dtw_vote_heatmap.png", dpi=150)
+    plt.close(_fig_b)
+    logger.info("Saved DTW vote heatmap → 12b_dtw_vote_heatmap.png")
+
+    # ── Graph 12c: Attribution summary — top impostor vote share per Torah book ─
+    _fig_c, _ax_c = plt.subplots(figsize=(10, 5))
+    _random_baseline = 1.0 / len(profile_names)
+    _x = np.arange(len(book_names))
+    _width = 0.06
+    _cmap_imps = plt.cm.tab10(np.linspace(0, 1, len(profile_names)))
+    for _ci, _imp in enumerate(profile_names):
+        _shares = [
+            float(book_dtw_votes[b][_ci]) / max(int(book_dtw_votes[b].sum()), 1)
+            for b in book_names
+        ]
+        _ax_c.bar(
+            _x + (_ci - len(profile_names) / 2) * _width,
+            _shares,
+            width=_width,
+            color=_cmap_imps[_ci],
+            label=_imp.replace("_", " "),
+        )
+    _ax_c.axhline(_random_baseline, color="black", linewidth=1.5,
+                  linestyle="--", label=f"Random baseline ({_random_baseline:.0%})")
+    _ax_c.set_xticks(_x)
+    _ax_c.set_xticklabels([b.capitalize() for b in book_names], fontsize=11)
+    _ax_c.set_ylabel("Vote Share (fraction of 45 pairs)", fontsize=10)
+    _ax_c.set_title(
+        "Step 12 — DTW Attribution Vote Shares per Torah Book\n"
+        "Each bar = fraction of 45 impostor-pairs where this impostor's signal matched Torah best",
+        fontsize=10
+    )
+    _ax_c.legend(fontsize=7, ncol=2, loc="upper right")
+    _fig_c.tight_layout()
+    _fig_c.savefig(results / "12c_dtw_attribution_summary.png", dpi=150)
+    plt.close(_fig_c)
+    logger.info("Saved DTW attribution summary → 12c_dtw_attribution_summary.png")
+
     # ══════════════════════════════════════════════════════════════════
     # BOTTOM-LINE VERDICT — per Torah book
     #
@@ -2715,6 +2814,62 @@ def main():
     verdict_path = results / "verdict.json"
     verdict_path.write_text(_json_v.dumps(verdict_payload, indent=2))
     logger.info("Verdict saved → %s", verdict_path)
+
+    # ── Graph 16: Final Attribution Summary (main result for presentation) ──
+    # Stacked horizontal bar per Torah book showing vote-share by impostor,
+    # with confidence label and random-baseline marker.
+    _n_imp_v  = len(profile_names)
+    _baseline = 1.0 / _n_imp_v
+    _cmap_v   = plt.cm.tab10(np.linspace(0, 1, _n_imp_v))
+
+    _fig_v, _ax_v = plt.subplots(figsize=(12, 5))
+    _y_pos = np.arange(len(book_names))
+
+    # Build stacked bars (horizontal)
+    _lefts = np.zeros(len(book_names))
+    for _ci, _imp in enumerate(profile_names):
+        _shares_v = np.array([
+            verdict_payload["per_book"][_bi]["per_impostor"][_imp]["vote_share_pct"] / 100.0
+            for _bi, _ in enumerate(book_names)
+        ])
+        _ax_v.barh(
+            _y_pos, _shares_v, left=_lefts,
+            color=_cmap_v[_ci], label=_imp.replace("_", " "), height=0.6
+        )
+        _lefts += _shares_v
+
+    # Random baseline vertical line
+    _ax_v.axvline(_baseline, color="black", linewidth=1.8, linestyle="--",
+                  label=f"Random baseline ({_baseline:.0%})")
+
+    # Confidence + primary influence labels at right edge
+    for _bi, _book in enumerate(book_names):
+        _pb  = verdict_payload["per_book"][_bi]
+        _conf = _pb["confidence"]
+        _prim = _pb["primary_influence"].replace("_", " ")
+        _pct  = _pb["per_impostor"][_pb["primary_influence"]]["vote_share_pct"]
+        _label = f'{_conf}: {_prim} ({_pct:.0f}%)'
+        _ax_v.text(1.01, _bi, _label, va="center", fontsize=8.5,
+                   color="#d62728" if _conf == "STRONG" else "#ff7f0e")
+
+    _ax_v.set_yticks(_y_pos)
+    _ax_v.set_yticklabels([b.capitalize() for b in book_names], fontsize=11)
+    _ax_v.set_xlabel("Vote Share (fraction of attributed batches)", fontsize=10)
+    _ax_v.set_xlim(0, 1.0)
+    _ax_v.set_title(
+        "Final Attribution Result — Torah Books Stylometric Influence\n"
+        "(pair tournament, era-decontaminated JSD, n=2,417 batches)",
+        fontsize=11
+    )
+    _ax_v.legend(
+        fontsize=7.5, ncol=2,
+        bbox_to_anchor=(1.01, 1), loc="upper left", borderaxespad=0
+    )
+    _fig_v.tight_layout()
+    _fig_v.savefig(results / "16_final_attribution.png", dpi=150,
+                   bbox_inches="tight")
+    plt.close(_fig_v)
+    logger.info("Saved final attribution summary → 16_final_attribution.png")
 
     # ---- Summary
     logger.info("=" * 68)
