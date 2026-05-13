@@ -4,13 +4,19 @@ Every script that loads corpus data reads this file instead of hardcoding
 names and Sefaria refs. To add a corpus, edit this module; no other
 changes needed.
 
-`sefaria_refs` is a list of candidates tried in order. Sefaria's API
-occasionally renames things (e.g. "Mishnah Avot" ↔ "Pirkei Avot"), so
-listing fallbacks makes the fetcher survive those changes.
+`sefaria_refs` is a list of candidates tried in order by fetch_corpora.py.
+For multi-book specs (samuel = I+II Samuel, kings = I+II Kings), the fetcher
+concatenates all listed refs in order rather than trying them as fallbacks.
+These "concat" filenames are listed in fetch_corpora._CONCAT_SPECS.
 
 NOTE: The 5 Torah books are used as the current proof-of-concept target.
 The full Old Testament (39 books) is the ultimate goal and will be added
 in a later phase once the pipeline is validated on the Torah.
+
+IMPOSTOR SET v2 (Phase B): Replaced Mishnaic/Tannaitic set (180 BCE–250 CE)
+with diverse Biblical Hebrew texts (10th–2nd c. BCE). The Mishnaic set caused
+all Torah books to score as OOD from the same narrow cluster, preventing
+any intra-Torah differentiation for Documentary Hypothesis analysis.
 """
 
 from __future__ import annotations
@@ -56,59 +62,69 @@ TARGET_BOOKS: List[CorpusSpec] = [
 
 # =============================================================
 # IMPOSTOR CORPORA — reference points for stylistic comparison
-# 10 texts spanning ~180 BCE to ~250 CE, three genre clusters:
-#   - Wisdom literature (Ben Sira)
-#   - Mishnaic legal (6 tractates from different legal domains)
-#   - Tosefta supplement (3 discursive expansions)
+# 10 texts spanning 10th–2nd century BCE, covering the full range
+# of Biblical Hebrew registers:
+#   - Prophetic literature (Isaiah, Jeremiah, Ezekiel, Amos)
+#   - Poetry / Wisdom (Psalms, Proverbs, Job)
+#   - Historical narrative (Samuel I+II combined, Kings I+II combined)
+#   - Late Biblical Hebrew bridge text (Ben Sira ~180 BCE)
+#
+# Rationale for replacing the Mishnaic set:
+#   All prior impostors were Mishnaic/Tannaitic (180 BCE–250 CE), a
+#   single narrow register of late/Middle Hebrew. MsBERT correctly
+#   flagged Torah as out-of-distribution from that cluster, preventing
+#   any meaningful intra-Torah differentiation. Biblical Hebrew impostors
+#   share the same language register as Torah and span multiple
+#   compositional eras, enabling Documentary Hypothesis analysis.
 # =============================================================
 IMPOSTOR_BOOKS: List[CorpusSpec] = [
-    # --- Wisdom ---
+    # --- Major Prophets (8th–6th century BCE) ---
+    CorpusSpec("isaiah",           ["Isaiah"],
+               role="impostor", era="8th–6th c. BCE", genre="prophetic",
+               notes="66 chapters; Deutero-Isaiah (40-66) stylistically distinct "
+                     "from Proto-Isaiah (1-39); large corpus ~250 chunks"),
+    CorpusSpec("jeremiah",         ["Jeremiah"],
+               role="impostor", era="7th–6th c. BCE", genre="prophetic",
+               notes="52 chapters; prose+poetry mix; strong Deuteronomistic "
+                     "influence; stylistically close to Deuteronomy"),
+    CorpusSpec("ezekiel",          ["Ezekiel"],
+               role="impostor", era="6th c. BCE", genre="prophetic",
+               notes="48 chapters; priestly-visionary style; closest to P source"),
+
+    # --- Minor Prophets ---
+    CorpusSpec("amos",             ["Amos"],
+               role="impostor", era="8th c. BCE", genre="prophetic",
+               notes="9 chapters; earliest canonical prophet; terse oracular style"),
+
+    # --- Poetry / Wisdom ---
+    CorpusSpec("psalms",           ["Psalms"],
+               role="impostor", era="10th–5th c. BCE", genre="poetry/liturgy",
+               notes="150 chapters; most tokens of any single book; diverse "
+                     "sub-genres (lament, hymn, royal, wisdom)"),
+    CorpusSpec("proverbs",         ["Proverbs"],
+               role="impostor", era="10th–4th c. BCE", genre="wisdom",
+               notes="31 chapters; aphoristic wisdom; parallel bi-cola structure"),
+    CorpusSpec("job",              ["Job"],
+               role="impostor", era="uncertain (c. 6th c. BCE?)", genre="wisdom/poetry",
+               notes="42 chapters; archaic vocabulary; non-standard syntax; "
+                     "most linguistically distinct of any HB book"),
+
+    # --- Historical Narrative (Deuteronomistic History) ---
+    CorpusSpec("samuel",           ["I Samuel", "II Samuel"],
+               role="impostor", era="10th–8th c. BCE (composed)", genre="historical narrative",
+               notes="I Samuel (31 ch) + II Samuel (24 ch) concatenated = 55 chapters; "
+                     "DtrH prose; closely related to Jeremiah source style; "
+                     "sefaria_refs lists both books — fetcher concatenates them"),
+    CorpusSpec("kings",            ["I Kings", "II Kings"],
+               role="impostor", era="10th–6th c. BCE (composed)", genre="historical narrative",
+               notes="I Kings (22 ch) + II Kings (25 ch) = 47 chapters; "
+                     "Deuteronomistic editorial frame; annalistic prose"),
+
+    # --- Late Biblical Hebrew bridge (2nd c. BCE) ---
     CorpusSpec("ben_sira",         ["Ben Sira"],
                role="impostor", era="~180 BCE", genre="wisdom",
-               notes="Hebrew fragments from Cairo Genizah; gaps at chs 17,22-24,29,36"),
-
-    # --- Mishnah (legal, terse, ~200 CE) ---
-    CorpusSpec("pirkei_avot",      ["Pirkei Avot", "Mishnah Avot"],
-               role="impostor", era="~200 CE", genre="ethical maxims",
-               notes="Mishnaic Hebrew; ethical/aphoristic register"),
-    # mishnah_berakhot (55 chunks) and mishnah_yoma (74 chunks) were replaced
-    # because they had too few tokens for reliable training and held-out eval.
-    # Replacements chosen for size (>200 chunks) and genre diversity.
-    # mishnah_ketubot was isolated far outside the Mishnah cluster in PCA
-    # (its marriage-contract vocabulary, monetary formulae and Aramaic loanwords
-    # push it ~3 SD from the other tractates).
-    # mishnah_bava_metzia failed Sefaria fetch ("all refs exhausted") and was
-    # replaced with mishnah_bava_batra — same "three Bavot" civil cluster,
-    # 10 chapters covering property rights, commerce and inheritance.
-    CorpusSpec("mishnah_bava_batra", ["Mishnah Bava Batra"],
-               role="impostor", era="~200 CE", genre="civil halakhah",
-               notes="10 chapters; property rights, commerce, inheritance — "
-                     "replaces mishnah_bava_metzia (Sefaria fetch failed)"),
-    CorpusSpec("mishnah_shabbat",  ["Mishnah Shabbat"],
-               role="impostor", era="~200 CE", genre="legal halakhah",
-               notes="24 chapters; casuistic Sabbath law"),
-    CorpusSpec("mishnah_sanhedrin", ["Mishnah Sanhedrin"],
-               role="impostor", era="~200 CE", genre="legal halakhah",
-               notes="Courts, capital punishment, judicial procedure"),
-    CorpusSpec("mishnah_bava_kamma", ["Mishnah Bava Kamma"],
-               role="impostor", era="~200 CE", genre="civil halakhah",
-               notes="Damages, torts, theft — civil/monetary law"),
-    CorpusSpec("mishnah_hullin",   ["Mishnah Chullin", "Mishnah Hullin"],
-               role="impostor", era="~200 CE", genre="ritual halakhah",
-               notes="12 chapters; dietary laws, slaughter — replaces mishnah_yoma"),
-
-    # --- Tosefta (supplement, discursive, ~250 CE) ---
-    CorpusSpec("tosefta_berakhot", ["Tosefta Berakhot"],
-               role="impostor", era="~250 CE", genre="tannaitic supplement",
-               notes="Discursive supplement to Mishnah Berakhot"),
-    CorpusSpec("tosefta_shabbat",  ["Tosefta Shabbat"],
-               role="impostor", era="~250 CE", genre="tannaitic supplement",
-               notes="Discursive supplement to Mishnah Shabbat"),
-    CorpusSpec("tosefta_bava_batra", ["Tosefta Bava Batra"],
-               role="impostor", era="~250 CE", genre="tannaitic supplement",
-               notes="11 chapters; property/commerce supplement — replaces "
-                     "tosefta_bava_kamma (Sefaria fetch failed) and "
-                     "tosefta_sanhedrin (quoted Torah too heavily)"),
+               notes="Cairo Genizah Hebrew fragments; ~51 chapters with gaps; "
+                     "transitional BH→MH register; bridges biblical and rabbinic"),
 ]
 
 

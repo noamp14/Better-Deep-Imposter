@@ -1800,7 +1800,7 @@ def main():
     # Calibrated full JSD matrix — used for confusion matrix and signal plots
     full_jsd_cal = (full_jsd - jsd_cal_mean) / jsd_cal_std
     logger.info("Total Torah batches: %d", total_batches)
-    logger.info("JSD calibration applied — Tosefta baseline suppressed.")
+    logger.info("JSD calibration applied — per-impostor baseline normalized.")
 
     # ---- Isolation Forest scoring of Torah batches (JSD-vector space)
     # Apply the Isolation Forest (fitted on n_prof-D JSD feature vectors in
