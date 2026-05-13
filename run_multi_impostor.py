@@ -2060,6 +2060,13 @@ def main():
     pair_results_dir = results / "pairs"
     pair_results_dir.mkdir(exist_ok=True)
 
+    # Storage for Step 12 (DTW-IF analysis — thesis §2.1.4–2.1.5).
+    # For each pair we save the smoothed chunk-level binary signal for every
+    # Torah book and every impostor so that Step 12 can compute cross-document
+    # DTW distances without re-running the pair heads.
+    torah_pair_signals: Dict[int, Dict[str, np.ndarray]] = {}
+    impostor_pair_signals: Dict[int, Dict[str, np.ndarray]] = {}
+
     for pair_idx, (name_a, name_b) in enumerate(pair_list):
         logger.info("---- Pair %d/%d: %s vs %s ----",
                     pair_idx + 1, len(pair_list), name_a, name_b)
@@ -2207,7 +2214,49 @@ def main():
         logger.info("    Saved pair_%02d_%s_vs_%s.png",
                     pair_idx + 1, name_a, name_b)
 
-    logger.info("All 10 pair plots saved in %s/", pair_results_dir)
+        # ── Collect signals for Step 12 (DTW-IF) ────────────────────────────
+        # Per-book Torah signal (chunk-level, before smoothing — smoothing is
+        # applied in Step 12 per-document to keep the logic centralised).
+        torah_pair_signals[pair_idx] = {}
+        for bi, book in enumerate(book_names):
+            lo_b = book_boundaries[bi]
+            hi_b = book_boundaries[bi + 1]
+            book_raw = raw_batch_signal[lo_b:hi_b]
+            book_grp = group_batches_to_chunks(book_raw.tolist(), BATCHES_PER_CHUNK)
+            torah_pair_signals[pair_idx][book] = np.array(
+                [float(np.mean(g)) for g in book_grp]
+            )
+
+        # Per-impostor signal through this pair head.
+        # Each impostor's train CLS vectors are projected through the pair head
+        # then compared to prof_a / prof_b: impostor_a should be all-zeros
+        # (always assigned to itself), impostor_b all-ones, others mixed.
+        impostor_pair_signals[pair_idx] = {}
+        pair_head.eval()
+        with torch.no_grad():
+            for imp_name in profile_names:
+                cls_imp = impostor_cls_train[imp_name]
+                N_i = cls_imp.shape[0]
+                mu_i, var_i = pair_head(cls_imp.to(device))
+                mu_i = mu_i.cpu()
+                var_i = var_i.cpu()
+                jsd_a_i = jsd_gaussian(
+                    mu_i, var_i,
+                    prof_a_mu.unsqueeze(0).expand(N_i, -1),
+                    prof_a_var.unsqueeze(0).expand(N_i, -1),
+                ).numpy()
+                jsd_b_i = jsd_gaussian(
+                    mu_i, var_i,
+                    prof_b_mu.unsqueeze(0).expand(N_i, -1),
+                    prof_b_var.unsqueeze(0).expand(N_i, -1),
+                ).numpy()
+                raw_i = (jsd_a_i > jsd_b_i).astype(float)
+                grp_i = group_batches_to_chunks(raw_i.tolist(), BATCHES_PER_CHUNK)
+                impostor_pair_signals[pair_idx][imp_name] = np.array(
+                    [float(np.mean(g)) for g in grp_i]
+                )
+
+    logger.info("All %d pair plots saved in %s/", len(pair_list), pair_results_dir)
 
     # ---- Step 9: Noise Sensitivity Stress Test (Section 4.2)
     logger.info("=" * 68)
@@ -2241,6 +2290,183 @@ def main():
         impostor_cls_train=impostor_cls_train,
         torah_cls_by_book=torah_cls_by_book,
     )
+
+    # ════════════════════════════════════════════════════════════════════
+    # STEP 12 — DTW-IF analysis (thesis §2.1.4–2.1.5 faithful pipeline)
+    #
+    # This implements the algorithm exactly as written in the thesis:
+    #   §2.1.4: for each pair (A,B), the binary signal S=[y₁…yₙ] is the
+    #           minimum-JSD attribution per batch (0→closer to A, 1→closer to B).
+    #   §2.1.5: signals aligned with DTW; Isolation Forest computes anomaly
+    #           scores for documents whose switching pattern deviates from the
+    #           impostor manifold.
+    #
+    # Feature construction:
+    #   For each of the C(n,2)=45 pairs and each document (Torah book or
+    #   impostor) we compute the min DTW distance from that document's binary
+    #   signal to the two impostor reference signals for that pair.  This gives
+    #   a 45-dimensional feature vector per document.
+    #
+    # IF training: 10 impostor feature vectors (the in-distribution manifold).
+    # IF scoring : 5 Torah book feature vectors → per-book anomaly score.
+    #
+    # Separately we tally DTW-based attribution votes: for each pair, the
+    # Torah book whose signal is closer to impostor A's reference pattern gets
+    # a vote for A (and vice versa).  Summing across all 45 pairs gives a
+    # robust, pattern-based stylometric attribution independent of JSD argmin.
+    # ════════════════════════════════════════════════════════════════════
+    logger.info("=" * 68)
+    logger.info("STEP 12 -- DTW-IF analysis (thesis §2.1.4-2.1.5)")
+    logger.info("=" * 68)
+
+    _name_to_idx_12 = {n: i for i, n in enumerate(profile_names)}
+
+    # Build DTW feature matrices (45-D per document).
+    # book_dtw_feats[book][pair_idx]  = min(dtw_to_A, dtw_to_B) for this pair.
+    # imp_dtw_feats[imp][pair_idx]    = same for each impostor.
+    book_dtw_feats: Dict[str, np.ndarray] = {
+        book: np.zeros(len(pair_list)) for book in book_names
+    }
+    imp_dtw_feats: Dict[str, np.ndarray] = {
+        imp: np.zeros(len(pair_list)) for imp in profile_names
+    }
+    # Also tally DTW-based attribution votes per book (n_impostors-D)
+    book_dtw_votes: Dict[str, np.ndarray] = {
+        book: np.zeros(len(profile_names)) for book in book_names
+    }
+
+    logger.info("Computing DTW distances for %d pairs × %d documents ...",
+                len(pair_list), len(book_names) + len(profile_names))
+
+    for pair_idx, (name_a, name_b) in enumerate(pair_list):
+        idx_a = _name_to_idx_12[name_a]
+        idx_b = _name_to_idx_12[name_b]
+
+        # Reference signals: impostor A's and B's chunk-level binary signals,
+        # smoothed (these should be ≈0 for A and ≈1 for B in their own space).
+        raw_ref_a = impostor_pair_signals.get(pair_idx, {}).get(name_a)
+        raw_ref_b = impostor_pair_signals.get(pair_idx, {}).get(name_b)
+        if raw_ref_a is None or raw_ref_b is None or len(raw_ref_a) < 2 or len(raw_ref_b) < 2:
+            continue
+        ref_a = smooth_signal(raw_ref_a, window=SMOOTHING_WINDOW)
+        ref_b = smooth_signal(raw_ref_b, window=SMOOTHING_WINDOW)
+
+        # --- Torah books ---
+        for book in book_names:
+            raw_sig = torah_pair_signals.get(pair_idx, {}).get(book)
+            if raw_sig is None or len(raw_sig) < 2:
+                continue
+            sig = smooth_signal(raw_sig, window=SMOOTHING_WINDOW)
+            # Use unconstrained DTW (window_size=None) for cross-length alignment;
+            # Sakoe-Chiba is only appropriate when lengths are similar.
+            _, dist_a = align_with_dtw(sig, ref_a, window_size=None)
+            _, dist_b = align_with_dtw(sig, ref_b, window_size=None)
+            book_dtw_feats[book][pair_idx] = min(dist_a, dist_b)
+            # Attribution vote: which impostor's stylistic pattern does Torah match?
+            if dist_a <= dist_b:
+                book_dtw_votes[book][idx_a] += 1
+            else:
+                book_dtw_votes[book][idx_b] += 1
+
+        # --- Impostors ---
+        for imp_name in profile_names:
+            raw_sig = impostor_pair_signals.get(pair_idx, {}).get(imp_name)
+            if raw_sig is None or len(raw_sig) < 2:
+                continue
+            sig = smooth_signal(raw_sig, window=SMOOTHING_WINDOW)
+            _, dist_a = align_with_dtw(sig, ref_a, window_size=None)
+            _, dist_b = align_with_dtw(sig, ref_b, window_size=None)
+            imp_dtw_feats[imp_name][pair_idx] = min(dist_a, dist_b)
+
+        if (pair_idx + 1) % 10 == 0 or pair_idx == len(pair_list) - 1:
+            logger.info("  DTW pair %d/%d done", pair_idx + 1, len(pair_list))
+
+    # ── Isolation Forest on 45-D DTW feature space ──────────────────────
+    X_imp_dtw = np.array([imp_dtw_feats[imp] for imp in profile_names])
+    X_torah_dtw = np.array([book_dtw_feats[book] for book in book_names])
+    logger.info("DTW-IF training matrix: %s  (impostors × pairs)", X_imp_dtw.shape)
+    logger.info("DTW-IF scoring matrix:  %s  (Torah books × pairs)", X_torah_dtw.shape)
+
+    iso_dtw = IsolationForest(
+        n_estimators=200,
+        contamination=0.1,   # expect ≤1 outlier among 10 impostors
+        random_state=42,
+    )
+    iso_dtw.fit(X_imp_dtw)
+    imp_dtw_if_scores = iso_dtw.decision_function(X_imp_dtw)
+    torah_dtw_if_scores = iso_dtw.decision_function(X_torah_dtw)
+    torah_dtw_if_labels = iso_dtw.predict(X_torah_dtw)   # +1=normal / -1=anomaly
+
+    logger.info("DTW-IF impostor self-scores: mean=%.4f  min=%.4f  max=%.4f",
+                float(imp_dtw_if_scores.mean()),
+                float(imp_dtw_if_scores.min()),
+                float(imp_dtw_if_scores.max()))
+
+    logger.info("=" * 68)
+    logger.info("DTW-IF Torah anomaly scores (thesis §2.1.5):")
+    logger.info("  Negative = anomalous = OOD from impostor manifold = potentially ORIGINAL")
+    logger.info("  Positive = in-distribution = stylistically similar to impostor set")
+    for i, book in enumerate(book_names):
+        verdict = "ANOMALOUS (OOD)" if torah_dtw_if_labels[i] == -1 else "in-distribution"
+        logger.info("  %-14s  IF score = %+.4f  [%s]",
+                    book, torah_dtw_if_scores[i], verdict)
+    logger.info("=" * 68)
+
+    # ── DTW-based attribution (which impostor's pattern matches Torah best?) ──
+    logger.info("DTW-based attribution (thesis §2.1.4 binary signal vote — "
+                "%d pairs, random baseline=%.3f):", len(pair_list),
+                1.0 / len(profile_names))
+    for book in book_names:
+        votes = book_dtw_votes[book]
+        total_v = max(int(votes.sum()), 1)
+        sorted_idx = np.argsort(votes)[::-1]
+        winner_idx = sorted_idx[0]
+        winner_name = profile_names[winner_idx]
+        winner_share = float(votes[winner_idx]) / total_v
+        vs_rand = winner_share / (1.0 / len(profile_names))
+        top3 = ", ".join(
+            f"{profile_names[i]}={int(votes[i])}"
+            for i in sorted_idx[:3]
+        )
+        logger.info("  %-14s  winner=%-24s (%4.1f%%, %.1f×rand)  top-3: %s",
+                    book, winner_name, 100 * winner_share, vs_rand, top3)
+
+    # ── Save results JSON ────────────────────────────────────────────────
+    import json as _json_dtw
+    _dtw_payload = {
+        "method": "DTW-IF  (thesis Shulman-Anteby §2.1.4-2.1.5)",
+        "n_pairs": len(pair_list),
+        "torah_if_scores": {
+            book: round(float(torah_dtw_if_scores[i]), 5)
+            for i, book in enumerate(book_names)
+        },
+        "torah_if_labels": {
+            book: int(torah_dtw_if_labels[i])
+            for i, book in enumerate(book_names)
+        },
+        "impostor_if_scores": {
+            imp: round(float(imp_dtw_if_scores[i]), 5)
+            for i, imp in enumerate(profile_names)
+        },
+        "torah_dtw_attribution": {
+            book: {
+                "winner": profile_names[book_dtw_votes[book].argmax()],
+                "winner_pairs": int(book_dtw_votes[book].max()),
+                "winner_share": round(
+                    float(book_dtw_votes[book].max())
+                    / max(int(book_dtw_votes[book].sum()), 1), 4
+                ),
+                "all_votes": {
+                    profile_names[i]: int(book_dtw_votes[book][i])
+                    for i in range(len(profile_names))
+                },
+            }
+            for book in book_names
+        },
+    }
+    _dtw_json_path = results / "12_dtw_if_analysis.json"
+    _dtw_json_path.write_text(_json_dtw.dumps(_dtw_payload, indent=2))
+    logger.info("Saved DTW-IF results → %s", _dtw_json_path)
 
     # ══════════════════════════════════════════════════════════════════
     # BOTTOM-LINE VERDICT — per Torah book
