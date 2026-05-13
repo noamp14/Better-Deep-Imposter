@@ -2,115 +2,115 @@
   "method": "DTW-IF  (thesis Shulman-Anteby \u00a72.1.4-2.1.5)",
   "n_pairs": 45,
   "torah_if_scores": {
-    "genesis": -0.094,
-    "exodus": -0.11305,
-    "leviticus": -0.0954,
-    "numbers": -0.10181,
-    "deuteronomy": -0.10652
+    "genesis": 0.05403,
+    "exodus": 0.03686,
+    "leviticus": 0.06034,
+    "numbers": 0.04867,
+    "deuteronomy": 0.03448
   },
   "torah_if_labels": {
-    "genesis": -1,
-    "exodus": -1,
-    "leviticus": -1,
-    "numbers": -1,
-    "deuteronomy": -1
+    "genesis": 1,
+    "exodus": 1,
+    "leviticus": 1,
+    "numbers": 1,
+    "deuteronomy": 1
   },
   "impostor_if_scores": {
-    "ben_sira": -0.03773,
-    "pirkei_avot": 0.00634,
-    "mishnah_bava_batra": 0.05856,
-    "mishnah_shabbat": 0.07539,
-    "mishnah_sanhedrin": 0.04381,
-    "mishnah_bava_kamma": 0.09874,
-    "mishnah_hullin": 0.08678,
-    "tosefta_berakhot": 0.02111,
-    "tosefta_shabbat": 0.00419,
-    "tosefta_bava_batra": 0.08592
+    "isaiah": -0.06219,
+    "jeremiah": 0.00691,
+    "ezekiel": 0.06468,
+    "amos": 0.06876,
+    "psalms": 0.03694,
+    "proverbs": 0.03977,
+    "job": 0.09031,
+    "samuel": 0.0423,
+    "kings": 0.05687,
+    "ben_sira": 0.07373
   },
   "torah_dtw_attribution": {
     "genesis": {
-      "winner": "tosefta_bava_batra",
+      "winner": "samuel",
       "winner_pairs": 9,
       "winner_share": 0.2,
       "all_votes": {
-        "ben_sira": 4,
-        "pirkei_avot": 1,
-        "mishnah_bava_batra": 1,
-        "mishnah_shabbat": 4,
-        "mishnah_sanhedrin": 6,
-        "mishnah_bava_kamma": 4,
-        "mishnah_hullin": 1,
-        "tosefta_berakhot": 8,
-        "tosefta_shabbat": 7,
-        "tosefta_bava_batra": 9
+        "isaiah": 5,
+        "jeremiah": 4,
+        "ezekiel": 4,
+        "amos": 4,
+        "psalms": 1,
+        "proverbs": 3,
+        "job": 7,
+        "samuel": 9,
+        "kings": 8,
+        "ben_sira": 0
       }
     },
     "exodus": {
-      "winner": "tosefta_bava_batra",
+      "winner": "kings",
       "winner_pairs": 9,
       "winner_share": 0.2,
       "all_votes": {
-        "ben_sira": 1,
-        "pirkei_avot": 2,
-        "mishnah_bava_batra": 1,
-        "mishnah_shabbat": 4,
-        "mishnah_sanhedrin": 6,
-        "mishnah_bava_kamma": 4,
-        "mishnah_hullin": 3,
-        "tosefta_berakhot": 7,
-        "tosefta_shabbat": 8,
-        "tosefta_bava_batra": 9
+        "isaiah": 2,
+        "jeremiah": 7,
+        "ezekiel": 6,
+        "amos": 4,
+        "psalms": 1,
+        "proverbs": 3,
+        "job": 5,
+        "samuel": 8,
+        "kings": 9,
+        "ben_sira": 0
       }
     },
     "leviticus": {
-      "winner": "tosefta_berakhot",
+      "winner": "ezekiel",
       "winner_pairs": 9,
       "winner_share": 0.2,
       "all_votes": {
-        "ben_sira": 1,
-        "pirkei_avot": 0,
-        "mishnah_bava_batra": 2,
-        "mishnah_shabbat": 3,
-        "mishnah_sanhedrin": 6,
-        "mishnah_bava_kamma": 4,
-        "mishnah_hullin": 5,
-        "tosefta_berakhot": 9,
-        "tosefta_shabbat": 7,
-        "tosefta_bava_batra": 8
+        "isaiah": 3,
+        "jeremiah": 4,
+        "ezekiel": 9,
+        "amos": 4,
+        "psalms": 1,
+        "proverbs": 5,
+        "job": 4,
+        "samuel": 7,
+        "kings": 8,
+        "ben_sira": 0
       }
     },
     "numbers": {
-      "winner": "tosefta_bava_batra",
+      "winner": "kings",
       "winner_pairs": 9,
       "winner_share": 0.2,
       "all_votes": {
-        "ben_sira": 4,
-        "pirkei_avot": 0,
-        "mishnah_bava_batra": 2,
-        "mishnah_shabbat": 4,
-        "mishnah_sanhedrin": 6,
-        "mishnah_bava_kamma": 3,
-        "mishnah_hullin": 2,
-        "tosefta_berakhot": 8,
-        "tosefta_shabbat": 7,
-        "tosefta_bava_batra": 9
+        "isaiah": 2,
+        "jeremiah": 5,
+        "ezekiel": 7,
+        "amos": 5,
+        "psalms": 1,
+        "proverbs": 3,
+        "job": 5,
+        "samuel": 8,
+        "kings": 9,
+        "ben_sira": 0
       }
     },
     "deuteronomy": {
-      "winner": "tosefta_bava_batra",
+      "winner": "samuel",
       "winner_pairs": 9,
       "winner_share": 0.2,
       "all_votes": {
-        "ben_sira": 3,
-        "pirkei_avot": 1,
-        "mishnah_bava_batra": 1,
-        "mishnah_shabbat": 3,
-        "mishnah_sanhedrin": 6,
-        "mishnah_bava_kamma": 4,
-        "mishnah_hullin": 3,
-        "tosefta_berakhot": 7,
-        "tosefta_shabbat": 8,
-        "tosefta_bava_batra": 9
+        "isaiah": 7,
+        "jeremiah": 6,
+        "ezekiel": 6,
+        "amos": 4,
+        "psalms": 2,
+        "proverbs": 2,
+        "job": 2,
+        "samuel": 9,
+        "kings": 7,
+        "ben_sira": 0
       }
     }
   }

@@ -1,19 +1,19 @@
 {
   "architecture": "per-book BookHeadBank",
   "overall_acc": 1.0,
-  "n_correct": 327,
-  "n_total": 327,
+  "n_correct": 963,
+  "n_total": 963,
   "chance": 0.1,
   "per_author": {
-    "ben_sira": 1.0,
-    "pirkei_avot": 1.0,
-    "mishnah_bava_batra": 1.0,
-    "mishnah_shabbat": 1.0,
-    "mishnah_sanhedrin": 1.0,
-    "mishnah_bava_kamma": 1.0,
-    "mishnah_hullin": 1.0,
-    "tosefta_berakhot": 1.0,
-    "tosefta_shabbat": 1.0,
-    "tosefta_bava_batra": 1.0
+    "isaiah": 1.0,
+    "jeremiah": 1.0,
+    "ezekiel": 1.0,
+    "amos": 1.0,
+    "psalms": 1.0,
+    "proverbs": 1.0,
+    "job": 1.0,
+    "samuel": 1.0,
+    "kings": 1.0,
+    "ben_sira": 1.0
   }
 }
