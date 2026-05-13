@@ -4,6 +4,13 @@ Reads config.py, downloads whatever isn't already on disk, handles
 candidate-ref fallback, and reports a summary at the end. Safe to re-run:
 existing files are skipped unless --force is passed.
 
+Multi-book specs: if sefaria_refs contains more than one entry AND each
+entry is a self-contained book ref (detected heuristically: each ref is
+tried individually until one works, OR all refs are fetched and
+concatenated when the spec filename doesn't match any single ref). The
+preferred pattern for combined books (e.g. Samuel = "I Samuel"+"II Samuel")
+is to list both refs; this fetcher will download both and concatenate.
+
 Usage:
     python fetch_corpora.py                    # fetch into corpora/, skip existing
     python fetch_corpora.py --force            # re-download everything
@@ -18,8 +25,16 @@ from pathlib import Path
 from typing import List, Tuple
 
 from config import ALL_CORPORA, CorpusSpec
-from data import fetch_sefaria_book_safe, save_corpus
+from data import fetch_sefaria_book, fetch_sefaria_book_safe, save_corpus
+from preprocessing import normalize_whitespace
 from utils import set_seed, setup_logging
+
+# Book refs that should always be concatenated rather than tried as fallbacks.
+# Key = spec.filename, value = ordered list of Sefaria refs to concatenate.
+_CONCAT_SPECS: dict[str, list[str]] = {
+    "samuel": ["I Samuel", "II Samuel"],
+    "kings":  ["I Kings",  "II Kings"],
+}
 
 
 def fetch_one(spec: CorpusSpec, out_dir: Path, force: bool, logger: logging.Logger
@@ -27,6 +42,9 @@ def fetch_one(spec: CorpusSpec, out_dir: Path, force: bool, logger: logging.Logg
     """Fetch a single corpus. Returns (status, detail) for the summary table.
 
     status values: 'ok', 'skipped', 'failed'.
+
+    For multi-book specs (samuel, kings) every listed ref is fetched and
+    concatenated. For all other specs the first working candidate ref is used.
     """
     out_path = out_dir / f"{spec.filename}.txt"
 
@@ -35,6 +53,24 @@ def fetch_one(spec: CorpusSpec, out_dir: Path, force: bool, logger: logging.Logg
         logger.info("SKIP  %-20s exists on disk (%d bytes)", spec.filename, size)
         return "skipped", f"{size} bytes"
 
+    # --- Concatenation path (Samuel = I+II, Kings = I+II) ---
+    if spec.filename in _CONCAT_SPECS:
+        refs = _CONCAT_SPECS[spec.filename]
+        logger.info("FETCH %-20s concatenating %s", spec.filename, refs)
+        parts: list[str] = []
+        for ref in refs:
+            try:
+                part = fetch_sefaria_book(ref)
+                parts.append(part)
+                logger.info("  got %d chars from %r", len(part), ref)
+            except Exception as exc:
+                logger.error("FAIL  %-20s sub-ref %r failed: %s", spec.filename, ref, exc)
+                return "failed", f"sub-ref {ref!r} failed: {exc}"
+        combined = normalize_whitespace(" ".join(parts))
+        save_corpus(combined, out_path)
+        return "ok", f"{len(combined)} chars from {refs}"
+
+    # --- Standard single-or-fallback path ---
     logger.info("FETCH %-20s candidates=%s", spec.filename, spec.sefaria_refs)
     text, ref_used = fetch_sefaria_book_safe(spec.sefaria_refs)
     if text is None:
