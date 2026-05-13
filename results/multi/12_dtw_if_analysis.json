@@ -1,0 +1,117 @@
+{
+  "method": "DTW-IF  (thesis Shulman-Anteby \u00a72.1.4-2.1.5)",
+  "n_pairs": 45,
+  "torah_if_scores": {
+    "genesis": -0.094,
+    "exodus": -0.11305,
+    "leviticus": -0.0954,
+    "numbers": -0.10181,
+    "deuteronomy": -0.10652
+  },
+  "torah_if_labels": {
+    "genesis": -1,
+    "exodus": -1,
+    "leviticus": -1,
+    "numbers": -1,
+    "deuteronomy": -1
+  },
+  "impostor_if_scores": {
+    "ben_sira": -0.03773,
+    "pirkei_avot": 0.00634,
+    "mishnah_bava_batra": 0.05856,
+    "mishnah_shabbat": 0.07539,
+    "mishnah_sanhedrin": 0.04381,
+    "mishnah_bava_kamma": 0.09874,
+    "mishnah_hullin": 0.08678,
+    "tosefta_berakhot": 0.02111,
+    "tosefta_shabbat": 0.00419,
+    "tosefta_bava_batra": 0.08592
+  },
+  "torah_dtw_attribution": {
+    "genesis": {
+      "winner": "tosefta_bava_batra",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "ben_sira": 4,
+        "pirkei_avot": 1,
+        "mishnah_bava_batra": 1,
+        "mishnah_shabbat": 4,
+        "mishnah_sanhedrin": 6,
+        "mishnah_bava_kamma": 4,
+        "mishnah_hullin": 1,
+        "tosefta_berakhot": 8,
+        "tosefta_shabbat": 7,
+        "tosefta_bava_batra": 9
+      }
+    },
+    "exodus": {
+      "winner": "tosefta_bava_batra",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "ben_sira": 1,
+        "pirkei_avot": 2,
+        "mishnah_bava_batra": 1,
+        "mishnah_shabbat": 4,
+        "mishnah_sanhedrin": 6,
+        "mishnah_bava_kamma": 4,
+        "mishnah_hullin": 3,
+        "tosefta_berakhot": 7,
+        "tosefta_shabbat": 8,
+        "tosefta_bava_batra": 9
+      }
+    },
+    "leviticus": {
+      "winner": "tosefta_berakhot",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "ben_sira": 1,
+        "pirkei_avot": 0,
+        "mishnah_bava_batra": 2,
+        "mishnah_shabbat": 3,
+        "mishnah_sanhedrin": 6,
+        "mishnah_bava_kamma": 4,
+        "mishnah_hullin": 5,
+        "tosefta_berakhot": 9,
+        "tosefta_shabbat": 7,
+        "tosefta_bava_batra": 8
+      }
+    },
+    "numbers": {
+      "winner": "tosefta_bava_batra",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "ben_sira": 4,
+        "pirkei_avot": 0,
+        "mishnah_bava_batra": 2,
+        "mishnah_shabbat": 4,
+        "mishnah_sanhedrin": 6,
+        "mishnah_bava_kamma": 3,
+        "mishnah_hullin": 2,
+        "tosefta_berakhot": 8,
+        "tosefta_shabbat": 7,
+        "tosefta_bava_batra": 9
+      }
+    },
+    "deuteronomy": {
+      "winner": "tosefta_bava_batra",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "ben_sira": 3,
+        "pirkei_avot": 1,
+        "mishnah_bava_batra": 1,
+        "mishnah_shabbat": 3,
+        "mishnah_sanhedrin": 6,
+        "mishnah_bava_kamma": 4,
+        "mishnah_hullin": 3,
+        "tosefta_berakhot": 7,
+        "tosefta_shabbat": 8,
+        "tosefta_bava_batra": 9
+      }
+    }
+  }
+}
