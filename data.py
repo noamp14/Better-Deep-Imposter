@@ -49,21 +49,24 @@ def _fetch_chapter_raw(ref: str, timeout: int) -> str:
     Retries up to 3 times with exponential backoff on 429/503/403 (rate limit).
     """
     url = f"{SEFARIA_BASE}/{ref}?context=0"
-    # Waits: 5s, 15s, 45s, 90s, 180s — handles Sefaria rate-limit windows
-    # that can persist for 2-3 min when the main pipeline and control test
-    # run back-to-back in the same Colab session.
-    _waits = [5, 15, 45, 90, 180]
+    # Retry waits for 429/503 (transient rate-limit): 5s, 15s, 45s.
+    # 403 = IP blocked by Sefaria — retrying is pointless; fail immediately.
+    _waits = [5, 15, 45]
     for attempt in range(len(_waits) + 1):
         resp = requests.get(url, timeout=timeout)
         if resp.status_code == 404:
             return ""
-        if resp.status_code in (403, 429, 503) and attempt < len(_waits):
+        if resp.status_code == 403:
+            # Hard block from Sefaria (common on Colab IPs) — stop immediately.
+            logger.warning("HTTP 403 for %s — IP blocked, stopping walk", ref)
+            return ""
+        if resp.status_code in (429, 503) and attempt < len(_waits):
             wait = _waits[attempt]
             logger.warning("HTTP %d for %s — retrying in %ds (attempt %d/%d)",
                            resp.status_code, ref, wait, attempt + 1, len(_waits))
             time.sleep(wait)
             continue
-        if resp.status_code in (403, 429, 503):
+        if resp.status_code in (429, 503):
             logger.warning("HTTP %d for %s — stopping walk", resp.status_code, ref)
             return ""
         resp.raise_for_status()
