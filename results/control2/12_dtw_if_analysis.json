@@ -1,0 +1,111 @@
+{
+  "method": "DTW-IF  (thesis Shulman-Anteby \u00a72.1.4-2.1.5)",
+  "n_pairs": 36,
+  "torah_if_scores": {
+    "genesis": 0.07203,
+    "exodus": 0.05776,
+    "leviticus": 0.09293,
+    "numbers": 0.06327,
+    "deuteronomy": 0.05775
+  },
+  "torah_if_labels": {
+    "genesis": 1,
+    "exodus": 1,
+    "leviticus": 1,
+    "numbers": 1,
+    "deuteronomy": 1
+  },
+  "impostor_if_scores": {
+    "psalms": 0.05234,
+    "job": 0.08034,
+    "ben_sira": 0.06769,
+    "bialik": 0.08378,
+    "brenner": 0.08997,
+    "tchernichovsky": 0.04846,
+    "ahad_haam": 0.09585,
+    "berdichevsky": 0.11693,
+    "wikipedia_he": -0.19384
+  },
+  "torah_dtw_attribution": {
+    "genesis": {
+      "winner": "job",
+      "winner_pairs": 8,
+      "winner_share": 0.2222,
+      "all_votes": {
+        "psalms": 5,
+        "job": 8,
+        "ben_sira": 3,
+        "bialik": 6,
+        "brenner": 2,
+        "tchernichovsky": 6,
+        "ahad_haam": 2,
+        "berdichevsky": 4,
+        "wikipedia_he": 0
+      }
+    },
+    "exodus": {
+      "winner": "psalms",
+      "winner_pairs": 8,
+      "winner_share": 0.2222,
+      "all_votes": {
+        "psalms": 8,
+        "job": 7,
+        "ben_sira": 0,
+        "bialik": 5,
+        "brenner": 2,
+        "tchernichovsky": 6,
+        "ahad_haam": 3,
+        "berdichevsky": 4,
+        "wikipedia_he": 1
+      }
+    },
+    "leviticus": {
+      "winner": "psalms",
+      "winner_pairs": 8,
+      "winner_share": 0.2222,
+      "all_votes": {
+        "psalms": 8,
+        "job": 7,
+        "ben_sira": 4,
+        "bialik": 5,
+        "brenner": 3,
+        "tchernichovsky": 5,
+        "ahad_haam": 1,
+        "berdichevsky": 3,
+        "wikipedia_he": 0
+      }
+    },
+    "numbers": {
+      "winner": "psalms",
+      "winner_pairs": 8,
+      "winner_share": 0.2222,
+      "all_votes": {
+        "psalms": 8,
+        "job": 7,
+        "ben_sira": 3,
+        "bialik": 5,
+        "brenner": 2,
+        "tchernichovsky": 5,
+        "ahad_haam": 2,
+        "berdichevsky": 4,
+        "wikipedia_he": 0
+      }
+    },
+    "deuteronomy": {
+      "winner": "psalms",
+      "winner_pairs": 8,
+      "winner_share": 0.2222,
+      "all_votes": {
+        "psalms": 8,
+        "job": 7,
+        "ben_sira": 0,
+        "bialik": 3,
+        "brenner": 2,
+        "tchernichovsky": 6,
+        "ahad_haam": 3,
+        "berdichevsky": 3,
+        "wikipedia_he": 4
+      }
+    }
+  }
+}

@@ -1,0 +1,376 @@
+{
+  "note": "era_decontaminated=True + pair_tournament=True + abs_ood_gate=True: per-batch row-mean subtracted (removes Biblical/Mishnaic era gap), C(n,2) margin-of-victory tournament (margin=0.00020), pre-tournament abs-OOD gate: MAD-strong threshold (median=4.95290 + 3.0\u00d7MAD=0.19729 = 5.54476). OOD classified if: (1) min-JSD > abs_ood_threshold  OR  (2) winner wins < 5/8 decisive matchups.",
+  "random_baseline_pct": 11.11,
+  "strong_threshold_pct": 22.22,
+  "moderate_threshold_pct": 16.67,
+  "tournament_majority_votes": 5,
+  "n_matchups_per_impostor": 8,
+  "tournament_margin": 0.0002,
+  "ood_method": "MAD-strong (median + 3.0\u00d7MAD)",
+  "inter_impostor_jsd_median": 4.952898,
+  "inter_impostor_jsd_mad": 0.197288,
+  "abs_ood_threshold": 5.544762,
+  "per_book": [
+    {
+      "book": "genesis",
+      "confidence": "STRONG",
+      "primary_influence": "psalms",
+      "verdict": "STRONG stylometric influence: psalms  (64.2% of batches, 5.8\u00d7 random)",
+      "n_batches_total": 534,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 534,
+      "random_baseline_pct": 11.11,
+      "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 5,
+      "per_impostor": {
+        "psalms": {
+          "vote_share_pct": 64.23,
+          "vs_random": 5.78,
+          "n_batches_won": 343
+        },
+        "job": {
+          "vote_share_pct": 35.77,
+          "vs_random": 3.22,
+          "n_batches_won": 191
+        },
+        "ben_sira": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "bialik": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "brenner": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "tchernichovsky": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ahad_haam": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "berdichevsky": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "wikipedia_he": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        }
+      }
+    },
+    {
+      "book": "exodus",
+      "confidence": "STRONG",
+      "primary_influence": "psalms",
+      "verdict": "STRONG stylometric influence: psalms  (56.8% of batches, 5.1\u00d7 random)",
+      "n_batches_total": 544,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 544,
+      "random_baseline_pct": 11.11,
+      "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 5,
+      "per_impostor": {
+        "psalms": {
+          "vote_share_pct": 56.8,
+          "vs_random": 5.11,
+          "n_batches_won": 309
+        },
+        "job": {
+          "vote_share_pct": 43.2,
+          "vs_random": 3.89,
+          "n_batches_won": 235
+        },
+        "ben_sira": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "bialik": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "brenner": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "tchernichovsky": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ahad_haam": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "berdichevsky": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "wikipedia_he": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        }
+      }
+    },
+    {
+      "book": "leviticus",
+      "confidence": "STRONG",
+      "primary_influence": "psalms",
+      "verdict": "STRONG stylometric influence: psalms  (59.6% of batches, 5.4\u00d7 random)",
+      "n_batches_total": 327,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 327,
+      "random_baseline_pct": 11.11,
+      "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 5,
+      "per_impostor": {
+        "psalms": {
+          "vote_share_pct": 59.63,
+          "vs_random": 5.37,
+          "n_batches_won": 195
+        },
+        "job": {
+          "vote_share_pct": 40.37,
+          "vs_random": 3.63,
+          "n_batches_won": 132
+        },
+        "ben_sira": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "bialik": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "brenner": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "tchernichovsky": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ahad_haam": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "berdichevsky": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "wikipedia_he": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        }
+      }
+    },
+    {
+      "book": "numbers",
+      "confidence": "STRONG",
+      "primary_influence": "psalms",
+      "verdict": "STRONG stylometric influence: psalms  (57.0% of batches, 5.1\u00d7 random)",
+      "n_batches_total": 470,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 470,
+      "random_baseline_pct": 11.11,
+      "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 5,
+      "per_impostor": {
+        "psalms": {
+          "vote_share_pct": 57.02,
+          "vs_random": 5.13,
+          "n_batches_won": 268
+        },
+        "job": {
+          "vote_share_pct": 42.98,
+          "vs_random": 3.87,
+          "n_batches_won": 202
+        },
+        "ben_sira": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "bialik": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "brenner": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "tchernichovsky": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ahad_haam": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "berdichevsky": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "wikipedia_he": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        }
+      }
+    },
+    {
+      "book": "deuteronomy",
+      "confidence": "STRONG",
+      "primary_influence": "psalms",
+      "verdict": "STRONG stylometric influence: psalms  (57.7% of batches, 5.2\u00d7 random)",
+      "n_batches_total": 542,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 542,
+      "random_baseline_pct": 11.11,
+      "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 5,
+      "per_impostor": {
+        "psalms": {
+          "vote_share_pct": 57.75,
+          "vs_random": 5.2,
+          "n_batches_won": 313
+        },
+        "job": {
+          "vote_share_pct": 42.25,
+          "vs_random": 3.8,
+          "n_batches_won": 229
+        },
+        "ben_sira": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "bialik": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "brenner": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "tchernichovsky": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ahad_haam": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "berdichevsky": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "wikipedia_he": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        }
+      }
+    }
+  ],
+  "torah_overall": {
+    "confidence": "STRONG",
+    "primary_influence": "psalms",
+    "verdict": "STRONG stylometric influence: psalms  (59.1% of batches, 5.3\u00d7 random)",
+    "n_batches_total": 2417,
+    "n_batches_ood_abs": 0,
+    "n_batches_ood_vote": 0,
+    "n_batches_ood_total": 0,
+    "n_batches_attributed": 2417,
+    "era_decontaminated": true,
+    "pair_tournament": true,
+    "abs_ood_gate": true,
+    "per_impostor": {
+      "psalms": {
+        "vote_share_pct": 59.08,
+        "vs_random": 5.32,
+        "n_batches_won": 1428
+      },
+      "job": {
+        "vote_share_pct": 40.92,
+        "vs_random": 3.68,
+        "n_batches_won": 989
+      },
+      "ben_sira": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "bialik": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "brenner": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "tchernichovsky": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "ahad_haam": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "berdichevsky": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "wikipedia_he": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      }
+    }
+  },
+  "held_out_accuracy": 1.0
+}
