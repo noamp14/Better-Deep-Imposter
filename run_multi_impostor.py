@@ -1640,6 +1640,42 @@ def main():
     plot_multi_pca(profiles, pca, results / "04_multi_pca.png")
     logger.info("Saved %s", results / "04_multi_pca.png")
 
+    # ── t-SNE visualization (CT3 only — tests cluster separability beyond PCA) ──
+    if args.config == "config_control3":
+        try:
+            from sklearn.manifold import TSNE
+            import matplotlib.pyplot as _plt
+            _tsne = TSNE(n_components=2, perplexity=min(30, len(all_mus) - 1),
+                         random_state=42, n_iter=1000)
+            _tsne_coords = _tsne.fit_transform(all_mus)
+            # Build per-profile colour map
+            _cmap = plt.cm.get_cmap("tab10", len(profiles))
+            _fig, _ax = plt.subplots(figsize=(10, 8))
+            _offset = 0
+            for _pi, _prof in enumerate(profiles):
+                _n = len(_prof.chunk_mus)
+                _xy = _tsne_coords[_offset: _offset + _n]
+                _offset += _n
+                _col = _cmap(_pi)
+                _ax.scatter(_xy[:, 0], _xy[:, 1], s=12, alpha=0.45,
+                            color=_col, label=_prof.name)
+                # centroid star
+                _cx, _cy = _xy.mean(0)
+                _ax.scatter(_cx, _cy, marker="*", s=300, color=_col,
+                            edgecolors="black", linewidths=0.6, zorder=5)
+            _ax.legend(fontsize=9, ncol=2)
+            _ax.set_title("Impostor chunk embeddings — t-SNE (perplexity=30)\n"
+                          "Each dot = one chunk; ★ = profile centroid", fontsize=11)
+            _ax.set_xlabel("t-SNE axis 1")
+            _ax.set_ylabel("t-SNE axis 2")
+            _fig.tight_layout()
+            _tsne_path = results / "04b_tsne.png"
+            _fig.savefig(_tsne_path, dpi=150)
+            plt.close(_fig)
+            logger.info("Saved %s", _tsne_path)
+        except Exception as _exc:
+            logger.warning("t-SNE plot failed: %s", _exc)
+
     # ── Build n_prof-dimensional JSD feature vectors for Isolation Forest ──
     # Rather than fitting the IF on raw 768-D mu-vectors (sparse, hard to
     # separate), we use the n_prof-D JSD distance vector for each impostor
