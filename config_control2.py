@@ -8,9 +8,10 @@ distinguishes Biblical Hebrew from later/modern Hebrew registers.
 The impostor set deliberately mixes:
   - 3 ancient Biblical Hebrew texts   (should be IN-distribution with Torah)
   - 1 bridge text (~180 BCE)          (should be borderline)
-  - 1 Rabbinic Hebrew text (~200 CE)  (should be mild OOD)
   - 5 modern Hebrew revival texts     (~1890–1943, clear OOD; all public domain)
   - 1 contemporary Hebrew             (2000s+, strong OOD; Hebrew Wikipedia)
+
+Note: Mishnah Berakhot removed — Sefaria returns 403 (IP block) on Colab IPs.
 
 All Ben-Yehuda authors confirmed in public domain (70yr rule, Israel).
 Directory IDs verified from pseudocatalogue.csv:
@@ -91,12 +92,6 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
                genre="wisdom", source="sefaria",
                sefaria_refs=["Ben Sira"],
                notes="Bridge text; transitional BH→MH; Cairo Genizah fragments"),
-
-    # ── RABBINIC HEBREW (~200 CE) ──
-    CorpusSpec("mishnah_berakhot", role="impostor", era="~200 CE",
-               genre="legal halakhah", source="sefaria",
-               sefaria_refs=["Mishnah Berakhot"],
-               notes="First tractate of Mishnah; clear MH syntax break from BH"),
 
     # ── HEBREW REVIVAL / EARLY MODERN (~1880–1950) ──
     # All authors below died before 1955 → public domain in Israel (70 years)
