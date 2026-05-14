@@ -9,8 +9,12 @@ The impostor set deliberately mixes:
   - 3 ancient Biblical Hebrew texts   (should be IN-distribution with Torah)
   - 1 bridge text (~180 BCE)          (should be borderline)
   - 1 Rabbinic Hebrew text (~200 CE)  (should be mild OOD)
-  - 4 modern Hebrew revival texts     (~1900–1940s, clear OOD)
-  - 2 contemporary/modern Hebrew      (2000s+, strong OOD)
+  - 5 modern Hebrew revival texts     (~1890–1943, clear OOD; all public domain)
+  - 1 contemporary Hebrew             (2000s+, strong OOD; Hebrew Wikipedia)
+
+All Ben-Yehuda authors confirmed in public domain (70yr rule, Israel).
+Directory IDs verified from pseudocatalogue.csv:
+  p89=Bialik, p66=Brenner, p57=Tchernichovsky, p23=Ahad Ha'am, p164=Berdichevsky
 
 EXPECTED RESULTS
 ----------------
@@ -94,31 +98,32 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
                sefaria_refs=["Mishnah Berakhot"],
                notes="First tractate of Mishnah; clear MH syntax break from BH"),
 
-    # ── HEBREW REVIVAL / EARLY MODERN (~1890–1950) ──
-    CorpusSpec("bialik",    role="impostor", era="~1890–1934",
+    # ── HEBREW REVIVAL / EARLY MODERN (~1880–1950) ──
+    # All authors below died before 1955 → public domain in Israel (70 years)
+    # Ben-Yehuda numeric IDs confirmed from pseudocatalogue.csv
+    CorpusSpec("bialik",         role="impostor", era="~1890–1934",
                genre="modern poetry", source="benyehuda",
-               benyehuda_dir="bialik_hayim_nahman",
-               notes="H.N. Bialik — national Hebrew poet; revival register"),
-    CorpusSpec("agnon",     role="impostor", era="~1910–1966",
-               genre="modern narrative prose", source="benyehuda",
-               benyehuda_dir="agnon_shmuel_yosef",
-               notes="S.Y. Agnon — Nobel laureate; modern narrative Hebrew"),
-    CorpusSpec("brenner",   role="impostor", era="~1900–1921",
+               benyehuda_dir="p89",
+               notes="H.N. Bialik (d.1934) — national Hebrew poet; revival register"),
+    CorpusSpec("brenner",        role="impostor", era="~1900–1921",
                genre="modern realist prose", source="benyehuda",
-               benyehuda_dir="brenner_yosef_hayim",
-               notes="Y.H. Brenner — modern realist; stark prose; clear MH"),
-    CorpusSpec("alterman",  role="impostor", era="~1934–1970",
+               benyehuda_dir="p66",
+               notes="Y.H. Brenner (d.1921) — modern realist; stark prose; clear MH"),
+    CorpusSpec("tchernichovsky", role="impostor", era="~1899–1943",
                genre="modern poetry", source="benyehuda",
-               benyehuda_dir="alterman_natan",
-               notes="Nathan Alterman — urban modernist poetry; colloquial MH"),
+               benyehuda_dir="p57",
+               notes="S. Tchernichovsky (d.1943) — neo-pagan poetry; vivid modern Hebrew"),
+    CorpusSpec("ahad_haam",      role="impostor", era="~1889–1927",
+               genre="modern essays", source="benyehuda",
+               benyehuda_dir="p23",
+               notes="Ahad Ha'am (d.1927) — cultural Zionist essays; polished modern Hebrew prose"),
 
-    # ── CONTEMPORARY HEBREW (2000s+) ──
-    CorpusSpec("amichai",   role="impostor", era="~1948–2000",
-               genre="contemporary poetry", source="benyehuda",
-               benyehuda_dir="amichai_yehuda",
-               notes="Yehuda Amichai — colloquial, everyday modern Hebrew; "
-                     "most striking contrast to biblical poetry register"),
-    CorpusSpec("wikipedia_he", role="impostor", era="2000s+",
+    # ── MODERN / CONTEMPORARY HEBREW (2000s+) ──
+    CorpusSpec("berdichevsky",   role="impostor", era="~1890–1921",
+               genre="modern fiction/prose", source="benyehuda",
+               benyehuda_dir="p164",
+               notes="M.Y. Berdichevsky (d.1921) — modern fiction; nietzschean Hebrew prose"),
+    CorpusSpec("wikipedia_he",   role="impostor", era="2000s+",
                genre="encyclopedic prose", source="wikipedia_he",
                notes="Hebrew Wikipedia science/technology articles; "
                      "contemporary standard Israeli Hebrew; clear 21st-century register"),
