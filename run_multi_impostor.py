@@ -463,8 +463,9 @@ def chunks_for_corpus(
     text = clean_hebrew(load_corpus(f"corpora/{corpus_name}.txt"))
     if max_chars and len(text) > max_chars:
         text = text[:max_chars]
-        logger.info("%-20s truncated to %d chars for equal-scale profiling",
-                    corpus_name, max_chars)
+        logging.getLogger("deep_impostor").info(
+            "%-20s truncated to %d chars for equal-scale profiling",
+            corpus_name, max_chars)
     tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
     return chunk_tokens(tokens, chunk_size)
 
