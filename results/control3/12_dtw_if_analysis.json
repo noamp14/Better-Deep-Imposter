@@ -1,0 +1,117 @@
+{
+  "method": "DTW-IF  (thesis Shulman-Anteby \u00a72.1.4-2.1.5)",
+  "n_pairs": 45,
+  "torah_if_scores": {
+    "genesis": 0.03492,
+    "exodus": 0.02462,
+    "leviticus": 0.04445,
+    "numbers": 0.02069,
+    "deuteronomy": 0.04365
+  },
+  "torah_if_labels": {
+    "genesis": 1,
+    "exodus": 1,
+    "leviticus": 1,
+    "numbers": 1,
+    "deuteronomy": 1
+  },
+  "impostor_if_scores": {
+    "psalms": 0.04357,
+    "job": 0.07011,
+    "proverbs": 0.09137,
+    "isaiah": -0.03145,
+    "jeremiah": 0.0316,
+    "ezekiel": 0.05445,
+    "samuel": 0.04028,
+    "joshua": 0.08344,
+    "kings": 0.07547,
+    "chronicles": 0.00349
+  },
+  "torah_dtw_attribution": {
+    "genesis": {
+      "winner": "joshua",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "psalms": 0,
+        "job": 3,
+        "proverbs": 1,
+        "isaiah": 6,
+        "jeremiah": 5,
+        "ezekiel": 4,
+        "samuel": 6,
+        "joshua": 9,
+        "kings": 8,
+        "chronicles": 3
+      }
+    },
+    "exodus": {
+      "winner": "joshua",
+      "winner_pairs": 8,
+      "winner_share": 0.1778,
+      "all_votes": {
+        "psalms": 0,
+        "job": 2,
+        "proverbs": 1,
+        "isaiah": 5,
+        "jeremiah": 5,
+        "ezekiel": 4,
+        "samuel": 5,
+        "joshua": 8,
+        "kings": 7,
+        "chronicles": 8
+      }
+    },
+    "leviticus": {
+      "winner": "joshua",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "psalms": 0,
+        "job": 1,
+        "proverbs": 2,
+        "isaiah": 5,
+        "jeremiah": 6,
+        "ezekiel": 7,
+        "samuel": 3,
+        "joshua": 9,
+        "kings": 8,
+        "chronicles": 4
+      }
+    },
+    "numbers": {
+      "winner": "joshua",
+      "winner_pairs": 8,
+      "winner_share": 0.1778,
+      "all_votes": {
+        "psalms": 0,
+        "job": 2,
+        "proverbs": 1,
+        "isaiah": 5,
+        "jeremiah": 7,
+        "ezekiel": 4,
+        "samuel": 5,
+        "joshua": 8,
+        "kings": 6,
+        "chronicles": 7
+      }
+    },
+    "deuteronomy": {
+      "winner": "jeremiah",
+      "winner_pairs": 8,
+      "winner_share": 0.1778,
+      "all_votes": {
+        "psalms": 1,
+        "job": 0,
+        "proverbs": 2,
+        "isaiah": 7,
+        "jeremiah": 8,
+        "ezekiel": 4,
+        "samuel": 6,
+        "joshua": 7,
+        "kings": 4,
+        "chronicles": 6
+      }
+    }
+  }
+}
