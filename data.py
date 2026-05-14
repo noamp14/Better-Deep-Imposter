@@ -227,6 +227,168 @@ def fetch_sefaria(ref: str, timeout: int = DEFAULT_TIMEOUT) -> str:
     return cleaned
 
 
+def fetch_benyehuda_author(author_dir: str, min_chars_per_file: int = 200,
+                           delay: float = 0.3) -> str:
+    """Fetch all texts for one author from the Project Ben-Yehuda GitHub dump.
+
+    Parameters
+    ----------
+    author_dir :
+        Directory name inside the ``txt/`` folder of the public_domain_dump
+        repo, e.g. ``"bialik_hayim_nahman"``.  The fetcher lists the directory
+        via the GitHub Contents API and downloads every ``.txt`` file found.
+    min_chars_per_file :
+        Skip files shorter than this (stubs / table-of-contents entries).
+    delay :
+        Seconds to sleep between file downloads (rate-limit etiquette).
+
+    Returns
+    -------
+    str
+        Whitespace-normalised, devocalised concatenation of all texts.
+
+    Raises
+    ------
+    RuntimeError
+        If the directory is not found or contains no usable text files.
+    """
+    import re as _re
+
+    API_BASE = ("https://api.github.com/repos/"
+                "projectbenyehuda/public_domain_dump/contents/txt")
+    RAW_BASE = ("https://raw.githubusercontent.com/"
+                "projectbenyehuda/public_domain_dump/master/txt")
+
+    headers = {"Accept": "application/vnd.github.v3+json"}
+    url = f"{API_BASE}/{author_dir}"
+    logger.info("Ben-Yehuda: listing %s", url)
+    resp = requests.get(url, headers=headers, timeout=30)
+    if resp.status_code == 404:
+        raise RuntimeError(f"Ben-Yehuda: author dir not found: {author_dir!r}")
+    resp.raise_for_status()
+
+    entries = resp.json()
+    txt_files = [e for e in entries if e["name"].endswith(".txt")]
+    if not txt_files:
+        raise RuntimeError(f"Ben-Yehuda: no .txt files in {author_dir!r}")
+
+    texts: list[str] = []
+    for entry in txt_files:
+        raw_url = f"{RAW_BASE}/{author_dir}/{entry['name']}"
+        try:
+            r = requests.get(raw_url, timeout=30)
+            r.raise_for_status()
+            content = r.text.strip()
+            # Strip any residual HTML tags
+            content = _re.sub(r"<[^>]+>", "", content)
+            if len(content) >= min_chars_per_file:
+                texts.append(content)
+                logger.debug("  got %d chars from %s", len(content), entry["name"])
+        except Exception as exc:
+            logger.warning("  skip %s: %s", entry["name"], exc)
+        if delay:
+            time.sleep(delay)
+
+    if not texts:
+        raise RuntimeError(
+            f"Ben-Yehuda: all files in {author_dir!r} were too short or failed"
+        )
+
+    combined = normalize_whitespace(clean_hebrew(" ".join(texts)))
+    logger.info(
+        "Ben-Yehuda %s: %d files → %d chars after cleaning",
+        author_dir, len(texts), len(combined),
+    )
+    return combined
+
+
+def fetch_wikipedia_hebrew(categories: list[str] | None = None,
+                           n_articles: int = 200,
+                           delay: float = 0.15) -> str:
+    """Fetch Hebrew Wikipedia articles from given categories.
+
+    Collects article titles from each category via the MediaWiki API, then
+    fetches plain-text extracts and concatenates them into one corpus.
+
+    Parameters
+    ----------
+    categories :
+        Hebrew category names (without the ``קטגוריה:`` prefix).
+        Defaults to a science/technology mix for clearly modern vocabulary.
+    n_articles :
+        Approximate total number of articles to fetch across all categories.
+    delay :
+        Seconds between API calls.
+
+    Returns
+    -------
+    str
+        Cleaned, whitespace-normalised Hebrew text ready for tokenisation.
+    """
+    if categories is None:
+        categories = [
+            "מדע", "טכנולוגיה", "ביולוגיה", "פיזיקה",
+            "כימיה", "מדעי_המחשב", "רפואה",
+        ]
+
+    API = "https://he.wikipedia.org/w/api.php"
+    per_cat = max(1, n_articles // len(categories))
+
+    # ── Collect article titles ──────────────────────────────────────────
+    titles: set[str] = set()
+    for cat in categories:
+        params = {
+            "action": "query",
+            "list": "categorymembers",
+            "cmtitle": f"קטגוריה:{cat}",
+            "cmlimit": str(per_cat),
+            "cmtype": "page",
+            "format": "json",
+        }
+        try:
+            r = requests.get(API, params=params, timeout=30)
+            r.raise_for_status()
+            for member in r.json().get("query", {}).get("categorymembers", []):
+                titles.add(member["title"])
+        except Exception as exc:
+            logger.warning("Wikipedia: category %r failed: %s", cat, exc)
+        time.sleep(delay)
+
+    logger.info("Wikipedia: %d article titles collected", len(titles))
+
+    # ── Fetch plain-text extracts ───────────────────────────────────────
+    texts: list[str] = []
+    for title in list(titles)[:n_articles]:
+        params = {
+            "action": "query",
+            "prop": "extracts",
+            "explaintext": True,
+            "titles": title,
+            "format": "json",
+        }
+        try:
+            r = requests.get(API, params=params, timeout=30)
+            r.raise_for_status()
+            pages = r.json().get("query", {}).get("pages", {})
+            for page in pages.values():
+                extract = page.get("extract", "").strip()
+                if len(extract) >= 300:
+                    texts.append(extract)
+        except Exception as exc:
+            logger.warning("Wikipedia: article %r failed: %s", title, exc)
+        time.sleep(delay)
+
+    if not texts:
+        raise RuntimeError("Wikipedia Hebrew: no articles fetched")
+
+    combined = normalize_whitespace(clean_hebrew(" ".join(texts)))
+    logger.info(
+        "Wikipedia Hebrew: %d articles → %d chars after cleaning",
+        len(texts), len(combined),
+    )
+    return combined
+
+
 def save_corpus(text: str, path: Union[str, Path]) -> Path:
     """Persist a cleaned Hebrew corpus to disk as UTF-8."""
     path = Path(path)
