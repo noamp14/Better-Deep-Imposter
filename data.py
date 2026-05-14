@@ -336,6 +336,11 @@ def fetch_wikipedia_hebrew(categories: list[str] | None = None,
 
     API = "https://he.wikipedia.org/w/api.php"
     per_cat = max(1, n_articles // len(categories))
+    # Wikipedia requires a descriptive User-Agent; anonymous requests get 403
+    headers = {
+        "User-Agent": "DeepImpostor/1.0 (Biblical Hebrew authorship study; "
+                      "contact: shulman.jacob07@gmail.com)"
+    }
 
     # ── Collect article titles ──────────────────────────────────────────
     titles: set[str] = set()
@@ -349,7 +354,7 @@ def fetch_wikipedia_hebrew(categories: list[str] | None = None,
             "format": "json",
         }
         try:
-            r = requests.get(API, params=params, timeout=30)
+            r = requests.get(API, params=params, headers=headers, timeout=30)
             r.raise_for_status()
             for member in r.json().get("query", {}).get("categorymembers", []):
                 titles.add(member["title"])
@@ -370,7 +375,7 @@ def fetch_wikipedia_hebrew(categories: list[str] | None = None,
             "format": "json",
         }
         try:
-            r = requests.get(API, params=params, timeout=30)
+            r = requests.get(API, params=params, headers=headers, timeout=30)
             r.raise_for_status()
             pages = r.json().get("query", {}).get("pages", {})
             for page in pages.values():
