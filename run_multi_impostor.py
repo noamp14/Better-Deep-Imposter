@@ -444,7 +444,8 @@ def plot_pair_torah(
 # Pipeline helpers
 # =========================
 def chunks_for_corpus(
-    corpus_name: str, tokenizer, chunk_size: int
+    corpus_name: str, tokenizer, chunk_size: int,
+    max_chars: int | None = None,
 ) -> List[List[int]]:
     """Tokenize + chunk a corpus file. Returns every full-size chunk.
 
@@ -453,9 +454,17 @@ def chunks_for_corpus(
     survived disk I/O do not push embeddings to OOD centre.  Corpora fetched
     via ``fetch_sefaria_book_safe`` are already clean; this is a no-op for
     them but protects against manually-placed corpus files.
+
+    max_chars: if set, truncate the text to this many characters before
+    tokenising. Keeps large modern corpora at the same scale as biblical texts
+    (~150-200K chars) so profiling time stays comparable across all impostors.
     """
     from preprocessing import clean_hebrew
     text = clean_hebrew(load_corpus(f"corpora/{corpus_name}.txt"))
+    if max_chars and len(text) > max_chars:
+        text = text[:max_chars]
+        logger.info("%-20s truncated to %d chars for equal-scale profiling",
+                    corpus_name, max_chars)
     tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
     return chunk_tokens(tokens, chunk_size)
 
@@ -1464,7 +1473,11 @@ def main():
             )
             missing_corpora.append(spec.filename)
             continue
-        all_chunks = chunks_for_corpus(spec.filename, tokenizer, CHUNK_SIZE)
+        # max_chars is only set on CorpusSpecs that need truncation (e.g. config_control2).
+        # Main pipeline corpora have no max_chars → None → full text used.
+        max_chars = getattr(spec, "max_chars", None)
+        all_chunks = chunks_for_corpus(spec.filename, tokenizer, CHUNK_SIZE,
+                                       max_chars=max_chars)
         tr, te = split_train_test(all_chunks, TRAIN_FRACTION)
         train_chunks[spec.filename] = tr
         test_chunks[spec.filename] = te

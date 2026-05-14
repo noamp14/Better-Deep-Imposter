@@ -55,6 +55,7 @@ class CorpusSpec:
     sefaria_refs: List[str] = field(default_factory=list)
     benyehuda_dir: str = ""                # directory in public_domain_dump/txt/
     notes: str = ""
+    max_chars: int | None = None           # truncate corpus at load time (None = no limit)
 
 
 # =============================================================
@@ -98,25 +99,25 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
     # Ben-Yehuda numeric IDs confirmed from pseudocatalogue.csv
     CorpusSpec("bialik",         role="impostor", era="~1890–1934",
                genre="modern poetry", source="benyehuda",
-               benyehuda_dir="p89",
+               benyehuda_dir="p89", max_chars=200_000,
                notes="H.N. Bialik (d.1934) — national Hebrew poet; revival register"),
     CorpusSpec("brenner",        role="impostor", era="~1900–1921",
                genre="modern realist prose", source="benyehuda",
-               benyehuda_dir="p66",
+               benyehuda_dir="p66", max_chars=200_000,
                notes="Y.H. Brenner (d.1921) — modern realist; stark prose; clear MH"),
     CorpusSpec("tchernichovsky", role="impostor", era="~1899–1943",
                genre="modern poetry", source="benyehuda",
-               benyehuda_dir="p57",
+               benyehuda_dir="p57", max_chars=200_000,
                notes="S. Tchernichovsky (d.1943) — neo-pagan poetry; vivid modern Hebrew"),
     CorpusSpec("ahad_haam",      role="impostor", era="~1889–1927",
                genre="modern essays", source="benyehuda",
-               benyehuda_dir="p23",
+               benyehuda_dir="p23", max_chars=200_000,
                notes="Ahad Ha'am (d.1927) — cultural Zionist essays; polished modern Hebrew prose"),
 
     # ── MODERN / CONTEMPORARY HEBREW (2000s+) ──
     CorpusSpec("berdichevsky",   role="impostor", era="~1890–1921",
                genre="modern fiction/prose", source="benyehuda",
-               benyehuda_dir="p164",
+               benyehuda_dir="p164", max_chars=200_000,
                notes="M.Y. Berdichevsky (d.1921) — modern fiction; nietzschean Hebrew prose"),
     CorpusSpec("wikipedia_he",   role="impostor", era="2000s+",
                genre="encyclopedic prose", source="wikipedia_he",
