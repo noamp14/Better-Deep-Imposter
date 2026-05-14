@@ -1417,13 +1417,27 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument(
         "--results-dir", default=None,
-        help="Override output dir (default: results/multi).",
+        help="Override output dir (default: results/multi or results/control2).",
+    )
+    ap.add_argument(
+        "--config", default="config",
+        help="Config module to use: 'config' (default) or 'config_control2'.",
     )
     args = ap.parse_args()
 
+    # ── Dynamic config import ─────────────────────────────────────────────
+    import importlib as _importlib
+    _cfg = _importlib.import_module(args.config)
+    # Override the module-level names that the pipeline uses
+    global IMPOSTOR_BOOKS, TARGET_BOOKS, TRAIN_FRACTION
+    IMPOSTOR_BOOKS  = _cfg.IMPOSTOR_BOOKS
+    TARGET_BOOKS    = _cfg.TARGET_BOOKS
+    TRAIN_FRACTION  = _cfg.TRAIN_FRACTION
+
     logger = setup_logging()
     set_seed()
-    out_subdir = args.results_dir or "results/multi"
+    _default_dir = "results/control2" if args.config != "config" else "results/multi"
+    out_subdir = args.results_dir or _default_dir
     results = Path(out_subdir)
     results.mkdir(parents=True, exist_ok=True)
     logger.info("Output dir: %s", results)
