@@ -2,11 +2,11 @@
   "method": "DTW-IF  (thesis Shulman-Anteby \u00a72.1.4-2.1.5)",
   "n_pairs": 45,
   "torah_if_scores": {
-    "genesis": 0.05403,
-    "exodus": 0.03686,
-    "leviticus": 0.06034,
-    "numbers": 0.04867,
-    "deuteronomy": 0.03448
+    "genesis": 0.05366,
+    "exodus": 0.05721,
+    "leviticus": 0.06996,
+    "numbers": 0.05807,
+    "deuteronomy": 0.04065
   },
   "torah_if_labels": {
     "genesis": 1,
@@ -16,16 +16,16 @@
     "deuteronomy": 1
   },
   "impostor_if_scores": {
-    "isaiah": -0.06219,
-    "jeremiah": 0.00691,
-    "ezekiel": 0.06468,
-    "amos": 0.06876,
-    "psalms": 0.03694,
-    "proverbs": 0.03977,
-    "job": 0.09031,
-    "samuel": 0.0423,
-    "kings": 0.05687,
-    "ben_sira": 0.07373
+    "isaiah": -0.02466,
+    "jeremiah": 0.00274,
+    "ezekiel": 0.05996,
+    "amos": 0.08381,
+    "psalms": 0.04959,
+    "proverbs": 0.04965,
+    "job": 0.11615,
+    "samuel": 0.03058,
+    "kings": 0.05323,
+    "ben_sira": 0.09715
   },
   "torah_dtw_attribution": {
     "genesis": {
@@ -33,10 +33,10 @@
       "winner_pairs": 9,
       "winner_share": 0.2,
       "all_votes": {
-        "isaiah": 5,
+        "isaiah": 6,
         "jeremiah": 4,
         "ezekiel": 4,
-        "amos": 4,
+        "amos": 3,
         "psalms": 1,
         "proverbs": 3,
         "job": 7,
@@ -46,30 +46,30 @@
       }
     },
     "exodus": {
-      "winner": "kings",
+      "winner": "samuel",
       "winner_pairs": 9,
       "winner_share": 0.2,
       "all_votes": {
-        "isaiah": 2,
-        "jeremiah": 7,
+        "isaiah": 6,
+        "jeremiah": 6,
         "ezekiel": 6,
-        "amos": 4,
+        "amos": 3,
         "psalms": 1,
-        "proverbs": 3,
-        "job": 5,
-        "samuel": 8,
-        "kings": 9,
+        "proverbs": 2,
+        "job": 4,
+        "samuel": 9,
+        "kings": 8,
         "ben_sira": 0
       }
     },
     "leviticus": {
       "winner": "ezekiel",
-      "winner_pairs": 9,
-      "winner_share": 0.2,
+      "winner_pairs": 8,
+      "winner_share": 0.1778,
       "all_votes": {
         "isaiah": 3,
-        "jeremiah": 4,
-        "ezekiel": 9,
+        "jeremiah": 5,
+        "ezekiel": 8,
         "amos": 4,
         "psalms": 1,
         "proverbs": 5,
@@ -84,12 +84,12 @@
       "winner_pairs": 9,
       "winner_share": 0.2,
       "all_votes": {
-        "isaiah": 2,
-        "jeremiah": 5,
+        "isaiah": 4,
+        "jeremiah": 6,
         "ezekiel": 7,
-        "amos": 5,
+        "amos": 3,
         "psalms": 1,
-        "proverbs": 3,
+        "proverbs": 2,
         "job": 5,
         "samuel": 8,
         "kings": 9,
@@ -106,8 +106,8 @@
         "ezekiel": 6,
         "amos": 4,
         "psalms": 2,
-        "proverbs": 2,
-        "job": 2,
+        "proverbs": 3,
+        "job": 1,
         "samuel": 9,
         "kings": 7,
         "ben_sira": 0
