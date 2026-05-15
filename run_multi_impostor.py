@@ -1640,8 +1640,8 @@ def main():
     plot_multi_pca(profiles, pca, results / "04_multi_pca.png")
     logger.info("Saved %s", results / "04_multi_pca.png")
 
-    # ── t-SNE visualization (CT3 only — tests cluster separability beyond PCA) ──
-    if args.config == "config_control3":
+    # ── t-SNE visualization (all runs — shows cluster separability beyond PCA) ──
+    if True:
         try:
             from sklearn.manifold import TSNE
             import matplotlib.pyplot as _plt
