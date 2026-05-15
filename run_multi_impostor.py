@@ -1411,7 +1411,7 @@ def plot_isolation_forest(
     ax.set_ylabel("IF anomaly score\n(negative = OOD)")
     ax.set_title(
         f"Isolation Forest OOD detection across the Torah\n"
-        f"{n_anom}/{n_chunks} chunks flagged as OOD ({pct_anom:.1f}%)  —  "
+        f"{n_anom}/{n_windows} windows flagged as OOD ({pct_anom:.1f}%)  —  "
         f"trained on impostor embeddings, applied to Torah"
     )
     ax.legend(loc="upper right", fontsize=8)
