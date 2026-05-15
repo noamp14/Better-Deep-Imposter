@@ -53,7 +53,7 @@ from distances import jsd_gaussian
 from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
 from model import MsBERTEncoder, BookHeadBank, PairHead, inject_noise
-from preprocessing import chunk_tokens, group_batches_to_chunks, sliding_window_chunks, pad_and_mask
+from preprocessing import chunk_tokens, sliding_window_chunks, pad_and_mask
 from profiles import AuthorProfile, build_profile
 from utils import (
     BATCHES_PER_CHUNK, CHUNK_SIZE, MODEL_NAME, set_seed, setup_logging,
@@ -887,7 +887,7 @@ def run_pair_tournament(
                 mu1, v1 = ph(cls_a[i1].unsqueeze(0).to(device))
                 mu2, v2 = ph(cls_a[i2].unsqueeze(0).to(device))
                 lp = criterion(mu1, v1, mu2, v2, torch.tensor([1.0], device=device))
-                j1, j2 = rng.sample(range(max(len(cls_b), 2)), min(2, len(cls_b)))
+                j1, j2 = rng.sample(range(max(len(cls_b), 2)), 2)
                 mu1, v1 = ph(cls_b[j1 % len(cls_b)].unsqueeze(0).to(device))
                 mu2, v2 = ph(cls_b[j2 % len(cls_b)].unsqueeze(0).to(device))
                 lp2 = criterion(mu1, v1, mu2, v2, torch.tensor([1.0], device=device))
@@ -2187,11 +2187,10 @@ def main():
                 loss_p = criterion(mu1, v1, mu2, v2,
                                    torch.tensor([1.0], device=device))
 
-                i1, i2 = rng.sample(range(len(cls_b)), min(2, len(cls_b)))
-                if len(cls_b) < 2:
-                    i2 = i1  # fallback for tiny corpora
-                mu1, v1 = pair_head(cls_b[i1].unsqueeze(0).to(device))
-                mu2, v2 = pair_head(cls_b[i2].unsqueeze(0).to(device))
+                i1, i2 = rng.sample(range(max(len(cls_b), 2)), 2)
+                # modulo handles tiny corpora (len=1) by mapping both indices to 0
+                mu1, v1 = pair_head(cls_b[i1 % len(cls_b)].unsqueeze(0).to(device))
+                mu2, v2 = pair_head(cls_b[i2 % len(cls_b)].unsqueeze(0).to(device))
                 loss_p2 = criterion(mu1, v1, mu2, v2,
                                     torch.tensor([1.0], device=device))
 
