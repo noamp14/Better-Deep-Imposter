@@ -1428,6 +1428,11 @@ def main():
         help="Override output dir (default: results/multi or results/control2).",
     )
     ap.add_argument(
+        "--ood-multiplier", type=float, default=None,
+        help="MAD multiplier for OOD threshold (default: 3.0). "
+             "Use 0.0 for median-only threshold.",
+    )
+    ap.add_argument(
         "--config", default="config",
         help="Config module to use: 'config' (default) or 'config_control2'.",
     )
@@ -1444,6 +1449,14 @@ def main():
 
     logger = setup_logging()
     set_seed()
+
+    # Override OOD_MAD_MULTIPLIER if --ood-multiplier flag is set
+    global OOD_MAD_MULTIPLIER
+    if args.ood_multiplier is not None:
+        OOD_MAD_MULTIPLIER = args.ood_multiplier
+        logger.info("OOD_MAD_MULTIPLIER overridden to %.1f via --ood-multiplier",
+                    OOD_MAD_MULTIPLIER)
+
     _config_dir_map = {
         "config": "results/multi",
         "config_control2": "results/control2",
