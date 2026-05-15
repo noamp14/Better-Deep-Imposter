@@ -53,7 +53,7 @@ from distances import jsd_gaussian
 from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
 from model import MsBERTEncoder, BookHeadBank, PairHead, inject_noise
-from preprocessing import chunk_tokens, group_batches_to_chunks, pad_and_mask
+from preprocessing import chunk_tokens, group_batches_to_chunks, sliding_window_chunks, pad_and_mask
 from profiles import AuthorProfile, build_profile
 from utils import (
     BATCHES_PER_CHUNK, CHUNK_SIZE, MODEL_NAME, set_seed, setup_logging,
@@ -413,23 +413,26 @@ def plot_pair_torah(
     """
     fig, ax = plt.subplots(figsize=(13, 3.5))
     n_c = len(chunk_signal)
-    chunk_boundaries = [b // k for b in book_boundaries]
+    # With stride=1 sliding windows, window index i ≈ batch index i.
+    # Book boundaries in batch space map directly to window-index space.
+    # (chunk_signal was built from sliding_window_chunks, so len = n_batches - k + 1)
 
     ax.plot(np.arange(n_c), chunk_signal, lw=1, color="#9467bd")
-    for b in chunk_boundaries[1:-1]:
+    for b in book_boundaries[1:-1]:
         ax.axvline(b, color="gray", lw=0.7, alpha=0.7)
     ax.set_ylim(bottom=0)
-    ax.set_ylabel(f"DTW cost per chunk\n(deviation from midpoint — {name_a} vs {name_b})")
+    ax.set_ylabel(f"DTW cost per window\n(deviation from midpoint — {name_a} vs {name_b})")
     ax.set_xlim(0, n_c)
-    ax.set_xlabel("Chunk index across the Torah")
+    ax.set_xlabel(f"Rolling batch index (sliding window start, size={k}, stride=1)")
     ax.set_title(f"Separator: {name_a} vs {name_b}  |  "
                  f"JSD threshold = {jsd_threshold:.4f}  |  "
-                 f"{n_ood}/{n_total} batches OOD  |  DTW-aligned")
+                 f"{n_ood}/{n_total} batches OOD  |  DTW-aligned  |  "
+                 f"{n_c} windows ({n_c / max(1, n_c // k):.1f}× vs non-overlapping)")
     ax.grid(True, alpha=0.3, ls="--")
 
-    # Book labels at top
-    midpoints = [(chunk_boundaries[i] + chunk_boundaries[i+1]) / 2
-                 for i in range(len(chunk_boundaries) - 1)]
+    # Book labels at top (midpoints in window = batch index space)
+    midpoints = [(book_boundaries[i] + book_boundaries[i+1]) / 2
+                 for i in range(len(book_boundaries) - 1)]
     ax2 = ax.twiny()
     ax2.set_xlim(ax.get_xlim())
     ax2.set_xticks(midpoints)
@@ -855,7 +858,8 @@ def run_pair_tournament(
 
     full_torah_cls = torch.cat([torah_cls_by_book[b] for b in book_names])
     n_total_batches = full_torah_cls.shape[0]
-    n_total_chunks  = n_total_batches // BATCHES_PER_CHUNK
+    # Sliding window (stride=1): window i covers batches [i, i+k-1]
+    n_total_chunks  = max(0, n_total_batches - BATCHES_PER_CHUNK + 1)
 
     vote_matrix = np.zeros((n_total_chunks, n_impostors), dtype=np.float32)
     pair_list = list(combinations(profile_names, 2))
@@ -926,11 +930,11 @@ def run_pair_tournament(
         votes_a = (jsd_a <= jsd_b).astype(np.float32)
         votes_b = 1.0 - votes_a
 
+        # Sliding window vote aggregation (stride=1): window i covers batches [i, i+k-1].
+        # Use mean (not sum) so MPAR stays in [0,1] independent of window size.
         for ci in range(n_total_chunks):
-            lo = ci * BATCHES_PER_CHUNK
-            hi = lo + BATCHES_PER_CHUNK
-            vote_matrix[ci, idx_a] += float(votes_a[lo:hi].sum())
-            vote_matrix[ci, idx_b] += float(votes_b[lo:hi].sum())
+            vote_matrix[ci, idx_a] += float(votes_a[ci: ci + BATCHES_PER_CHUNK].mean())
+            vote_matrix[ci, idx_b] += float(votes_b[ci: ci + BATCHES_PER_CHUNK].mean())
 
         if (pair_idx + 1) % 10 == 0 or pair_idx == len(pair_list) - 1:
             logger.info("  Pair %d/%d done (%s vs %s)  A-wins=%.1f%%",
@@ -938,26 +942,28 @@ def run_pair_tournament(
                         100 * float(votes_a.mean()))
 
     # ---- Normalise to mean pairwise attribution rate (MPAR) ----
-    # Each chunk participated in len(pair_list) binary classifiers, each
-    # producing BATCHES_PER_CHUNK binary decisions.  Dividing by the total
-    # number of decisions per chunk gives the fraction of binary attributions
-    # won by each impostor — the Mean Pairwise Attribution Rate (MPAR).
-    # Formula: MPAR(A, x) = (1 / (n-1)) * Σ_{B≠A} 1[JSD(x,A) < JSD(x,B)]
-    # Random baseline = 1/(n_impostors) ≈ 0.111 for 9 opponents.
-    decisions_per_chunk = len(pair_list) * BATCHES_PER_CHUNK
-    mpar_matrix = vote_matrix / decisions_per_chunk   # (n_chunks, n_impostors)
+    # vote_matrix[w, i] = sum over all pairs of mean(votes_i in window w).
+    # Each window participated in len(pair_list) binary classifiers, each
+    # contributing a value in [0,1] (mean win rate over BATCHES_PER_CHUNK batches).
+    # Dividing by n_pairs gives MPAR ∈ [0,1] per window per impostor.
+    # Formula: MPAR(A, x) = (1 / (n-1)) * Σ_{B≠A} P[JSD(x,A) < JSD(x,B)]
+    # Random baseline = 1/n_impostors.
+    mpar_matrix = vote_matrix / len(pair_list)   # (n_windows, n_impostors)
 
     chunk_winner = vote_matrix.argmax(axis=1)
     logger.info("Tournament done. Plurality winner breakdown:")
     for i, name in enumerate(profile_names):
         n_wins = int((chunk_winner == i).sum())
-        logger.info("  %-28s %d chunks (%.1f%%)",
+        logger.info("  %-28s %d windows (%.1f%%)",
                     name, n_wins, 100 * n_wins / max(n_total_chunks, 1))
 
     # ---- Book-level mean MPAR ----
-    chunk_bounds = [b // BATCHES_PER_CHUNK for b in book_boundaries]
+    # With stride=1, window index i ≈ batch index i.
+    # Slice windows that START within each book's batch range.
+    chunk_bounds = list(book_boundaries)
     book_mpar = np.array([
         mpar_matrix[chunk_bounds[bi]:chunk_bounds[bi + 1], :].mean(axis=0)
+        if chunk_bounds[bi + 1] > chunk_bounds[bi] else np.zeros(n_impostors)
         for bi in range(len(book_names))
     ])   # (n_books, n_impostors)
 
@@ -991,20 +997,20 @@ def run_pair_tournament(
     # Plot 2: stacked bar per Torah book
     colors = plt.cm.tab10(np.linspace(0, 1, n_impostors))
     for bi, bname in enumerate(book_names):
-        lo_c, hi_c = chunk_bounds[bi], chunk_bounds[bi + 1]
+        lo_c, hi_c = chunk_bounds[bi], min(chunk_bounds[bi + 1], n_total_chunks)
         if hi_c <= lo_c:
             continue
         bk = mpar_matrix[lo_c:hi_c, :]
-        x  = np.arange(bk.shape[0])
+        x  = np.arange(lo_c, lo_c + bk.shape[0])   # rolling batch index
         fig, ax = plt.subplots(figsize=(max(10, bk.shape[0] * 0.25 + 2), 4.5))
         bottom = np.zeros(bk.shape[0])
         for ii, imp in enumerate(profile_names):
             ax.bar(x, bk[:, ii], bottom=bottom, color=colors[ii],
                    label=imp, width=1.0)
             bottom += bk[:, ii]
-        ax.set_xlim(-0.5, bk.shape[0] - 0.5)
+        ax.set_xlim(lo_c - 0.5, lo_c + bk.shape[0] - 0.5)
         ax.set_ylim(0, 1.05)
-        ax.set_xlabel("Chunk index")
+        ax.set_xlabel(f"Rolling batch index (sliding window start, size={BATCHES_PER_CHUNK})")
         ax.set_ylabel("MPAR  (mean pairwise attribution rate)")
         ax.set_title(
             f"Round-Robin Attribution — pairwise attribution distribution — {bname}\n"
@@ -1022,8 +1028,9 @@ def run_pair_tournament(
     payload = {
         "profile_names": profile_names,
         "book_names": book_names,
-        "n_chunks": int(n_total_chunks),
-        "decisions_per_chunk_total": int(decisions_per_chunk),
+        "n_windows": int(n_total_chunks),
+        "window_size": BATCHES_PER_CHUNK,
+        "stride": 1,
         "random_baseline_mpar": round(random_baseline, 5),
         "book_avg_mpar": {
             bname: {profile_names[ii]: round(float(book_mpar[bi, ii]), 5)
@@ -1134,58 +1141,62 @@ def plot_torah_signal(
     full_jsd, book_boundaries, book_names, profile_names,
     target_idx, k, out_path,
 ):
-    """Stacked-bar chart: plurality-winner impostor per k-batch chunk.
+    """Stacked-bar chart: plurality-winner impostor per overlapping sliding window.
 
     For each batch the nearest impostor (lowest calibrated JSD) is recorded.
-    Batches are grouped into k-batch chunks; within each chunk we count
-    how many of the k batches were won by each impostor and display the
-    result as a proportional stacked bar.
+    Batches are grouped using an overlapping sliding window (size=k, stride=1),
+    giving ~k× more data points than non-overlapping chunks for a smoother,
+    higher-resolution JEDP signal.
 
-    This replaces the old one-vs-rest ben_sira binary signal, which was a
-    flat line at 1.0 and carried no useful information.  The stacked bar
-    shows the full multi-impostor attribution landscape across the Torah.
+    Window i covers batches [i, i+1, ..., i+k-1].  The x-axis is the rolling
+    batch index (= window start), making it possible to pinpoint the exact batch
+    where a stylistic transition begins to enter the window.
     """
     n_batches = full_jsd.shape[0]
     n_profiles = len(profile_names)
     nearest = full_jsd.argmin(axis=1)            # (n_batches,) int index
 
-    # Group batches into chunks of size k
-    n_chunks = n_batches // k
-    chunk_fracs = np.zeros((n_chunks, n_profiles))
-    for c in range(n_chunks):
-        batch_slice = nearest[c * k : (c + 1) * k]
+    # Overlapping sliding windows (stride=1) — ~5× more points than non-overlapping
+    windows = sliding_window_chunks(nearest.tolist(), k, stride=1)
+    n_windows = len(windows)
+    chunk_fracs = np.zeros((n_windows, n_profiles))
+    for c, win in enumerate(windows):
+        win_arr = np.array(win)
         for p in range(n_profiles):
-            chunk_fracs[c, p] = float((batch_slice == p).sum()) / k
+            chunk_fracs[c, p] = float((win_arr == p).sum()) / k
 
-    chunk_boundaries = [b // k for b in book_boundaries]
-    x = np.arange(n_chunks)
+    # Window index i ≈ batch index i (window starts at batch i)
+    # → book boundaries in window space ≈ original batch boundaries
+    x = np.arange(n_windows)
 
     colors = plt.cm.tab10(np.linspace(0, 1, n_profiles))
     fig, ax = plt.subplots(figsize=(14, 4))
 
-    bottom = np.zeros(n_chunks)
+    bottom = np.zeros(n_windows)
     for p, (name, col) in enumerate(zip(profile_names, colors)):
         ax.bar(x, chunk_fracs[:, p], bottom=bottom, color=col,
                label=name, width=1.0, linewidth=0)
         bottom += chunk_fracs[:, p]
 
-    for b in chunk_boundaries[1:-1]:
+    # Book boundary lines (batch boundaries ≈ window boundaries for stride=1)
+    for b in book_boundaries[1:-1]:
         ax.axvline(b, color="white", lw=1.2, alpha=0.9)
 
     ax.set_ylim(0, 1)
-    ax.set_xlim(0, n_chunks)
-    ax.set_ylabel(f"Fraction of {k} batches won by impostor")
-    ax.set_xlabel("Chunk index across the Torah")
+    ax.set_xlim(0, n_windows)
+    ax.set_ylabel(f"Fraction of k={k} batches won by impostor")
+    ax.set_xlabel("Rolling batch index (sliding window start)")
     ax.set_title(
-        "Plot 13 — Torah attribution: plurality-winner impostor per chunk\n"
-        "Each bar shows the fraction of k batches in that chunk attributed to each impostor "
-        "(lowest calibrated JSD). Colour = impostor; width = 1 chunk = 5 batches = 250 tokens."
+        "Plot 13 — Torah attribution: plurality-winner impostor per sliding window\n"
+        f"Overlapping windows: size={k} batches, stride=1 → {n_windows} windows "
+        f"({n_windows / max(n_batches // k, 1):.1f}× resolution vs non-overlapping). "
+        "Colour = impostor."
     )
     ax.legend(loc="upper right", fontsize=7, ncol=2)
 
-    # Book labels at top
-    midpoints = [(chunk_boundaries[i] + chunk_boundaries[i + 1]) / 2
-                 for i in range(len(chunk_boundaries) - 1)]
+    # Book labels at top (midpoints in window index space)
+    midpoints = [(book_boundaries[i] + book_boundaries[i + 1]) / 2
+                 for i in range(len(book_boundaries) - 1)]
     ax2 = ax.twiny()
     ax2.set_xlim(ax.get_xlim())
     ax2.set_xticks(midpoints)
@@ -1353,21 +1364,23 @@ def plot_isolation_forest(
         Decision boundary — IF convention: 0 separates normal from anomaly.
     """
     n = len(if_scores)
-    # Smooth into chunk-level signal
-    n_chunks = n // k
+    # Smooth using overlapping sliding window (stride=1) for high-resolution timeline.
+    # Window i covers batches [i, i+k-1]; x-axis = rolling batch index.
+    n_windows = max(0, n - k + 1)
     chunk_scores = np.array([
-        if_scores[i * k: (i + 1) * k].mean()
-        for i in range(n_chunks)
+        if_scores[i: i + k].mean()
+        for i in range(n_windows)
     ])
-    chunk_bounds = [b // k for b in book_boundaries]
+    # Window index i ≈ batch index i → book boundaries stay at their batch positions
+    chunk_bounds = list(book_boundaries)
 
-    # Anomaly mask (chunk level)
+    # Anomaly mask (window level)
     is_anomaly = chunk_scores < threshold
     n_anom = int(is_anomaly.sum())
-    pct_anom = 100 * n_anom / len(chunk_scores)
+    pct_anom = 100 * n_anom / max(len(chunk_scores), 1)
 
     fig, ax = plt.subplots(figsize=(14, 4))
-    x = np.arange(n_chunks)
+    x = np.arange(n_windows)
 
     # Fill anomalous regions
     ax.fill_between(x, chunk_scores, threshold,
@@ -1393,8 +1406,8 @@ def plot_isolation_forest(
     ax2.set_xticks(midpoints)
     ax2.set_xticklabels(book_names, fontsize=9)
 
-    ax.set_xlim(0, n_chunks)
-    ax.set_xlabel("Chunk index across the Torah")
+    ax.set_xlim(0, n_windows)
+    ax.set_xlabel(f"Rolling batch index (sliding window start, size={k}, stride=1)")
     ax.set_ylabel("IF anomaly score\n(negative = OOD)")
     ax.set_title(
         f"Isolation Forest OOD detection across the Torah\n"
@@ -2266,9 +2279,11 @@ def main():
         raw_batch_signal = (torah_jsd_a > torah_jsd_b).astype(float)
         # OOD batches keep their score for the signal but are marked in the plot
 
-        # Group → chunk signal → smooth → DTW align (book flow: Fig 3.1)
-        grouped = group_batches_to_chunks(raw_batch_signal.tolist(), BATCHES_PER_CHUNK)
-        chunk_signal = np.array([np.mean(g) for g in grouped])
+        # Overlapping sliding windows (stride=1) → smooth → DTW align (book flow: Fig 3.1)
+        # Using sliding windows gives ~k× more signal points, enabling
+        # batch-level precision in pinpointing stylistic transitions.
+        windows = sliding_window_chunks(raw_batch_signal.tolist(), BATCHES_PER_CHUNK, stride=1)
+        chunk_signal = np.array([np.mean(g) for g in windows])
 
         # Signal Averaging (moving average over chunk scores)
         smoothed = smooth_signal(chunk_signal, window=SMOOTHING_WINDOW)
@@ -2302,9 +2317,10 @@ def main():
             lo_b = book_boundaries[bi]
             hi_b = book_boundaries[bi + 1]
             book_raw = raw_batch_signal[lo_b:hi_b]
-            book_grp = group_batches_to_chunks(book_raw.tolist(), BATCHES_PER_CHUNK)
+            # Sliding windows for per-book signal (Step 12 DTW-IF)
+            book_windows = sliding_window_chunks(book_raw.tolist(), BATCHES_PER_CHUNK, stride=1)
             torah_pair_signals[pair_idx][book] = np.array(
-                [float(np.mean(g)) for g in book_grp]
+                [float(np.mean(g)) for g in book_windows]
             )
 
         # Per-impostor signal through this pair head.
@@ -2331,7 +2347,7 @@ def main():
                     prof_b_var.unsqueeze(0).expand(N_i, -1),
                 ).numpy()
                 raw_i = (jsd_a_i > jsd_b_i).astype(float)
-                grp_i = group_batches_to_chunks(raw_i.tolist(), BATCHES_PER_CHUNK)
+                grp_i = sliding_window_chunks(raw_i.tolist(), BATCHES_PER_CHUNK, stride=1)
                 impostor_pair_signals[pair_idx][imp_name] = np.array(
                     [float(np.mean(g)) for g in grp_i]
                 )

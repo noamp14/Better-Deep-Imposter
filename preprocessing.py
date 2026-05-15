@@ -43,13 +43,17 @@ def chunk_tokens(tokens: List[int], chunk_size: int) -> List[List[int]]:
 
 
 def group_batches_to_chunks(batches: list, k: int) -> list:
-    """Group consecutive batches into chunks of k batches each.
+    """Group consecutive batches into non-overlapping chunks of k batches each.
 
     Shakespeare-paper two-unit structure: the signal is constructed by
     grouping every k consecutive batches and averaging their per-batch
     scores. This helper handles the grouping; the averaging happens at
     the caller (signal construction) because the per-batch scores are
     only known after the JSD comparison.
+
+    Used for **training and impostor profiling** where non-overlapping
+    chunks are required for a clean train/test split. For Torah signal
+    generation use ``sliding_window_chunks`` instead (5× higher resolution).
 
     Parameters
     ----------
@@ -74,6 +78,49 @@ def group_batches_to_chunks(batches: list, k: int) -> list:
         raise ValueError(f"k must be positive, got {k}")
     n_chunks = len(batches) // k
     return [batches[i * k : (i + 1) * k] for i in range(n_chunks)]
+
+
+def sliding_window_chunks(batches: list, k: int, stride: int = 1) -> list:
+    """Overlapping sliding-window grouping of batches.
+
+    Produces ~k× more windows than ``group_batches_to_chunks`` at stride=1,
+    yielding a continuous, high-resolution stylometric signal where the
+    i-th window covers batches[i : i+k].
+
+    Used for **Torah signal generation, pair plots, and Isolation Forest
+    timelines** to pinpoint exact batch-level stylistic transitions rather
+    than averaging over coarse non-overlapping blocks.
+
+    Parameters
+    ----------
+    batches :
+        A list of arbitrary per-batch items.  Type-agnostic.
+    k :
+        Window size (number of batches averaged per window).
+    stride :
+        Step size between successive windows.  Default = 1 gives maximum
+        resolution (every possible window of size k).
+
+    Returns
+    -------
+    List of windows. Each window is a list of k items. The last window
+    starts at index ``n - k`` so no partial windows are returned.
+
+    Window count = max(0, (n - k) // stride + 1).
+
+    Examples
+    --------
+    >>> sliding_window_chunks([1, 2, 3, 4, 5, 6, 7], k=3, stride=1)
+    [[1, 2, 3], [2, 3, 4], [3, 4, 5], [4, 5, 6], [5, 6, 7]]
+    >>> sliding_window_chunks([1, 2, 3, 4, 5, 6, 7], k=3, stride=2)
+    [[1, 2, 3], [3, 4, 5], [5, 6, 7]]
+    """
+    if k <= 0:
+        raise ValueError(f"k must be positive, got {k}")
+    if stride <= 0:
+        raise ValueError(f"stride must be positive, got {stride}")
+    n = len(batches)
+    return [batches[i : i + k] for i in range(0, n - k + 1, stride)]
 
 
 def pad_and_mask(
