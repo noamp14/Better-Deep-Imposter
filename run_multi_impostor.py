@@ -1338,89 +1338,131 @@ def run_noise_stress_test(
     return summary
 
 
-def plot_isolation_forest(
-    if_scores: np.ndarray,
-    book_boundaries: List[int],
+def plot_dtw_if_summary(
     book_names: List[str],
+    profile_names: List[str],
+    torah_dtw_if_scores: np.ndarray,
+    imp_dtw_if_scores: np.ndarray,
+    torah_dtw_if_labels: np.ndarray,
+    book_dtw_votes: dict,
     out_path,
-    k: int = 5,
-    threshold: float = 0.0,
 ):
-    """Isolation Forest anomaly score across the entire Torah.
+    """Plot 14 — DTW-IF anomaly scores: horizontal bar chart + summary table.
 
-    Parameters
-    ----------
-    if_scores : shape (n_batches,)
-        Raw IF decision_function scores per Torah batch.
-        Negative = anomaly (OOD from impostor distribution).
-        Positive = in-distribution.
-    book_boundaries : list of ints
-        Batch indices where each book starts/ends (len = n_books + 1).
-    book_names : list of str
-    out_path : path to save the PNG.
-    k : int
-        Batches per chunk for smoothing (= BATCHES_PER_CHUNK).
-    threshold : float
-        Decision boundary — IF convention: 0 separates normal from anomaly.
+    Replaces the old JSD-IF timeline (which flagged 100% of Torah as OOD by
+    construction). This view shows the DTW-based IF score per Torah book
+    alongside the impostor reference distribution, matching the per-document
+    score table style used in Volkovich-Avros (2025).
+
+    Layout
+    ------
+    Top panel : Horizontal bar chart
+        - Gray bars  = impostor DTW-IF scores (the in-distribution reference)
+        - Coloured bars = Torah book DTW-IF scores (green = in-dist, red = OOD)
+        - Dashed vertical line at 0 = IF decision boundary
+    Bottom panel : Table
+        - Columns: Book | DTW-IF Score | Verdict | Primary Attribution (DTW votes)
     """
-    n = len(if_scores)
-    # Smooth using overlapping sliding window (stride=1) for high-resolution timeline.
-    # Window i covers batches [i, i+k-1]; x-axis = rolling batch index.
-    n_windows = max(0, n - k + 1)
-    chunk_scores = np.array([
-        if_scores[i: i + k].mean()
-        for i in range(n_windows)
-    ])
-    # Window index i ≈ batch index i → book boundaries stay at their batch positions
-    chunk_bounds = list(book_boundaries)
+    n_books = len(book_names)
+    n_imp   = len(profile_names)
 
-    # Anomaly mask (window level)
-    is_anomaly = chunk_scores < threshold
-    n_anom = int(is_anomaly.sum())
-    pct_anom = 100 * n_anom / max(len(chunk_scores), 1)
+    fig = plt.figure(figsize=(13, 7))
+    gs  = fig.add_gridspec(2, 1, height_ratios=[3, 1.4], hspace=0.45)
+    ax_bar   = fig.add_subplot(gs[0])
+    ax_table = fig.add_subplot(gs[1])
+    ax_table.axis("off")
 
-    fig, ax = plt.subplots(figsize=(14, 4))
-    x = np.arange(n_windows)
+    # ── Top panel: horizontal bar chart ──────────────────────────────────
+    # Impostors first (gray, reference), then Torah books (coloured)
+    all_labels_bar  = profile_names + book_names
+    all_scores_bar  = list(imp_dtw_if_scores) + list(torah_dtw_if_scores)
+    bar_colors      = ["#aec7e8"] * n_imp   # light-blue for impostors
+    for i in range(n_books):
+        bar_colors.append("#2ca02c" if torah_dtw_if_labels[i] == 1 else "#d62728")
 
-    # Fill anomalous regions
-    ax.fill_between(x, chunk_scores, threshold,
-                    where=(chunk_scores < threshold),
-                    alpha=0.35, color="#d62728", label="OOD / anomalous")
-    ax.fill_between(x, chunk_scores, threshold,
-                    where=(chunk_scores >= threshold),
-                    alpha=0.25, color="#2ca02c", label="In-distribution")
+    y_pos = np.arange(len(all_labels_bar))
+    bars  = ax_bar.barh(y_pos, all_scores_bar, color=bar_colors,
+                        edgecolor="white", linewidth=0.6, height=0.7)
 
-    ax.plot(x, chunk_scores, lw=1.2, color="#1f77b4", alpha=0.8)
-    ax.axhline(threshold, color="black", lw=1.5, ls="--",
-               label=f"Decision boundary (0)")
-
-    # Book boundaries
-    for b in chunk_bounds[1:-1]:
-        ax.axvline(b, color="gray", lw=0.8, alpha=0.6)
-
-    # Book labels on top axis
-    ax2 = ax.twiny()
-    ax2.set_xlim(ax.get_xlim())
-    midpoints = [(chunk_bounds[i] + chunk_bounds[i + 1]) / 2
-                 for i in range(len(chunk_bounds) - 1)]
-    ax2.set_xticks(midpoints)
-    ax2.set_xticklabels(book_names, fontsize=9)
-
-    ax.set_xlim(0, n_windows)
-    ax.set_xlabel(f"Rolling batch index (sliding window start, size={k}, stride=1)")
-    ax.set_ylabel("IF anomaly score\n(negative = OOD)")
-    ax.set_title(
-        f"Isolation Forest OOD detection across the Torah\n"
-        f"{n_anom}/{n_windows} windows flagged as OOD ({pct_anom:.1f}%)  —  "
-        f"trained on impostor embeddings, applied to Torah"
+    ax_bar.axvline(0, color="black", linewidth=1.4, linestyle="--",
+                   label="IF decision boundary (0)")
+    ax_bar.set_yticks(y_pos)
+    ax_bar.set_yticklabels(all_labels_bar, fontsize=9)
+    ax_bar.set_xlabel("DTW-IF Anomaly Score  (positive = in-distribution, negative = OOD)")
+    ax_bar.set_title(
+        "Plot 14 — Isolation Forest: DTW-based anomaly scores\n"
+        "Light blue = Impostor reference  |  "
+        "Green = Torah in-distribution  |  Red = Torah OOD",
+        fontsize=11, fontweight="bold",
     )
-    ax.legend(loc="upper right", fontsize=8)
-    ax.grid(True, alpha=0.3, ls="--")
+
+    # Separator line between impostors and Torah
+    ax_bar.axhline(n_imp - 0.5, color="grey", linewidth=1.2, linestyle=":")
+    ax_bar.text(ax_bar.get_xlim()[0], n_imp - 0.5 + 0.15,
+                "Torah books ↑", fontsize=8, color="grey", va="bottom")
+    ax_bar.text(ax_bar.get_xlim()[0], n_imp - 0.5 - 0.15,
+                "Impostors ↓", fontsize=8, color="grey", va="top")
+
+    # Score labels on bars
+    for bar, score in zip(bars, all_scores_bar):
+        x_offset = 0.002 if score >= 0 else -0.002
+        ha = "left" if score >= 0 else "right"
+        ax_bar.text(score + x_offset, bar.get_y() + bar.get_height() / 2,
+                    f"{score:+.4f}", va="center", ha=ha, fontsize=7.5)
+
+    ax_bar.legend(fontsize=9, loc="lower right")
+    ax_bar.grid(axis="x", alpha=0.3, linestyle="--")
+    ax_bar.invert_yaxis()   # top → bottom order
+
+    # ── Bottom panel: summary table ───────────────────────────────────────
+    col_labels = ["Torah Book", "DTW-IF Score", "Verdict", "Primary Attribution (DTW)"]
+    table_data = []
+    for i, book in enumerate(book_names):
+        score   = float(torah_dtw_if_scores[i])
+        label   = torah_dtw_if_labels[i]
+        verdict = "✓ In-distribution" if label == 1 else "✗ OOD / Anomalous"
+        # Primary attribution from DTW votes
+        votes   = book_dtw_votes[book]
+        winner_idx   = int(np.argmax(votes))
+        winner_name  = profile_names[winner_idx]
+        winner_pairs = int(votes[winner_idx])
+        total_pairs  = int(votes.sum())
+        attribution  = f"{winner_name}  ({winner_pairs}/{total_pairs} pairs)"
+        table_data.append([book.capitalize(), f"{score:+.5f}", verdict, attribution])
+
+    tbl = ax_table.table(
+        cellText=table_data,
+        colLabels=col_labels,
+        loc="center",
+        cellLoc="center",
+    )
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(9)
+    tbl.scale(1, 1.55)
+
+    # Header row styling
+    for j in range(len(col_labels)):
+        tbl[(0, j)].set_facecolor("#343a40")
+        tbl[(0, j)].set_text_props(color="white", fontweight="bold")
+
+    # Torah row colouring
+    for i in range(n_books):
+        verdict_col = "#d4edda" if torah_dtw_if_labels[i] == 1 else "#f8d7da"
+        for j in range(len(col_labels)):
+            tbl[(i + 1, j)].set_facecolor(verdict_col if j == 2 else "white")
+
+    ax_table.set_title("Per-book DTW-IF verdict & DTW-based attribution",
+                       fontsize=10, pad=4)
 
     fig.tight_layout()
-    fig.savefig(out_path, dpi=120)
+    fig.savefig(out_path, dpi=150)
     plt.close(fig)
-    return n_anom, pct_anom
+
+
+# plot_isolation_forest (JSD-based timeline) removed — flagged 100% of Torah
+# as OOD by construction because per-book heads collapse impostor self-JSD to
+# ~0 while Torah has no self-head.  Replaced by plot_dtw_if_summary (Plot 14)
+# which uses the DTW-IF scores from Step 12.
 
 
 # =========================
@@ -1951,16 +1993,10 @@ def main():
     if_path.write_text(_json_if.dumps(if_payload, indent=2))
     logger.info("Saved IF scores → %s", if_path)
 
-    # Plot Isolation Forest signal
-    n_if_anom_plot, pct_if_anom_plot = plot_isolation_forest(
-        if_scores, book_boundaries, book_names,
-        results / "14_isolation_forest.png",
-        k=BATCHES_PER_CHUNK,
-        threshold=0.0,
-    )
-    logger.info("Saved %s  (%d chunks OOD, %.1f%%)",
-                results / "14_isolation_forest.png",
-                n_if_anom_plot, pct_if_anom_plot)
+    # JSD-based IF timeline removed — 100% OOD by design (per-book heads collapse
+    # impostor self-JSD to ~0, Torah has no self-head → always flagged).
+    # The reliable OOD signal is the DTW-IF computed in Step 12; that result is
+    # saved as 14_isolation_forest.png after Step 12 completes.
 
     # ---- OOD threshold calibration
     # Calibrate from impostor TEST chunks (what "in-distribution" looks like).
@@ -2562,6 +2598,18 @@ def main():
     _dtw_json_path = results / "12_dtw_if_analysis.json"
     _dtw_json_path.write_text(_json_dtw.dumps(_dtw_payload, indent=2))
     logger.info("Saved DTW-IF results → %s", _dtw_json_path)
+
+    # ── Plot 14: DTW-IF summary (replaces old JSD-IF timeline) ──────────
+    plot_dtw_if_summary(
+        book_names       = book_names,
+        profile_names    = profile_names,
+        torah_dtw_if_scores = torah_dtw_if_scores,
+        imp_dtw_if_scores   = imp_dtw_if_scores,
+        torah_dtw_if_labels = torah_dtw_if_labels,
+        book_dtw_votes   = book_dtw_votes,
+        out_path         = results / "14_isolation_forest.png",
+    )
+    logger.info("Saved DTW-IF summary → %s", results / "14_isolation_forest.png")
 
     # ── Graph 12a: DTW-IF anomaly scores (all 15 texts) ─────────────────
     # Bar chart: impostors (blue) + Torah books (red/green) vs. decision boundary
