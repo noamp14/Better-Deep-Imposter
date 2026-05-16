@@ -1516,6 +1516,7 @@ def main():
         "config": "results/multi",
         "config_control2": "results/control2",
         "config_control3": "results/control3",
+        "config_control4": "results/control4",
     }
     _default_dir = _config_dir_map.get(args.config, f"results/{args.config}")
     out_subdir = args.results_dir or _default_dir
