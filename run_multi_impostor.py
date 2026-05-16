@@ -640,6 +640,7 @@ def embed_book_batches(
     chunk_size: int,
     logger,
     mc_passes: int = 30,
+    max_chars: int | None = None,
 ):
     """Tokenize a Torah book, chunk into batches, return per-batch (mu, var).
 
@@ -659,6 +660,9 @@ def embed_book_batches(
     from preprocessing import clean_hebrew  # defensive strip of any residual diacritics
 
     text = clean_hebrew(load_corpus(f"corpora/{book_name}.txt"))
+    if max_chars and len(text) > max_chars:
+        text = text[:max_chars]
+        logger.info("embed_book_batches: %s truncated to %d chars", book_name, max_chars)
     tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
     batches = chunk_tokens(tokens, chunk_size)
     pad_id  = tokenizer.pad_token_id or 0
@@ -1888,9 +1892,11 @@ def main():
 
     logger.info("Embedding Torah batches and computing JSD...")
     per_book_abs_ood: Dict[str, np.ndarray] = {}   # pre-tournament absolute-OOD mask
+    _target_max_chars = {spec.filename: getattr(spec, "max_chars", None) for spec in TARGET_BOOKS}
     for book in book_names:
         mus_dict, vars_dict, n = embed_book_batches(
             book, tokenizer, encoder, head_bank, device, CHUNK_SIZE, logger,
+            max_chars=_target_max_chars.get(book),
         )
         # Save one representative mu/var (first impostor's projection)
         # mu  → IF scoring (Step 8a)

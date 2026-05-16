@@ -65,6 +65,7 @@ class CorpusSpec:
     genre: str
     source: Literal["sefaria", "file"]
     sefaria_refs: List[str] = field(default_factory=list)
+    max_chars: int | None = None           # truncate at load time (None = no limit)
     notes: str = ""
 
 
@@ -94,8 +95,11 @@ TARGET_BOOKS: List[CorpusSpec] = [
     # ── Modern Hebrew target (expected: DTW-IF < 0, anomalous) ──────────
     CorpusSpec("wikipedia_he", role="target", era="2000s+", genre="encyclopedic prose",
                source="file",
+               max_chars=200_000,
                notes="Contemporary Israeli Hebrew; uniform neutral style; "
                      "no affinity to any Biblical Hebrew impostor pair. "
+                     "Truncated to 200k chars (~600 batches, comparable to Genesis) "
+                     "to keep runtime manageable. "
                      "Expected: NEGATIVE DTW-IF score (anomaly flagged). "
                      "File already on disk from CT2."),
 ]
