@@ -1752,6 +1752,94 @@ def plot_chapter_dtw_if(
     plt.close(fig)
 
 
+def plot_chapter_dtw_if_per_book(
+    chapter_scores: Dict[str, List[float]],
+    book_names: List[str],
+    out_path,
+) -> None:
+    """Plot 14c: one subplot per Torah book, chapter scores on y-axis.
+
+    Shows whether scores are flat (uniform style) or vary chapter-to-chapter.
+    Each panel includes: bars coloured by score sign, mean line, ±1σ band,
+    and the IF decision boundary at y=0.
+    """
+    book_colors = {
+        "genesis":     "#4878d0",
+        "exodus":      "#ee854a",
+        "leviticus":   "#6acc65",
+        "numbers":     "#d65f5f",
+        "deuteronomy": "#956cb4",
+    }
+
+    n_books = len(book_names)
+    fig, axes = plt.subplots(1, n_books, figsize=(4 * n_books, 5), sharey=False)
+    if n_books == 1:
+        axes = [axes]
+
+    for ax, book in zip(axes, book_names):
+        scores = chapter_scores.get(book, [])
+        if not scores:
+            ax.set_title(book.capitalize())
+            ax.text(0.5, 0.5, "no data", ha="center", va="center",
+                    transform=ax.transAxes)
+            continue
+
+        xs     = np.arange(len(scores))
+        vals   = np.array(scores)
+        color  = book_colors.get(book, "#888888")
+        mean_v = float(vals.mean())
+        std_v  = float(vals.std())
+
+        # Bars — positive scores in book colour, negative in red
+        bar_colors = [color if v >= 0 else "#cc3333" for v in vals]
+        ax.bar(xs, vals, color=bar_colors, width=0.85, linewidth=0, alpha=0.85)
+
+        # Mean line + ±1σ band
+        ax.axhline(mean_v, color="black", linewidth=1.4, linestyle="-",
+                   label=f"mean={mean_v:.4f}")
+        ax.axhspan(mean_v - std_v, mean_v + std_v, alpha=0.12,
+                   color="black", label=f"±1σ ({std_v:.4f})")
+
+        # IF decision boundary
+        ax.axhline(0, color="red", linewidth=1.0, linestyle="--",
+                   label="IF boundary (σ=0)")
+
+        # x-axis: label every 5th chapter
+        tick_pos    = [i for i in range(len(scores)) if (i + 1) % 5 == 1]
+        tick_labels = [str(i + 1) for i in tick_pos]
+        ax.set_xticks(tick_pos)
+        ax.set_xticklabels(tick_labels, fontsize=8)
+
+        ax.set_title(f"{book.capitalize()}\n({len(scores)} chapters)",
+                     fontsize=10, fontweight="bold", color=color)
+        ax.set_xlabel("Chapter", fontsize=9)
+        ax.set_ylabel("DTW-IF Score σ", fontsize=9)
+        ax.legend(fontsize=7, loc="upper right")
+
+        # Annotate min/max chapter
+        i_min = int(np.argmin(vals))
+        i_max = int(np.argmax(vals))
+        ax.annotate(f"ch.{i_min+1}\n{vals[i_min]:.4f}",
+                    xy=(i_min, vals[i_min]),
+                    xytext=(i_min, vals[i_min] - std_v * 0.8),
+                    fontsize=7, ha="center", color="#cc3333",
+                    arrowprops=dict(arrowstyle="-", color="#cc3333", lw=0.8))
+        ax.annotate(f"ch.{i_max+1}\n{vals[i_max]:.4f}",
+                    xy=(i_max, vals[i_max]),
+                    xytext=(i_max, vals[i_max] + std_v * 0.8),
+                    fontsize=7, ha="center", color="#1a6e1a",
+                    arrowprops=dict(arrowstyle="-", color="#1a6e1a", lw=0.8))
+
+    fig.suptitle(
+        "Per-Book Chapter DTW-IF Scores\n"
+        "Black line = mean  |  Grey band = ±1σ  |  Red dashed = IF boundary (σ=0)",
+        fontsize=11, y=1.02,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130, bbox_inches="tight")
+    plt.close(fig)
+
+
 # ============================================================
 # VERDICT ENGINE — Target Quartile Splitting & Final Judgment
 # ============================================================
@@ -3121,6 +3209,33 @@ def main():
         out_path=results / "14_isolation_forest.png",
     )
     logger.info("Saved chapter-level DTW-IF plot -> 14_isolation_forest.png")
+
+    plot_chapter_dtw_if_per_book(
+        chapter_scores=chapter_dtw_if_scores,
+        book_names=book_names,
+        out_path=results / "14c_chapter_scores_per_book.png",
+    )
+    logger.info("Saved per-book chapter DTW-IF plot -> 14c_chapter_scores_per_book.png")
+
+    # Save chapter-level IF scores to JSON for offline plotting / inspection
+    chapter_json_path = results / "14c_chapter_if_scores.json"
+    import json as _json
+    with open(chapter_json_path, "w", encoding="utf-8") as _f:
+        _json.dump({
+            "description": "Per-chapter DTW-IF anomaly scores (independent embedding per chapter)",
+            "books": {
+                book: {
+                    "n_chapters": len(chapter_dtw_if_scores.get(book, [])),
+                    "scores": chapter_dtw_if_scores.get(book, []),
+                    "mean": float(np.mean(chapter_dtw_if_scores[book])) if chapter_dtw_if_scores.get(book) else None,
+                    "std":  float(np.std(chapter_dtw_if_scores[book]))  if chapter_dtw_if_scores.get(book) else None,
+                    "min":  float(np.min(chapter_dtw_if_scores[book]))  if chapter_dtw_if_scores.get(book) else None,
+                    "max":  float(np.max(chapter_dtw_if_scores[book]))  if chapter_dtw_if_scores.get(book) else None,
+                }
+                for book in book_names
+            },
+        }, _f, indent=2)
+    logger.info("Saved chapter IF scores -> 14c_chapter_if_scores.json")
 
     logger.info("DTW-IF impostor self-scores: mean=%.4f  min=%.4f  max=%.4f",
                 float(imp_dtw_if_scores.mean()),
