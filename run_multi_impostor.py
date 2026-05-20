@@ -1469,6 +1469,283 @@ def plot_dtw_if_summary(
 # which uses the DTW-IF scores from Step 12.
 
 
+# ============================================================
+# VERDICT ENGINE — Target Quartile Splitting & Final Judgment
+# ============================================================
+
+def compute_quartile_bounds(n_batches: int, n_q: int = 4) -> List[int]:
+    """Return n_q+1 boundary indices that divide n_batches into n_q equal segments.
+
+    Example: compute_quartile_bounds(100) -> [0, 25, 50, 75, 100]
+    Remainders are distributed evenly via rounding.
+    """
+    return [int(round(q * n_batches / n_q)) for q in range(n_q + 1)]
+
+
+def generate_final_verdict(
+    vote_matrix: "np.ndarray",
+    n_pairs: int,
+    if_labels: "np.ndarray",
+    book_names: List[str],
+    book_lengths: List[int],
+    profile_names: List[str],
+    results_dir: "Path",
+    logger,
+) -> None:
+    """Verdict Engine: per-quartile analysis and Final Judgment report.
+
+    Splits each Torah book into 4 consecutive quartiles (20 total) and
+    computes three metrics per quartile:
+
+      1. Dominant Stylistic Affinity
+         Which impostor has the highest Mean Pairwise Attribution Rate
+         (MPAR) for this quartile?  MPAR = fraction of C(n,2) pairwise
+         matchups won by that impostor, averaged over the quartile windows.
+
+      2. Redaction / Volatility Index
+         Percentage of batches in the quartile flagged as anomalies (-1)
+         by the Isolation Forest (JSD-vector feature space).  High values
+         indicate potential editorial transitions or redacted passages.
+
+      3. Homogeneity Score
+         Margin of victory between the 1st and 2nd-place impostors.
+         ≥ 0.15 MPAR gap → UNIFIED style
+         ≥ 0.05 MPAR gap → MODERATELY UNIFIED
+         < 0.05 MPAR gap → HIGHLY COMPOSITE (votes split across impostors)
+
+    Outputs
+    -------
+    16_final_verdict_report.txt        — human-readable per-quartile conclusions
+    16_final_verdict_report.json       — machine-readable version
+    tournament/11a_quartile_heatmap.png — 20-row MPAR heatmap (Y-axis = quartiles)
+    """
+    import json as _jv
+
+    n_impostors = len(profile_names)
+    random_base = 1.0 / max(n_impostors, 1)
+
+    # MPAR matrix: normalise raw vote sums → [0, 1] per window per impostor
+    mpar_matrix = vote_matrix / max(n_pairs, 1)   # (n_windows, n_impostors)
+
+    # Absolute batch-start offset for each book
+    book_starts = [0]
+    for ln in book_lengths:
+        book_starts.append(book_starts[-1] + ln)
+
+    quartile_records: List[dict] = []
+    quartile_labels_plot: List[str] = []          # 20 Y-axis labels for heatmap
+    quartile_mpar_plot: List["np.ndarray"] = []   # 20 MPAR row vectors
+
+    report_lines = [
+        "=" * 72,
+        "DEEP IMPOSTOR — FINAL JUDGMENT REPORT  (Quartile-Level Analysis)",
+        "=" * 72,
+        f"Torah split into 4 consecutive quartiles per book (20 segments total).",
+        f"Random MPAR baseline = {random_base:.4f}  |  n_impostors = {n_impostors}",
+        f"n_pairs = {n_pairs}  (C(n,2) round-robin)",
+        "",
+    ]
+
+    prev_winner: str = ""
+    for bi, book in enumerate(book_names):
+        book_lo = book_starts[bi]
+        book_hi = book_starts[bi + 1]
+        n_book  = book_hi - book_lo   # total batches in this book
+
+        report_lines.append("─" * 72)
+        report_lines.append(f"BOOK: {book.upper()}  ({n_book} batches)")
+        report_lines.append("─" * 72)
+
+        q_bounds = compute_quartile_bounds(n_book, n_q=4)  # 5 values
+
+        for q in range(4):
+            # Absolute batch indices for this quartile
+            abs_lo = book_lo + q_bounds[q]
+            abs_hi = book_lo + q_bounds[q + 1]
+            n_q_batches = abs_hi - abs_lo
+
+            label = f"{book}_q{q + 1}"
+            quartile_labels_plot.append(label)
+
+            # ── Metric 1: Dominant Stylistic Affinity (MPAR winner) ──────
+            # Window index ≈ batch index (stride-1 windows).
+            w_lo = min(abs_lo, mpar_matrix.shape[0] - 1)
+            w_hi = min(abs_hi, mpar_matrix.shape[0])
+            if w_hi > w_lo:
+                q_mpar = mpar_matrix[w_lo:w_hi, :].mean(axis=0)  # (n_impostors,)
+            else:
+                q_mpar = np.full(n_impostors, random_base)
+            quartile_mpar_plot.append(q_mpar)
+
+            sorted_idx  = np.argsort(q_mpar)[::-1]
+            winner_idx  = int(sorted_idx[0])
+            second_idx  = int(sorted_idx[1]) if n_impostors > 1 else winner_idx
+            winner_name = profile_names[winner_idx]
+            winner_mpar = float(q_mpar[winner_idx])
+            second_name = profile_names[second_idx]
+            second_mpar = float(q_mpar[second_idx])
+            vs_random   = winner_mpar / random_base
+
+            # ── Metric 2: Redaction / Volatility Index (IF anomaly %) ────
+            if (len(if_labels) >= abs_hi and abs_hi > abs_lo):
+                q_if   = if_labels[abs_lo:abs_hi]
+                n_anom = int((q_if == -1).sum())
+                vol_pct = 100.0 * n_anom / len(q_if)
+            else:
+                n_anom, vol_pct = 0, 0.0
+
+            # ── Metric 3: Homogeneity Score (margin 1st vs 2nd) ──────────
+            margin = winner_mpar - second_mpar
+            if margin >= 0.15:
+                homogeneity = "UNIFIED"
+            elif margin >= 0.05:
+                homogeneity = "MODERATELY UNIFIED"
+            else:
+                homogeneity = "HIGHLY COMPOSITE"
+
+            # ── Confidence label ──────────────────────────────────────────
+            if vs_random >= 2.0:
+                confidence = "STRONG"
+            elif vs_random >= 1.5:
+                confidence = "MODERATE"
+            else:
+                confidence = "INCONCLUSIVE"
+
+            # ── Cross-quartile style-shift flag ───────────────────────────
+            shift_note = ""
+            if prev_winner and prev_winner != winner_name:
+                shift_note = f"  [STYLE SHIFT: {prev_winner} -> {winner_name}]"
+            prev_winner = winner_name
+
+            # ── Report line ───────────────────────────────────────────────
+            line = (
+                f"  {book.capitalize()} Q{q + 1}:  "
+                f"Dominant Style = {winner_name}  "
+                f"(MPAR={winner_mpar:.3f}, {vs_random:.1f}x rand).  "
+                f"Volatility Index = {vol_pct:.1f}% anomalous chunks.  "
+                f"Verdict: {homogeneity} [{confidence}]."
+                + shift_note
+            )
+            report_lines.append(line)
+
+            quartile_records.append({
+                "quartile":             label,
+                "book":                 book,
+                "q_index":              q + 1,
+                "n_batches":            n_q_batches,
+                # Metric 1 — Dominant Stylistic Affinity
+                "dominant_impostor":    winner_name,
+                "dominant_mpar":        round(winner_mpar, 5),
+                "vs_random":            round(vs_random, 3),
+                "confidence":           confidence,
+                # Metric 2 — Redaction / Volatility Index
+                "volatility_index_pct": round(vol_pct, 2),
+                "n_anomalous_batches":  n_anom,
+                # Metric 3 — Homogeneity Score
+                "homogeneity_score":    homogeneity,
+                "margin_1st_2nd":       round(margin, 5),
+                "second_impostor":      second_name,
+                "second_mpar":          round(second_mpar, 5),
+                # Style shift flag
+                "style_shift":          bool(shift_note),
+                # Full impostor breakdown
+                "per_impostor_mpar":    {
+                    profile_names[i]: round(float(q_mpar[i]), 5)
+                    for i in range(n_impostors)
+                },
+            })
+
+        report_lines.append("")
+
+    # ── Legend ───────────────────────────────────────────────────────────────
+    report_lines += [
+        "=" * 72,
+        "LEGEND",
+        "  UNIFIED             — margin(1st, 2nd MPAR) >= 0.15",
+        "  MODERATELY UNIFIED  — margin >= 0.05",
+        "  HIGHLY COMPOSITE    — margin <  0.05  (votes fragmented across impostors)",
+        "  STRONG              — dominant MPAR >= 2.0x random baseline",
+        "  MODERATE            — dominant MPAR >= 1.5x random baseline",
+        "  INCONCLUSIVE        — dominant MPAR <  1.5x random baseline",
+        "  [STYLE SHIFT]       — dominant impostor changed vs. previous quartile",
+        "=" * 72,
+    ]
+
+    # ── Save text report ──────────────────────────────────────────────────────
+    txt_path = results_dir / "16_final_verdict_report.txt"
+    txt_path.write_text("\n".join(report_lines), encoding="utf-8")
+    logger.info("Saved Final Judgment Report  -> %s", txt_path)
+
+    # ── Save JSON report ──────────────────────────────────────────────────────
+    json_payload = {
+        "method":          "Target Quartile Splitting + MPAR Verdict Engine",
+        "n_books":         len(book_names),
+        "n_quartiles":     len(quartile_records),
+        "random_baseline": round(random_base, 4),
+        "quartiles":       quartile_records,
+    }
+    json_path = results_dir / "16_final_verdict_report.json"
+    json_path.write_text(_jv.dumps(json_payload, indent=2), encoding="utf-8")
+    logger.info("Saved Final Judgment JSON    -> %s", json_path)
+
+    # ── Plot 11a (updated): 20-quartile MPAR heatmap ─────────────────────────
+    qm = np.array(quartile_mpar_plot)   # (20, n_impostors)
+
+    fig_h, ax_h = plt.subplots(
+        figsize=(max(10, n_impostors * 0.9), max(8, len(quartile_labels_plot) * 0.55))
+    )
+    im_h = ax_h.imshow(qm, cmap="YlOrRd", vmin=0, aspect="auto")
+    ax_h.set_xticks(range(n_impostors))
+    ax_h.set_yticks(range(len(quartile_labels_plot)))
+    ax_h.set_xticklabels(profile_names, rotation=40, ha="right", fontsize=9)
+    ax_h.set_yticklabels(quartile_labels_plot, fontsize=8)
+    ax_h.set_xlabel("Impostor")
+    ax_h.set_ylabel("Torah Book — Quartile")
+    ax_h.set_title(
+        "Quartile-Level MPAR Heatmap — Mean Pairwise Attribution Rate\n"
+        f"20 segments (5 books x 4 quartiles)  |  "
+        f"Random baseline = {random_base:.3f}  |  Higher = stronger affinity"
+    )
+    # Draw bold horizontal lines between books
+    for bi in range(1, len(book_names)):
+        ax_h.axhline(bi * 4 - 0.5, color="black", linewidth=2.0)
+
+    for ri in range(len(quartile_labels_plot)):
+        for ci in range(n_impostors):
+            v = float(qm[ri, ci])
+            ax_h.text(
+                ci, ri, f"{v:.3f}",
+                ha="center", va="center",
+                color="white" if v > 0.12 else "black",
+                fontsize=6,
+            )
+
+    fig_h.colorbar(im_h, ax=ax_h, shrink=0.6, label="MPAR")
+    fig_h.tight_layout()
+    heatmap_path = results_dir / "tournament" / "11a_quartile_heatmap.png"
+    heatmap_path.parent.mkdir(exist_ok=True)
+    fig_h.savefig(heatmap_path, dpi=120)
+    plt.close(fig_h)
+    logger.info("Saved quartile MPAR heatmap  -> %s", heatmap_path)
+
+    # ── Console summary ───────────────────────────────────────────────────────
+    logger.info("")
+    logger.info("=" * 68)
+    logger.info("FINAL JUDGMENT — QUARTILE SUMMARY")
+    logger.info("=" * 68)
+    for rec in quartile_records:
+        logger.info(
+            "  %-16s  %s  MPAR=%.3f (%s)  Vol=%.1f%%  %s",
+            rec["quartile"],
+            rec["dominant_impostor"],
+            rec["dominant_mpar"],
+            rec["confidence"],
+            rec["volatility_index_pct"],
+            rec["homogeneity_score"],
+        )
+    logger.info("=" * 68)
+
+
 # =========================
 # Main
 # =========================
@@ -2416,7 +2693,7 @@ def main():
     logger.info("STEP 11 -- Pair Tournament vote aggregation across all %d pairs",
                 len(pair_list))
     logger.info("=" * 68)
-    run_pair_tournament(
+    _vote_matrix_step11 = run_pair_tournament(
         encoder=encoder,
         tokenizer=tokenizer,
         device=device,
@@ -3020,6 +3297,21 @@ def main():
                    bbox_inches="tight")
     plt.close(_fig_v)
     logger.info("Saved final attribution summary → 16_final_attribution.png")
+
+    # ---- Step 17: Final Verdict Engine (Target Quartile Splitting)
+    logger.info("=" * 68)
+    logger.info("STEP 17 -- Final Verdict Engine (quartile-level analysis, 20 segments)")
+    logger.info("=" * 68)
+    generate_final_verdict(
+        vote_matrix=_vote_matrix_step11,
+        n_pairs=len(pair_list),
+        if_labels=if_labels,
+        book_names=book_names,
+        book_lengths=book_lengths,
+        profile_names=profile_names,
+        results_dir=results,
+        logger=logger,
+    )
 
     # ---- Summary
     logger.info("=" * 68)
