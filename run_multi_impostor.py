@@ -1470,6 +1470,182 @@ def plot_dtw_if_summary(
 
 
 # ============================================================
+# CHAPTER-LEVEL DTW-IF SCORING
+# ============================================================
+
+# Known chapter counts for the 5 Torah target books.
+# Used to split each book's DTW signal into chapter-sized segments.
+BOOK_N_CHAPTERS: Dict[str, int] = {
+    "genesis":      50,
+    "exodus":       40,
+    "leviticus":    27,
+    "numbers":      36,
+    "deuteronomy":  34,
+}
+
+
+def compute_chapter_dtw_if_scores(
+    torah_pair_signals: dict,
+    pair_list: list,
+    profile_names: List[str],
+    book_names: List[str],
+    iso_dtw,               # fitted IsolationForest (45-D DTW space)
+    smoothing_window: int,
+) -> Dict[str, List[float]]:
+    """Compute a DTW-IF anomaly score for every chapter of every Torah book.
+
+    For each chapter we build the same 45-D DTW feature vector used for the
+    book-level IF, but restricted to the chapter's slice of the signal.
+    Chapters are approximated by dividing each book's signal into N equal
+    consecutive segments where N = BOOK_N_CHAPTERS[book] (or 4 if unknown).
+
+    Returns
+    -------
+    Dict mapping book_name -> list of per-chapter IF scores (float).
+    Length of each list = number of chapters for that book.
+    """
+    n_pairs = len(pair_list)
+    chapter_scores: Dict[str, List[float]] = {}
+
+    for book in book_names:
+        n_chap = BOOK_N_CHAPTERS.get(book, 4)
+
+        # Collect the full signal length for this book (from any available pair)
+        n_windows = 0
+        for pidx in range(n_pairs):
+            sig = torah_pair_signals.get(pidx, {}).get(book)
+            if sig is not None and len(sig) > 1:
+                n_windows = len(sig)
+                break
+
+        if n_windows < n_chap:
+            # Too few windows to split into chapters — fall back to 1 score
+            chapter_scores[book] = [0.0] * n_chap
+            continue
+
+        # Chapter boundary indices in window-index space
+        ch_bounds = [int(round(c * n_windows / n_chap)) for c in range(n_chap + 1)]
+
+        feats = []  # one 45-D vector per chapter
+        for c in range(n_chap):
+            lo, hi = ch_bounds[c], ch_bounds[c + 1]
+            feat = np.zeros(n_pairs)
+            for pidx, (name_a, name_b) in enumerate(pair_list):
+                raw_sig = torah_pair_signals.get(pidx, {}).get(book)
+                if raw_sig is None or len(raw_sig) < 2:
+                    continue
+                # Extract chapter slice then smooth
+                slice_ = np.array(raw_sig[lo:hi])
+                if len(slice_) < 2:
+                    continue
+                sig_s = smooth_signal(slice_, window=min(smoothing_window, len(slice_)))
+
+                # Reference signals (full impostor signals)
+                raw_a = torah_pair_signals.get(pidx, {}).get(name_a)
+                raw_b = torah_pair_signals.get(pidx, {}).get(name_b)
+                if raw_a is None or raw_b is None or len(raw_a) < 2 or len(raw_b) < 2:
+                    continue
+                ref_a = smooth_signal(raw_a, window=smoothing_window)
+                ref_b = smooth_signal(raw_b, window=smoothing_window)
+
+                _, dist_a = align_with_dtw(sig_s, ref_a, window_size=None)
+                _, dist_b = align_with_dtw(sig_s, ref_b, window_size=None)
+                feat[pidx] = min(dist_a, dist_b)
+
+            feats.append(feat)
+
+        X_chap = np.array(feats)                          # (n_chap, 45)
+        scores = iso_dtw.decision_function(X_chap)        # (n_chap,)
+        chapter_scores[book] = scores.tolist()
+
+    return chapter_scores
+
+
+def plot_chapter_dtw_if(
+    chapter_scores: Dict[str, List[float]],
+    book_names: List[str],
+    out_path,
+) -> None:
+    """Plot 14 (chapter-level): one IF score bar per chapter across all Torah books.
+
+    Layout: 187 bars total (50+40+27+36+34), colored by book, with bold vertical
+    separators between books and a dashed decision boundary at y=0.
+    """
+    book_colors = {
+        "genesis":     "#4878d0",
+        "exodus":      "#ee854a",
+        "leviticus":   "#6acc65",
+        "numbers":     "#d65f5f",
+        "deuteronomy": "#956cb4",
+    }
+    default_colors = ["#4878d0", "#ee854a", "#6acc65", "#d65f5f", "#956cb4",
+                      "#8c613c", "#dc7ec0", "#797979", "#d5bb67", "#82c6e2"]
+
+    # Flatten all scores + build x-axis metadata
+    all_scores, bar_colors, x_labels, book_sep_x = [], [], [], []
+    x = 0
+    for bi, book in enumerate(book_names):
+        scores = chapter_scores.get(book, [])
+        color  = book_colors.get(book, default_colors[bi % len(default_colors)])
+        n_ch   = len(scores)
+        book_sep_x.append(x - 0.5)
+        for ci, sc in enumerate(scores):
+            all_scores.append(sc)
+            bar_colors.append(color)
+            # Label every 5th chapter to avoid clutter
+            x_labels.append(f"{ci + 1}" if (ci + 1) % 5 == 1 else "")
+            x += 1
+
+    n_bars = len(all_scores)
+    fig, ax = plt.subplots(figsize=(max(16, n_bars * 0.12), 5))
+
+    xs = np.arange(n_bars)
+    bars = ax.bar(xs, all_scores, color=bar_colors, width=0.85, linewidth=0)
+
+    # Decision boundary
+    ax.axhline(0, color="black", linewidth=1.2, linestyle="--", label="IF boundary (σ=0)")
+
+    # Book separators
+    for sx in book_sep_x[1:]:
+        ax.axvline(sx, color="black", linewidth=1.5)
+
+    # Book labels centred above each group
+    prev = 0
+    for bi, book in enumerate(book_names):
+        n_ch = len(chapter_scores.get(book, []))
+        mid  = prev + n_ch / 2 - 0.5
+        ax.text(mid, ax.get_ylim()[1] if ax.get_ylim()[1] > 0 else 0.15,
+                book.capitalize(), ha="center", va="bottom",
+                fontsize=9, fontweight="bold",
+                color=book_colors.get(book, "black"))
+        prev += n_ch
+
+    ax.set_xticks(xs)
+    ax.set_xticklabels(x_labels, fontsize=6, rotation=0)
+    ax.set_xlabel("Chapter (within each book)", fontsize=10)
+    ax.set_ylabel("DTW-IF Score  σ(chapter)", fontsize=10)
+    ax.set_title(
+        "Chapter-Level DTW Isolation Forest Scores\n"
+        "σ > 0 = in-distribution (Classical BH style)   |   σ < 0 = anomalous",
+        fontsize=11,
+    )
+    ax.legend(fontsize=8)
+
+    # Color legend for books
+    from matplotlib.patches import Patch
+    legend_patches = [
+        Patch(facecolor=book_colors.get(b, default_colors[i % len(default_colors)]),
+              label=b.capitalize())
+        for i, b in enumerate(book_names)
+    ]
+    ax.legend(handles=legend_patches, loc="upper right", fontsize=8, ncol=len(book_names))
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=130, bbox_inches="tight")
+    plt.close(fig)
+
+
+# ============================================================
 # VERDICT ENGINE — Target Quartile Splitting & Final Judgment
 # ============================================================
 
@@ -2809,9 +2985,27 @@ def main():
         random_state=42,
     )
     iso_dtw.fit(X_imp_dtw)
-    imp_dtw_if_scores = iso_dtw.decision_function(X_imp_dtw)
+    imp_dtw_if_scores   = iso_dtw.decision_function(X_imp_dtw)
     torah_dtw_if_scores = iso_dtw.decision_function(X_torah_dtw)
     torah_dtw_if_labels = iso_dtw.predict(X_torah_dtw)   # +1=normal / -1=anomaly
+
+    # ── Chapter-level DTW-IF scores (Plot 14) ───────────────────────────
+    logger.info("Computing chapter-level DTW-IF scores (%d books) ...",
+                len(book_names))
+    chapter_dtw_if_scores = compute_chapter_dtw_if_scores(
+        torah_pair_signals=torah_pair_signals,
+        pair_list=pair_list,
+        profile_names=profile_names,
+        book_names=book_names,
+        iso_dtw=iso_dtw,
+        smoothing_window=SMOOTHING_WINDOW,
+    )
+    plot_chapter_dtw_if(
+        chapter_scores=chapter_dtw_if_scores,
+        book_names=book_names,
+        out_path=results / "14_isolation_forest.png",
+    )
+    logger.info("Saved chapter-level DTW-IF plot -> 14_isolation_forest.png")
 
     logger.info("DTW-IF impostor self-scores: mean=%.4f  min=%.4f  max=%.4f",
                 float(imp_dtw_if_scores.mean()),
@@ -2884,7 +3078,9 @@ def main():
     _dtw_json_path.write_text(_json_dtw.dumps(_dtw_payload, indent=2))
     logger.info("Saved DTW-IF results → %s", _dtw_json_path)
 
-    # ── Plot 14: DTW-IF summary (replaces old JSD-IF timeline) ──────────
+    # ── Plot 14b: book-level DTW-IF bar + table (kept for reference) ────
+    # Plot 14 (chapter-level) is generated earlier in Step 12 immediately
+    # after iso_dtw.fit(), so it is already saved as 14_isolation_forest.png.
     plot_dtw_if_summary(
         book_names       = book_names,
         profile_names    = profile_names,
@@ -2892,9 +3088,10 @@ def main():
         imp_dtw_if_scores   = imp_dtw_if_scores,
         torah_dtw_if_labels = torah_dtw_if_labels,
         book_dtw_votes   = book_dtw_votes,
-        out_path         = results / "14_isolation_forest.png",
+        out_path         = results / "14b_dtw_if_book_summary.png",
     )
-    logger.info("Saved DTW-IF summary → %s", results / "14_isolation_forest.png")
+    logger.info("Saved book-level DTW-IF summary → %s",
+                results / "14b_dtw_if_book_summary.png")
 
     # ── Graph 12a: DTW-IF anomaly scores (all 15 texts) ─────────────────
     # Bar chart: impostors (blue) + Torah books (red/green) vs. decision boundary
