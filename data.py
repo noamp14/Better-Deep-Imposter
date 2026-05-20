@@ -25,6 +25,11 @@ SEFARIA_BASE = "https://www.sefaria.org/api/texts"
 DEFAULT_TIMEOUT = 30       # seconds per HTTP request
 INTER_REQUEST_DELAY = 0.3  # seconds between chapter requests (rate-limit etiquette)
 
+# Marker inserted between chapters in chaptered corpus files.
+# Chosen to be invisible to Hebrew tokenisers (pure ASCII, never appears in
+# cleaned Hebrew text) so split("\n" + CHAPTER_SEP + "\n") is unambiguous.
+CHAPTER_SEP = "<<<CHAPTER_BREAK>>>"
+
 
 def _flatten_nested(nested: Union[str, list]) -> str:
     """Flatten Sefaria's nested Hebrew arrays into one string.
@@ -208,6 +213,102 @@ def fetch_sefaria_book_safe(
             continue
         return text, ref
     return None, None
+
+
+def fetch_sefaria_book_chaptered(
+    ref: str,
+    max_chapters: int = 120,
+    timeout: int = DEFAULT_TIMEOUT,
+    delay: float = INTER_REQUEST_DELAY,
+) -> list[str]:
+    """Like fetch_sefaria_book but returns one cleaned string **per chapter**.
+
+    Each element of the returned list corresponds to one non-empty Sefaria
+    chapter. The caller can join them with CHAPTER_SEP to produce a chaptered
+    corpus file, or process each chapter independently.
+
+    Returns
+    -------
+    list[str]
+        Cleaned, whitespace-normalised Hebrew text for each chapter.
+        Empty chapters (Genizah gaps, numbering holes) are skipped.
+
+    Raises
+    ------
+    RuntimeError
+        If no chapters contained Hebrew content.
+    """
+    logger.info("Fetching %r chapter-by-chapter (chaptered mode)", ref)
+    chapters: list[str] = []
+    last_hit = 0
+
+    for ch in range(1, max_chapters + 1):
+        chapter_ref = f"{ref}.{ch}"
+        try:
+            raw = _fetch_chapter_raw(chapter_ref, timeout)
+        except requests.HTTPError as exc:
+            logger.warning("HTTP %s for %s — stopping", exc.response.status_code, chapter_ref)
+            break
+
+        if raw.strip():
+            cleaned = normalize_whitespace(clean_hebrew(raw))
+            if cleaned:
+                chapters.append(cleaned)
+                last_hit = ch
+
+        if ch - last_hit >= 8:
+            logger.info("%s: stopping after 8 empty chapters past ch.%d", ref, last_hit)
+            break
+
+        if delay:
+            time.sleep(delay)
+
+    if not chapters:
+        raise RuntimeError(f"Sefaria returned no Hebrew for any chapter of {ref!r}")
+
+    logger.info("Fetched %r: %d chapters", ref, len(chapters))
+    return chapters
+
+
+def save_chaptered_corpus(chapters: list[str], path: Union[str, Path]) -> Path:
+    """Save a list of chapter strings as a single file with CHAPTER_SEP markers.
+
+    The resulting file can be split back into chapters with load_book_chapters().
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = f"\n{CHAPTER_SEP}\n".join(chapters)
+    path.write_text(content, encoding="utf-8")
+    logger.info("Wrote %d chapters (%d chars) to %s", len(chapters), len(content), path)
+    return path
+
+
+def load_book_chapters(path: Union[str, Path]) -> list[str]:
+    """Load a chaptered corpus file and return one string per chapter.
+
+    Expects the file was saved by save_chaptered_corpus() with CHAPTER_SEP
+    markers between chapters.
+
+    Returns
+    -------
+    list[str]
+        One cleaned Hebrew string per chapter, in order.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the chaptered file does not exist (run fetch_corpora.py --chaptered first).
+    """
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Chaptered corpus not found: {path}\n"
+            f"Run:  python fetch_corpora.py --chaptered"
+        )
+    content = path.read_text(encoding="utf-8")
+    chapters = [c.strip() for c in content.split(CHAPTER_SEP) if c.strip()]
+    logger.info("Loaded %d chapters from %s", len(chapters), path)
+    return chapters
 
 
 def fetch_sefaria(ref: str, timeout: int = DEFAULT_TIMEOUT) -> str:

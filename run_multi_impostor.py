@@ -48,7 +48,7 @@ from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
 from config import IMPOSTOR_BOOKS, TARGET_BOOKS, TRAIN_FRACTION
-from data import load_corpus
+from data import load_corpus, load_book_chapters, CHAPTER_SEP
 from distances import jsd_gaussian
 from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
@@ -1484,75 +1484,182 @@ BOOK_N_CHAPTERS: Dict[str, int] = {
 }
 
 
+def _embed_text_batches(
+    text: str,
+    tokenizer,
+    encoder,
+    head_bank,
+    device,
+    chunk_size: int,
+    mc_passes: int,
+) -> tuple:
+    """Embed a raw text string into per-batch (mus, vars_) dicts.
+
+    Returns (mus, vars_) where each is {book_name -> tensor(n_batches, hidden)},
+    or (None, None) if the text is too short to produce even one batch.
+    """
+    from model import mc_forward  # local import to avoid circular dep
+    from preprocessing import clean_hebrew
+
+    text = clean_hebrew(text)
+    tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
+    batches = chunk_tokens(tokens, chunk_size)
+    if not batches:
+        return None, None
+
+    pad_id = tokenizer.pad_token_id or 0
+    all_books = list(head_bank.mean_heads.keys())
+    mus   = {b: [] for b in all_books}
+    vars_ = {b: [] for b in all_books}
+
+    encoder.eval()
+    head_bank.eval()
+    with torch.no_grad():
+        for ch in batches:
+            pm   = pad_and_mask(ch, chunk_size, pad_id=pad_id)
+            ids  = pm["input_ids"].unsqueeze(0).to(device)
+            mask = pm["attention_mask"].unsqueeze(0).to(device)
+            for b in all_books:
+                mu, total_var = mc_forward(
+                    ids, mask, encoder, head_bank, b, n_passes=mc_passes
+                )
+                mus[b].append(mu)
+                vars_[b].append(total_var)
+
+    mus   = {b: torch.stack(mus[b])   for b in all_books}
+    vars_ = {b: torch.stack(vars_[b]) for b in all_books}
+    return mus, vars_
+
+
 def compute_chapter_dtw_if_scores(
-    torah_pair_signals: dict,
+    tokenizer,
+    encoder,
+    head_bank,
+    device,
+    profiles: Dict[str, "AuthorProfile"],
     pair_list: list,
     profile_names: List[str],
+    impostor_pair_signals: dict,
     book_names: List[str],
     iso_dtw,               # fitted IsolationForest (45-D DTW space)
     smoothing_window: int,
+    chunk_size: int,
+    mc_passes: int = 30,
 ) -> Dict[str, List[float]]:
     """Compute a DTW-IF anomaly score for every chapter of every Torah book.
 
-    For each chapter we build the same 45-D DTW feature vector used for the
-    book-level IF, but restricted to the chapter's slice of the signal.
-    Chapters are approximated by dividing each book's signal into N equal
-    consecutive segments where N = BOOK_N_CHAPTERS[book] (or 4 if unknown).
+    Each chapter is treated as an INDEPENDENT document:
+      1. Load chapter texts from corpora/{book}_chaptered.txt (CHAPTER_SEP delimited).
+         Falls back to uniform token splitting if the file does not exist.
+      2. For each chapter: tokenize → embed via MsBERT → compute JSD against all
+         impostor profiles → build sliding-window pair signals → compute 45-D DTW
+         feature vector → score with iso_dtw.
 
     Returns
     -------
     Dict mapping book_name -> list of per-chapter IF scores (float).
-    Length of each list = number of chapters for that book.
+    Length of each list = actual number of chapters loaded.
     """
     n_pairs = len(pair_list)
     chapter_scores: Dict[str, List[float]] = {}
 
+    # Precompute reference impostor signals (smoothed) for every pair
+    ref_signals: Dict[int, Dict[str, np.ndarray]] = {}
+    for pidx, (name_a, name_b) in enumerate(pair_list):
+        raw_a = impostor_pair_signals.get(pidx, {}).get(name_a)
+        raw_b = impostor_pair_signals.get(pidx, {}).get(name_b)
+        if raw_a is not None and len(raw_a) >= 2:
+            ref_a = smooth_signal(np.array(raw_a), window=smoothing_window)
+        else:
+            ref_a = None
+        if raw_b is not None and len(raw_b) >= 2:
+            ref_b = smooth_signal(np.array(raw_b), window=smoothing_window)
+        else:
+            ref_b = None
+        ref_signals[pidx] = {name_a: ref_a, name_b: ref_b}
+
     for book in book_names:
-        n_chap = BOOK_N_CHAPTERS.get(book, 4)
+        chaptered_path = Path(f"corpora/{book}_chaptered.txt")
 
-        # Collect the full signal length for this book (from any available pair)
-        n_windows = 0
-        for pidx in range(n_pairs):
-            sig = torah_pair_signals.get(pidx, {}).get(book)
-            if sig is not None and len(sig) > 1:
-                n_windows = len(sig)
-                break
-
-        if n_windows < n_chap:
-            # Too few windows to split into chapters — fall back to 1 score
-            chapter_scores[book] = [0.0] * n_chap
-            continue
-
-        # Chapter boundary indices in window-index space
-        ch_bounds = [int(round(c * n_windows / n_chap)) for c in range(n_chap + 1)]
+        # ── Load chapter texts ─────────────────────────────────────────────
+        try:
+            chapter_texts = load_book_chapters(chaptered_path)
+        except FileNotFoundError:
+            # Fall back: split whole-book token stream uniformly
+            import logging as _log
+            _log.getLogger("deep_impostor").warning(
+                "Chapter file not found for %s — falling back to uniform split "
+                "(run `python fetch_corpora.py --chaptered` for exact chapters).",
+                book,
+            )
+            from preprocessing import clean_hebrew
+            raw_text = clean_hebrew(load_corpus(f"corpora/{book}.txt"))
+            tokens   = tokenizer(raw_text, add_special_tokens=False)["input_ids"]
+            n_chap   = BOOK_N_CHAPTERS.get(book, 4)
+            n_tok    = len(tokens)
+            size     = max(1, n_tok // n_chap)
+            chapter_texts = [
+                tokenizer.decode(tokens[i * size: (i + 1) * size])
+                for i in range(n_chap)
+            ]
 
         feats = []  # one 45-D vector per chapter
-        for c in range(n_chap):
-            lo, hi = ch_bounds[c], ch_bounds[c + 1]
+        for c_idx, chap_text in enumerate(chapter_texts):
+            mus_c, vars_c = _embed_text_batches(
+                chap_text, tokenizer, encoder, head_bank,
+                device, chunk_size, mc_passes,
+            )
+            if mus_c is None:
+                # Chapter too short — use zero feature vector
+                feats.append(np.zeros(n_pairs))
+                continue
+
+            # Build one sliding-window signal per pair for this chapter
             feat = np.zeros(n_pairs)
             for pidx, (name_a, name_b) in enumerate(pair_list):
-                raw_sig = torah_pair_signals.get(pidx, {}).get(book)
-                if raw_sig is None or len(raw_sig) < 2:
+                ref_a = ref_signals[pidx].get(name_a)
+                ref_b = ref_signals[pidx].get(name_b)
+                if ref_a is None or ref_b is None:
                     continue
-                # Extract chapter slice then smooth
-                slice_ = np.array(raw_sig[lo:hi])
-                if len(slice_) < 2:
-                    continue
-                sig_s = smooth_signal(slice_, window=min(smoothing_window, len(slice_)))
 
-                # Reference signals (full impostor signals)
-                raw_a = torah_pair_signals.get(pidx, {}).get(name_a)
-                raw_b = torah_pair_signals.get(pidx, {}).get(name_b)
-                if raw_a is None or raw_b is None or len(raw_a) < 2 or len(raw_b) < 2:
-                    continue
-                ref_a = smooth_signal(raw_a, window=smoothing_window)
-                ref_b = smooth_signal(raw_b, window=smoothing_window)
+                # Compute JSD of each batch in this chapter vs. both impostors.
+                # Each impostor has its own projection head: embed chapter via
+                # head_A to compare against profile_A, head_B for profile_B.
+                prof_a = profiles[name_a]
+                prof_b = profiles[name_b]
+                mu_ca  = mus_c[name_a]    # chapter embedded via impostor-A head
+                var_ca = vars_c[name_a]
+                mu_cb  = mus_c[name_b]    # chapter embedded via impostor-B head
+                var_cb = vars_c[name_b]
 
+                n_bat = mu_ca.shape[0]
+                mu_a_exp  = prof_a.mu.unsqueeze(0).expand(n_bat, -1)
+                var_a_exp = prof_a.var.unsqueeze(0).expand(n_bat, -1)
+                mu_b_exp  = prof_b.mu.unsqueeze(0).expand(n_bat, -1)
+                var_b_exp = prof_b.var.unsqueeze(0).expand(n_bat, -1)
+
+                jsd_a = jsd_gaussian(mu_ca, var_ca, mu_a_exp, var_a_exp).cpu().numpy()
+                jsd_b = jsd_gaussian(mu_cb, var_cb, mu_b_exp, var_b_exp).cpu().numpy()
+
+                # Sliding-window group signal (BATCHES_PER_CHUNK window)
+                _windows = sliding_window_chunks((jsd_a < jsd_b).tolist(), BATCHES_PER_CHUNK)
+                raw_sig  = [float(np.mean(w)) for w in _windows]
+                if len(raw_sig) < 2:
+                    # Not enough batches for DTW — use mean JSD ratio
+                    feat[pidx] = float(np.mean(jsd_a) / (np.mean(jsd_b) + 1e-9))
+                    continue
+
+                sig_s = smooth_signal(np.array(raw_sig),
+                                      window=min(smoothing_window, len(raw_sig)))
                 _, dist_a = align_with_dtw(sig_s, ref_a, window_size=None)
                 _, dist_b = align_with_dtw(sig_s, ref_b, window_size=None)
                 feat[pidx] = min(dist_a, dist_b)
 
             feats.append(feat)
+
+        if not feats:
+            chapter_scores[book] = []
+            continue
 
         X_chap = np.array(feats)                          # (n_chap, 45)
         scores = iso_dtw.decision_function(X_chap)        # (n_chap,)
@@ -2992,13 +3099,21 @@ def main():
     # ── Chapter-level DTW-IF scores (Plot 14) ───────────────────────────
     logger.info("Computing chapter-level DTW-IF scores (%d books) ...",
                 len(book_names))
+    profiles_dict = {p.name: p for p in profiles}
     chapter_dtw_if_scores = compute_chapter_dtw_if_scores(
-        torah_pair_signals=torah_pair_signals,
+        tokenizer=tokenizer,
+        encoder=encoder,
+        head_bank=head_bank,
+        device=device,
+        profiles=profiles_dict,
         pair_list=pair_list,
         profile_names=profile_names,
+        impostor_pair_signals=impostor_pair_signals,
         book_names=book_names,
         iso_dtw=iso_dtw,
         smoothing_window=SMOOTHING_WINDOW,
+        chunk_size=CHUNK_SIZE,
+        mc_passes=30,
     )
     plot_chapter_dtw_if(
         chapter_scores=chapter_dtw_if_scores,
