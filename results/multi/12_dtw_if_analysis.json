@@ -2,11 +2,11 @@
   "method": "DTW-IF  (thesis Shulman-Anteby \u00a72.1.4-2.1.5)",
   "n_pairs": 45,
   "torah_if_scores": {
-    "genesis": 0.05366,
-    "exodus": 0.05721,
-    "leviticus": 0.06996,
-    "numbers": 0.05807,
-    "deuteronomy": 0.04065
+    "genesis": 0.05737,
+    "exodus": 0.05759,
+    "leviticus": 0.07322,
+    "numbers": 0.06016,
+    "deuteronomy": 0.04152
   },
   "torah_if_labels": {
     "genesis": 1,
@@ -16,16 +16,16 @@
     "deuteronomy": 1
   },
   "impostor_if_scores": {
-    "isaiah": -0.02466,
-    "jeremiah": 0.00274,
-    "ezekiel": 0.05996,
-    "amos": 0.08381,
-    "psalms": 0.04959,
-    "proverbs": 0.04965,
-    "job": 0.11615,
-    "samuel": 0.03058,
-    "kings": 0.05323,
-    "ben_sira": 0.09715
+    "isaiah": -0.0204,
+    "jeremiah": 0.00227,
+    "ezekiel": 0.06046,
+    "amos": 0.09244,
+    "psalms": 0.04427,
+    "proverbs": 0.05341,
+    "job": 0.11963,
+    "samuel": 0.03137,
+    "kings": 0.05479,
+    "ben_sira": 0.09935
   },
   "torah_dtw_attribution": {
     "genesis": {
@@ -36,9 +36,9 @@
         "isaiah": 6,
         "jeremiah": 4,
         "ezekiel": 4,
-        "amos": 3,
+        "amos": 4,
         "psalms": 1,
-        "proverbs": 3,
+        "proverbs": 2,
         "job": 7,
         "samuel": 9,
         "kings": 8,
@@ -46,7 +46,7 @@
       }
     },
     "exodus": {
-      "winner": "samuel",
+      "winner": "kings",
       "winner_pairs": 9,
       "winner_share": 0.2,
       "all_votes": {
@@ -57,8 +57,8 @@
         "psalms": 1,
         "proverbs": 2,
         "job": 4,
-        "samuel": 9,
-        "kings": 8,
+        "samuel": 8,
+        "kings": 9,
         "ben_sira": 0
       }
     },
