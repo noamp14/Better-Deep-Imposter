@@ -1673,10 +1673,10 @@ def plot_chapter_dtw_if(
     book_names: List[str],
     out_path,
 ) -> None:
-    """Plot 14 (chapter-level): one IF score bar per chapter across all Torah books.
+    """Plot 14: all 187 chapter scores in one wide bar chart, coloured by book.
 
-    Layout: 187 bars total (50+40+27+36+34), colored by book, with bold vertical
-    separators between books and a dashed decision boundary at y=0.
+    Layout: bars ordered Genesis → Deuteronomy, bold vertical separators between
+    books, chapter numbers on x-axis (every 5th labelled), σ=0 decision boundary.
     """
     book_colors = {
         "genesis":     "#4878d0",
@@ -1685,67 +1685,61 @@ def plot_chapter_dtw_if(
         "numbers":     "#d65f5f",
         "deuteronomy": "#956cb4",
     }
-    default_colors = ["#4878d0", "#ee854a", "#6acc65", "#d65f5f", "#956cb4",
-                      "#8c613c", "#dc7ec0", "#797979", "#d5bb67", "#82c6e2"]
 
-    # Flatten all scores + build x-axis metadata
+    # Flatten scores across all books
     all_scores, bar_colors, x_labels, book_sep_x = [], [], [], []
     x = 0
     for bi, book in enumerate(book_names):
         scores = chapter_scores.get(book, [])
-        color  = book_colors.get(book, default_colors[bi % len(default_colors)])
-        n_ch   = len(scores)
+        color  = book_colors.get(book, "#888888")
         book_sep_x.append(x - 0.5)
         for ci, sc in enumerate(scores):
             all_scores.append(sc)
             bar_colors.append(color)
-            # Label every 5th chapter to avoid clutter
             x_labels.append(f"{ci + 1}" if (ci + 1) % 5 == 1 else "")
             x += 1
 
     n_bars = len(all_scores)
-    fig, ax = plt.subplots(figsize=(max(16, n_bars * 0.12), 5))
+    # 0.18 inches per bar → Genesis 50 bars = 9 in; all 5 books = ~34 in
+    fig, ax = plt.subplots(figsize=(max(20, n_bars * 0.18), 5))
 
     xs = np.arange(n_bars)
-    bars = ax.bar(xs, all_scores, color=bar_colors, width=0.85, linewidth=0)
+    ax.bar(xs, all_scores, color=bar_colors, width=0.8, linewidth=0)
 
-    # Decision boundary
+    # σ=0 decision boundary
     ax.axhline(0, color="black", linewidth=1.2, linestyle="--", label="IF boundary (σ=0)")
 
     # Book separators
     for sx in book_sep_x[1:]:
         ax.axvline(sx, color="black", linewidth=1.5)
 
-    # Book labels centred above each group
+    # Book labels — placed at fixed y above data range (computed after drawing)
+    all_vals = np.array(all_scores)
+    y_top = all_vals.max() * 1.05 if len(all_vals) else 0.1
     prev = 0
-    for bi, book in enumerate(book_names):
+    for book in book_names:
         n_ch = len(chapter_scores.get(book, []))
         mid  = prev + n_ch / 2 - 0.5
-        ax.text(mid, ax.get_ylim()[1] if ax.get_ylim()[1] > 0 else 0.15,
-                book.capitalize(), ha="center", va="bottom",
-                fontsize=9, fontweight="bold",
-                color=book_colors.get(book, "black"))
+        ax.text(mid, y_top, book.capitalize(), ha="center", va="bottom",
+                fontsize=9, fontweight="bold", color=book_colors.get(book, "black"))
         prev += n_ch
 
+    ax.set_xlim(-0.5, n_bars - 0.5)
     ax.set_xticks(xs)
-    ax.set_xticklabels(x_labels, fontsize=6, rotation=0)
-    ax.set_xlabel("Chapter (within each book)", fontsize=10)
+    ax.set_xticklabels(x_labels, fontsize=6)
+    ax.set_xlabel("Chapter number (within each book)", fontsize=10)
     ax.set_ylabel("DTW-IF Score  σ(chapter)", fontsize=10)
     ax.set_title(
-        "Chapter-Level DTW Isolation Forest Scores\n"
+        "Chapter-Level DTW Isolation Forest Scores  (187 chapters: Gen 50 · Exod 40 · Lev 27 · Num 36 · Deut 34)\n"
         "σ > 0 = in-distribution (Classical BH style)   |   σ < 0 = anomalous",
-        fontsize=11,
+        fontsize=10,
     )
-    ax.legend(fontsize=8)
 
-    # Color legend for books
     from matplotlib.patches import Patch
-    legend_patches = [
-        Patch(facecolor=book_colors.get(b, default_colors[i % len(default_colors)]),
-              label=b.capitalize())
-        for i, b in enumerate(book_names)
-    ]
-    ax.legend(handles=legend_patches, loc="upper right", fontsize=8, ncol=len(book_names))
+    ax.legend(
+        handles=[Patch(facecolor=book_colors[b], label=b.capitalize()) for b in book_names],
+        loc="upper right", fontsize=8, ncol=len(book_names),
+    )
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=130, bbox_inches="tight")
@@ -1757,11 +1751,15 @@ def plot_chapter_dtw_if_per_book(
     book_names: List[str],
     out_path,
 ) -> None:
-    """Plot 14c: one subplot per Torah book, chapter scores on y-axis.
+    """Plot 14c: one subplot per Torah book showing every chapter's IF score.
 
-    Shows whether scores are flat (uniform style) or vary chapter-to-chapter.
-    Each panel includes: bars coloured by score sign, mean line, ±1σ band,
-    and the IF decision boundary at y=0.
+    Each panel:
+    - One bar per chapter (x-axis = chapter number 1..N, every chapter shown)
+    - Book colour for positive scores, red for negative (anomalous)
+    - Black horizontal line = book mean
+    - Light grey band = ±1σ around mean
+    - Red dashed line = σ=0 (IF decision boundary)
+    - Min and max chapters annotated
     """
     book_colors = {
         "genesis":     "#4878d0",
@@ -1772,71 +1770,98 @@ def plot_chapter_dtw_if_per_book(
     }
 
     n_books = len(book_names)
-    fig, axes = plt.subplots(1, n_books, figsize=(4 * n_books, 5), sharey=False)
+    # Width proportional to chapter count of each book so bars are same physical size
+    chapter_counts = [len(chapter_scores.get(b, [])) or 1 for b in book_names]
+    total_chapters = sum(chapter_counts)
+    width_ratios   = [c / total_chapters for c in chapter_counts]
+
+    fig, axes = plt.subplots(
+        1, n_books,
+        figsize=(max(24, total_chapters * 0.22), 6),
+        gridspec_kw={"width_ratios": width_ratios},
+        sharey=False,
+    )
     if n_books == 1:
         axes = [axes]
 
     for ax, book in zip(axes, book_names):
         scores = chapter_scores.get(book, [])
+        color  = book_colors.get(book, "#888888")
+
         if not scores:
-            ax.set_title(book.capitalize())
+            ax.set_title(book.capitalize(), fontsize=10)
             ax.text(0.5, 0.5, "no data", ha="center", va="center",
-                    transform=ax.transAxes)
+                    transform=ax.transAxes, fontsize=9, color="grey")
             continue
 
-        xs     = np.arange(len(scores))
+        n_ch   = len(scores)
+        xs     = np.arange(n_ch)          # 0-indexed positions
         vals   = np.array(scores)
-        color  = book_colors.get(book, "#888888")
         mean_v = float(vals.mean())
         std_v  = float(vals.std())
 
-        # Bars — positive scores in book colour, negative in red
-        bar_colors = [color if v >= 0 else "#cc3333" for v in vals]
-        ax.bar(xs, vals, color=bar_colors, width=0.85, linewidth=0, alpha=0.85)
+        # Colour each bar: book colour if positive, red if anomalous
+        colors = [color if v >= 0 else "#cc3333" for v in vals]
+        ax.bar(xs, vals, color=colors, width=0.75, linewidth=0, alpha=0.9)
 
-        # Mean line + ±1σ band
-        ax.axhline(mean_v, color="black", linewidth=1.4, linestyle="-",
-                   label=f"mean={mean_v:.4f}")
-        ax.axhspan(mean_v - std_v, mean_v + std_v, alpha=0.12,
-                   color="black", label=f"±1σ ({std_v:.4f})")
+        # ±1σ band + mean
+        ax.axhspan(mean_v - std_v, mean_v + std_v, alpha=0.13,
+                   color="grey", zorder=0)
+        ax.axhline(mean_v, color="black", linewidth=1.5, linestyle="-",
+                   label=f"mean {mean_v:.4f}")
 
-        # IF decision boundary
+        # σ=0 decision boundary
         ax.axhline(0, color="red", linewidth=1.0, linestyle="--",
-                   label="IF boundary (σ=0)")
+                   label="IF boundary")
 
-        # x-axis: label every 5th chapter
-        tick_pos    = [i for i in range(len(scores)) if (i + 1) % 5 == 1]
-        tick_labels = [str(i + 1) for i in tick_pos]
-        ax.set_xticks(tick_pos)
-        ax.set_xticklabels(tick_labels, fontsize=8)
+        # x-axis: every chapter gets a tick; label every 5th
+        ax.set_xticks(xs)
+        tick_labels = [str(i + 1) if (i + 1) % 5 == 1 else "" for i in range(n_ch)]
+        ax.set_xticklabels(tick_labels, fontsize=7)
+        ax.set_xlim(-0.5, n_ch - 0.5)
 
-        ax.set_title(f"{book.capitalize()}\n({len(scores)} chapters)",
+        ax.set_title(f"{book.capitalize()}  ({n_ch} ch.)",
                      fontsize=10, fontweight="bold", color=color)
-        ax.set_xlabel("Chapter", fontsize=9)
-        ax.set_ylabel("DTW-IF Score σ", fontsize=9)
-        ax.legend(fontsize=7, loc="upper right")
+        ax.set_xlabel("Chapter", fontsize=8)
+        ax.set_ylabel("DTW-IF Score σ", fontsize=8)
 
-        # Annotate min/max chapter
+        # Annotate min + max chapters — offset by a safe fixed fraction of range
+        y_range = vals.max() - vals.min() if vals.max() != vals.min() else 0.01
+        pad     = y_range * 0.3 + 1e-4
+
         i_min = int(np.argmin(vals))
         i_max = int(np.argmax(vals))
+
         ax.annotate(f"ch.{i_min+1}\n{vals[i_min]:.4f}",
                     xy=(i_min, vals[i_min]),
-                    xytext=(i_min, vals[i_min] - std_v * 0.8),
-                    fontsize=7, ha="center", color="#cc3333",
-                    arrowprops=dict(arrowstyle="-", color="#cc3333", lw=0.8))
+                    xytext=(i_min, vals[i_min] - pad),
+                    fontsize=6, ha="center", color="#aa0000",
+                    arrowprops=dict(arrowstyle="-", color="#aa0000", lw=0.7))
         ax.annotate(f"ch.{i_max+1}\n{vals[i_max]:.4f}",
                     xy=(i_max, vals[i_max]),
-                    xytext=(i_max, vals[i_max] + std_v * 0.8),
-                    fontsize=7, ha="center", color="#1a6e1a",
-                    arrowprops=dict(arrowstyle="-", color="#1a6e1a", lw=0.8))
+                    xytext=(i_max, vals[i_max] + pad),
+                    fontsize=6, ha="center", color="#006600",
+                    arrowprops=dict(arrowstyle="-", color="#006600", lw=0.7))
+
+        # ±1σ in legend
+        ax.legend(
+            handles=[
+                ax.get_lines()[0],   # mean line
+                ax.get_lines()[1],   # IF boundary
+                plt.Rectangle((0, 0), 1, 1, fc="grey", alpha=0.25),
+            ],
+            labels=[f"mean={mean_v:.4f}", "IF boundary (σ=0)", f"±1σ ({std_v:.4f})"],
+            fontsize=6, loc="upper right",
+        )
 
     fig.suptitle(
-        "Per-Book Chapter DTW-IF Scores\n"
-        "Black line = mean  |  Grey band = ±1σ  |  Red dashed = IF boundary (σ=0)",
-        fontsize=11, y=1.02,
+        "Per-Book Chapter DTW-IF Scores  —  each bar = one chapter\n"
+        "Positive = in Classical BH distribution  |  Negative = anomalous  |  "
+        "Red dashed = IF boundary (σ=0)",
+        fontsize=10, y=1.01,
     )
     fig.tight_layout()
-    fig.savefig(out_path, dpi=130, bbox_inches="tight")
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
