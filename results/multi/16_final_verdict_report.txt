@@ -1,0 +1,57 @@
+========================================================================
+DEEP IMPOSTOR — FINAL JUDGMENT REPORT  (Quartile-Level Analysis)
+========================================================================
+Torah split into 4 consecutive quartiles per book (20 segments total).
+Random MPAR baseline = 0.1000  |  n_impostors = 10
+n_pairs = 45  (C(n,2) round-robin)
+
+────────────────────────────────────────────────────────────────────────
+BOOK: GENESIS  (534 batches)
+────────────────────────────────────────────────────────────────────────
+  Genesis Q1:  Dominant Style = samuel  (MPAR=0.162, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Genesis Q2:  Dominant Style = samuel  (MPAR=0.178, 1.8x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Genesis Q3:  Dominant Style = samuel  (MPAR=0.181, 1.8x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Genesis Q4:  Dominant Style = samuel  (MPAR=0.179, 1.8x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+
+────────────────────────────────────────────────────────────────────────
+BOOK: EXODUS  (544 batches)
+────────────────────────────────────────────────────────────────────────
+  Exodus Q1:  Dominant Style = samuel  (MPAR=0.175, 1.8x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Exodus Q2:  Dominant Style = samuel  (MPAR=0.172, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Exodus Q3:  Dominant Style = kings  (MPAR=0.160, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: samuel -> kings]
+  Exodus Q4:  Dominant Style = kings  (MPAR=0.175, 1.8x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+
+────────────────────────────────────────────────────────────────────────
+BOOK: LEVITICUS  (327 batches)
+────────────────────────────────────────────────────────────────────────
+  Leviticus Q1:  Dominant Style = kings  (MPAR=0.179, 1.8x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Leviticus Q2:  Dominant Style = kings  (MPAR=0.171, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Leviticus Q3:  Dominant Style = ezekiel  (MPAR=0.148, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [INCONCLUSIVE].  [STYLE SHIFT: kings -> ezekiel]
+  Leviticus Q4:  Dominant Style = ezekiel  (MPAR=0.152, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+
+────────────────────────────────────────────────────────────────────────
+BOOK: NUMBERS  (470 batches)
+────────────────────────────────────────────────────────────────────────
+  Numbers Q1:  Dominant Style = kings  (MPAR=0.179, 1.8x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: ezekiel -> kings]
+  Numbers Q2:  Dominant Style = samuel  (MPAR=0.174, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: kings -> samuel]
+  Numbers Q3:  Dominant Style = samuel  (MPAR=0.173, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Numbers Q4:  Dominant Style = kings  (MPAR=0.172, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: samuel -> kings]
+
+────────────────────────────────────────────────────────────────────────
+BOOK: DEUTERONOMY  (542 batches)
+────────────────────────────────────────────────────────────────────────
+  Deuteronomy Q1:  Dominant Style = samuel  (MPAR=0.159, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: kings -> samuel]
+  Deuteronomy Q2:  Dominant Style = samuel  (MPAR=0.165, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Deuteronomy Q3:  Dominant Style = samuel  (MPAR=0.160, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Deuteronomy Q4:  Dominant Style = samuel  (MPAR=0.167, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+
+========================================================================
+LEGEND
+  UNIFIED             — margin(1st, 2nd MPAR) >= 0.15
+  MODERATELY UNIFIED  — margin >= 0.05
+  HIGHLY COMPOSITE    — margin <  0.05  (votes fragmented across impostors)
+  STRONG              — dominant MPAR >= 2.0x random baseline
+  MODERATE            — dominant MPAR >= 1.5x random baseline
+  INCONCLUSIVE        — dominant MPAR <  1.5x random baseline
+  [STYLE SHIFT]       — dominant impostor changed vs. previous quartile
+========================================================================
