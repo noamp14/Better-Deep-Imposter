@@ -1569,8 +1569,9 @@ def generate_final_verdict(
 
             # ── Metric 1: Dominant Stylistic Affinity (MPAR winner) ──────
             # Window index ≈ batch index (stride-1 windows).
-            w_lo = min(abs_lo, mpar_matrix.shape[0] - 1)
-            w_hi = min(abs_hi, mpar_matrix.shape[0])
+            n_windows = mpar_matrix.shape[0]
+            w_lo = min(abs_lo, max(n_windows - 1, 0))
+            w_hi = min(abs_hi, n_windows)
             if w_hi > w_lo:
                 q_mpar = mpar_matrix[w_lo:w_hi, :].mean(axis=0)  # (n_impostors,)
             else:
