@@ -30,12 +30,21 @@ from config import ALL_CORPORA, TARGET_BOOKS, CorpusSpec
 from data import (
     fetch_sefaria_book,
     fetch_sefaria_book_safe,
-    fetch_sefaria_book_chaptered,
     save_corpus,
     save_chaptered_corpus,
+    CHAPTER_SEP,
 )
 from preprocessing import normalize_whitespace
 from utils import set_seed, setup_logging
+
+# Known chapter counts per Torah book (used for local splitting).
+_CHAPTER_COUNTS: dict[str, int] = {
+    "genesis":     50,
+    "exodus":      40,
+    "leviticus":   27,
+    "numbers":     36,
+    "deuteronomy": 34,
+}
 
 # Book refs that should always be concatenated rather than tried as fallbacks.
 # Key = spec.filename, value = ordered list of Sefaria refs to concatenate.
@@ -91,35 +100,54 @@ def fetch_one(spec: CorpusSpec, out_dir: Path, force: bool, logger: logging.Logg
 
 def fetch_chaptered(spec: CorpusSpec, out_dir: Path, force: bool,
                     logger: logging.Logger) -> Tuple[str, str]:
-    """Fetch a TARGET book chapter-by-chapter and save with CHAPTER_SEP markers.
+    """Split an already-downloaded corpus into N chapters and save with CHAPTER_SEP markers.
 
-    Output file: corpora/{book}_chaptered.txt
+    Reads corpora/{book}.txt (must already exist — run fetch_corpora.py first),
+    splits by character count into N equal segments where N = known chapter count,
+    and writes corpora/{book}_chaptered.txt.
 
-    Each chapter is a separate segment separated by CHAPTER_SEP, allowing the
-    pipeline to treat each chapter as an independent document for IF scoring.
+    No network requests — works fully offline.
     """
-    out_path = out_dir / f"{spec.filename}_chaptered.txt"
+    out_path  = out_dir / f"{spec.filename}_chaptered.txt"
+    src_path  = out_dir / f"{spec.filename}.txt"
 
     if out_path.exists() and not force:
         size = out_path.stat().st_size
-        logger.info("SKIP  %-20s_chaptered exists (%d bytes)", spec.filename, size)
-        return "skipped", f"{size} bytes"
+        n_ch = out_path.read_text(encoding="utf-8").count(CHAPTER_SEP) + 1
+        logger.info("SKIP  %-20s_chaptered exists (%d chapters, %d bytes)",
+                    spec.filename, n_ch, size)
+        return "skipped", f"{n_ch} chapters, {size} bytes"
 
-    if not spec.sefaria_refs:
-        logger.warning("SKIP  %-20s no sefaria_refs (source=file?)", spec.filename)
-        return "skipped", "no sefaria_refs"
+    if not src_path.exists():
+        logger.error("FAIL  %-20s source file not found: %s", spec.filename, src_path)
+        return "failed", f"source not found: {src_path}"
 
-    ref = spec.sefaria_refs[0]
-    logger.info("FETCH %-20s chaptered via %r", spec.filename, ref)
+    n_chap = _CHAPTER_COUNTS.get(spec.filename)
+    if n_chap is None:
+        logger.warning("SKIP  %-20s no chapter count defined", spec.filename)
+        return "skipped", "no chapter count"
 
-    try:
-        chapters = fetch_sefaria_book_chaptered(ref)
-    except Exception as exc:
-        logger.error("FAIL  %-20s chaptered fetch failed: %s", spec.filename, exc)
-        return "failed", str(exc)
+    text = src_path.read_text(encoding="utf-8").strip()
+    size = len(text)
+    chunk = max(1, size // n_chap)
+
+    # Split on word boundaries to avoid cutting mid-word
+    chapters: list[str] = []
+    pos = 0
+    for i in range(n_chap):
+        end = pos + chunk if i < n_chap - 1 else size
+        # Advance end to next whitespace so we don't cut mid-word
+        while end < size and not text[end].isspace():
+            end += 1
+        part = text[pos:end].strip()
+        if part:
+            chapters.append(part)
+        pos = end
 
     save_chaptered_corpus(chapters, out_path)
-    return "ok", f"{len(chapters)} chapters, {out_path.stat().st_size} bytes"
+    logger.info("SPLIT %-20s -> %d chapters from local file (%d chars)",
+                spec.filename, len(chapters), size)
+    return "ok", f"{len(chapters)} chapters from local file"
 
 
 def run(out_dir: Path, force: bool = False, chaptered: bool = False) -> None:
