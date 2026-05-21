@@ -1746,6 +1746,115 @@ def plot_chapter_dtw_if(
     plt.close(fig)
 
 
+def plot_chapter_dtw_if_combined(
+    chapter_scores: Dict[str, List[float]],
+    book_names: List[str],
+    out_path,
+) -> Path:
+    """Plot 14c-combined: one wide figure with one subplot per Torah book.
+
+    Saves: <out_path>  (14c_chapter_scores_per_book.png)
+    Returns the saved Path.
+    """
+    book_colors = {
+        "genesis":     "#4878d0",
+        "exodus":      "#ee854a",
+        "leviticus":   "#6acc65",
+        "numbers":     "#d65f5f",
+        "deuteronomy": "#956cb4",
+    }
+
+    n_books = len(book_names)
+    chapter_counts = [len(chapter_scores.get(b, [])) for b in book_names]
+    total_ch = max(sum(chapter_counts), 1)
+
+    # Width proportional to chapter count; height fixed
+    width_ratios = [max(c, 1) for c in chapter_counts]
+    fig_width = max(18, total_ch * 0.35)
+    fig, axes = plt.subplots(
+        1, n_books,
+        figsize=(fig_width, 5),
+        gridspec_kw={"width_ratios": width_ratios},
+        sharey=False,
+    )
+    if n_books == 1:
+        axes = [axes]
+
+    all_vals_flat = [v for b in book_names for v in chapter_scores.get(b, [])]
+    global_min = min(all_vals_flat) if all_vals_flat else 0
+    global_max = max(all_vals_flat) if all_vals_flat else 1
+
+    for ax, book in zip(axes, book_names):
+        scores = chapter_scores.get(book, [])
+        color  = book_colors.get(book, "#888888")
+        n_ch   = len(scores)
+
+        if not scores:
+            ax.text(0.5, 0.5, f"No data\n{book}", ha="center", va="center",
+                    transform=ax.transAxes, fontsize=10)
+            ax.set_title(book.capitalize(), fontsize=10, fontweight="bold", color=color)
+            continue
+
+        xs   = np.arange(n_ch)
+        vals = np.array(scores)
+        mean_v = float(vals.mean())
+        std_v  = float(vals.std())
+
+        bar_colors = [color if v >= 0 else "#cc3333" for v in vals]
+        ax.bar(xs, vals, color=bar_colors, width=0.75, linewidth=0, alpha=0.9)
+
+        ax.axhspan(mean_v - std_v, mean_v + std_v, alpha=0.15, color="grey", zorder=0)
+        ax.axhline(mean_v, color="black", linewidth=1.5, linestyle="-", zorder=3)
+        ax.axhline(0, color="red", linewidth=1.0, linestyle="--", zorder=3)
+
+        ax.set_xticks(xs)
+        if n_ch <= 30:
+            ax.set_xticklabels([str(i + 1) for i in range(n_ch)], fontsize=7)
+        else:
+            ax.set_xticklabels(
+                [str(i + 1) if (i + 1) % 5 == 1 else "" for i in range(n_ch)],
+                fontsize=7,
+            )
+        ax.set_xlim(-0.5, n_ch - 0.5)
+
+        y_range = vals.max() - vals.min() if vals.max() != vals.min() else 0.01
+        ax.set_ylim(min(0, vals.min()) - y_range * 0.4,
+                    vals.max() + y_range * 0.5)
+
+        # Annotate min + max
+        pad   = y_range * 0.2 + 1e-4
+        i_min = int(np.argmin(vals))
+        i_max = int(np.argmax(vals))
+        ax.annotate(f"ch.{i_min+1}\n{vals[i_min]:.5f}",
+                    xy=(i_min, vals[i_min]),
+                    xytext=(i_min, vals[i_min] - pad),
+                    fontsize=7, ha="center", color="#aa0000", fontweight="bold",
+                    arrowprops=dict(arrowstyle="-", color="#aa0000", lw=0.7))
+        ax.annotate(f"ch.{i_max+1}\n{vals[i_max]:.5f}",
+                    xy=(i_max, vals[i_max]),
+                    xytext=(i_max, vals[i_max] + pad),
+                    fontsize=7, ha="center", color="#005500", fontweight="bold",
+                    arrowprops=dict(arrowstyle="-", color="#005500", lw=0.7))
+
+        ax.set_title(
+            f"{book.capitalize()}  ({n_ch} ch.)\nmean={mean_v:.5f}  σ={std_v:.5f}",
+            fontsize=9, fontweight="bold", color=color,
+        )
+        ax.set_xlabel("Chapter", fontsize=8)
+        ax.set_ylabel("DTW-IF σ", fontsize=8)
+        ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.4)
+
+    fig.suptitle(
+        "Torah Chapter-Level DTW-IF Scores — σ > 0 = in Classical BH distribution   |   σ < 0 = anomalous",
+        fontsize=11, fontweight="bold", y=1.01,
+    )
+    fig.tight_layout()
+    out_path = Path(out_path)
+    fig.savefig(out_path, dpi=130, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
 def plot_chapter_dtw_if_per_book(
     chapter_scores: Dict[str, List[float]],
     book_names: List[str],
@@ -3231,6 +3340,13 @@ def main():
         out_path=results / "14_isolation_forest.png",
     )
     logger.info("Saved chapter-level DTW-IF plot -> 14_isolation_forest.png")
+
+    plot_chapter_dtw_if_combined(
+        chapter_scores=chapter_dtw_if_scores,
+        book_names=book_names,
+        out_path=results / "14c_chapter_scores_per_book.png",
+    )
+    logger.info("Saved combined per-book chapter plot -> 14c_chapter_scores_per_book.png")
 
     saved_per_book = plot_chapter_dtw_if_per_book(
         chapter_scores=chapter_dtw_if_scores,
