@@ -1780,10 +1780,6 @@ def plot_chapter_dtw_if_combined(
     if n_books == 1:
         axes = [axes]
 
-    all_vals_flat = [v for b in book_names for v in chapter_scores.get(b, [])]
-    global_min = min(all_vals_flat) if all_vals_flat else 0
-    global_max = max(all_vals_flat) if all_vals_flat else 1
-
     for ax, book in zip(axes, book_names):
         scores = chapter_scores.get(book, [])
         color  = book_colors.get(book, "#888888")
