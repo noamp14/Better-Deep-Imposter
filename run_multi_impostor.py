@@ -2354,8 +2354,12 @@ def main():
         logger.info("CT7: backbone overridden → %s", MODEL_NAME)
 
     # ── Granularity runs: always use BEREL + adjust CHUNK_SIZE/BATCHES ────
+    # We patch both this module's globals AND the utils module's attributes so
+    # that all downstream code that did `from utils import CHUNK_SIZE` (e.g.
+    # preprocessing, profiles) sees the updated values at call time.
     global CHUNK_SIZE, BATCHES_PER_CHUNK
     if args.granularity:
+        import utils as _utils_mod
         MODEL_NAME = "dicta-il/BEREL"
         if args.granularity == "chapters":
             CHUNK_SIZE = 20
@@ -2363,6 +2367,10 @@ def main():
         else:
             CHUNK_SIZE = 50
             BATCHES_PER_CHUNK = 5
+        # Patch the source module so callers that read utils.CHUNK_SIZE directly
+        # also see the override.
+        _utils_mod.CHUNK_SIZE = CHUNK_SIZE
+        _utils_mod.BATCHES_PER_CHUNK = BATCHES_PER_CHUNK
         logger.info(
             "Granularity=%s: backbone=%s  CHUNK_SIZE=%d  BATCHES_PER_CHUNK=%d",
             args.granularity, MODEL_NAME, CHUNK_SIZE, BATCHES_PER_CHUNK,
@@ -5600,10 +5608,13 @@ def main():
         _gran_avg_ch_len = int(np.mean(_gran_ch_sizes)) if _gran_ch_sizes else 3000
         logger.info("Granularity run: avg chapter length = %d chars", _gran_avg_ch_len)
 
-        def _load_and_cap(path, max_chars):
-            """Load a text file, clean Hebrew, and hard-cap to max_chars."""
+        def _load_and_cap(path, max_chars=None):
+            """Load a text file, clean Hebrew, and hard-cap to max_chars.
+
+            Pass max_chars=None (default) to load the full file with no cap.
+            """
             raw = _clean_heb_gran(path.read_text(encoding="utf-8"))
-            if len(raw) > max_chars:
+            if max_chars is not None and len(raw) > max_chars:
                 raw = raw[:max_chars]
                 sp = raw.rfind(" ")
                 if sp > 0:
@@ -5611,18 +5622,23 @@ def main():
             return raw
 
         def _split_into_chapters(raw_text, chapter_size):
-            """Split a plain text into chapter_size-char chunks."""
+            """Split plain text into chapter_size-char chunks (word-boundary aligned).
+
+            All remaining text is appended as a final (possibly shorter) segment
+            so no content is silently dropped.
+            """
             segs = []
             pos  = 0
-            while pos < len(raw_text) - chapter_size // 2:
+            while pos < len(raw_text):
                 end = min(pos + chapter_size, len(raw_text))
+                # advance to next word boundary to avoid splitting mid-word
                 while end < len(raw_text) and not raw_text[end].isspace():
                     end += 1
-                segs.append(raw_text[pos:end].strip())
+                seg = raw_text[pos:end].strip()
+                if seg:
+                    segs.append(seg)
                 pos = end
-            if pos < len(raw_text):
-                segs.append(raw_text[pos:].strip())
-            return [s for s in segs if s]
+            return segs
 
         # ── Build target list: 5 Torah + Wikipedia + Brenner ─────────
         _gran_targets = {}   # name → {"raw": str, "label": str, "expected": "torah"|"ood"}
@@ -5631,7 +5647,7 @@ def main():
             _gp = Path("corpora") / f"{_gbk}.txt"
             if _gp.exists():
                 _gran_targets[_gbk] = {
-                    "raw":      _load_and_cap(_gp, _gran_avg_len),
+                    "raw":      _load_and_cap(_gp),   # Torah: no cap, use full text
                     "label":    _gbk.capitalize(),
                     "expected": "torah",
                     "chaptered_path": Path("corpora") / f"{_gbk}_chaptered.txt",
@@ -5667,20 +5683,21 @@ def main():
                 _seg_labels = [_tinfo["label"]]
 
             elif _gran == "quarterly":
-                _q_size   = len(_raw) // 4
+                _q_size    = len(_raw) // 4
                 _segments  = []
                 _seg_labels = []
                 _qpos = 0
                 for _qi in range(4):
                     if _qi < 3:
                         _qend = _qpos + _q_size
+                        # advance to next word boundary
                         while _qend < len(_raw) and not _raw[_qend].isspace():
                             _qend += 1
                         _segments.append(_raw[_qpos:_qend].strip())
+                        _qpos = _qend   # advance here — _qend is always defined
                     else:
                         _segments.append(_raw[_qpos:].strip())
                     _seg_labels.append(f"Q{_qi + 1}")
-                    _qpos = _qend if _qi < 3 else len(_raw)
 
             else:  # chapters
                 # Torah: use chaptered file if available
