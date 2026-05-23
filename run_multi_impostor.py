@@ -5766,6 +5766,171 @@ def main():
         )
         logger.info("Granularity JSON saved → %s", _gran_json_path.name)
 
+        # ── Wholebook combined plots: 12a-style + 14-style ────────────
+        # For the wholebook run each target has exactly one score.
+        # We produce two combined plots that show ALL targets alongside
+        # the impostor reference distribution — matching the existing
+        # Plot 12a and Plot 14 aesthetics.
+        if _gran == "wholebook":
+            # Collect target scores in a consistent order
+            _wb_target_names  = list(_gran_results.keys())
+            _wb_target_scores = np.array([
+                _gran_results[n]["scores"][0]
+                if _gran_results[n]["scores"] and _gran_results[n]["scores"][0] is not None
+                else 0.0
+                for n in _wb_target_names
+            ])
+            _wb_target_labels = np.array([
+                1 if _gran_results[n]["n_positive"] > 0 else -1
+                for n in _wb_target_names
+            ])
+            _wb_target_expected = [_gran_results[n]["expected"] for n in _wb_target_names]
+
+            # ── 12a-style: vertical bar chart (impostors + all targets) ──
+            _wb_fig_a, _wb_ax_a = plt.subplots(figsize=(14, 5))
+            _wb_all_names  = list(profile_names) + _wb_target_names
+            _wb_all_scores = list(imp_dtw_if_scores) + list(_wb_target_scores)
+            _wb_colors = []
+            for _wn, _wl, _we in zip(
+                _wb_target_names, _wb_target_labels, _wb_target_expected
+            ):
+                pass   # computed below per-bar
+            for _wn in profile_names:
+                _wb_colors.append("#1f77b4")                       # blue = impostor
+            for _wn, _wl, _we in zip(
+                _wb_target_names, _wb_target_labels, _wb_target_expected
+            ):
+                if _we == "torah":
+                    _wb_colors.append("#2ca02c" if _wl == 1 else "#d62728")
+                else:
+                    _wb_colors.append("#2ca02c" if _wl == 1 else "#d62728")
+
+            _wb_xpos = np.arange(len(_wb_all_names))
+            _wb_ax_a.bar(_wb_xpos, _wb_all_scores, color=_wb_colors,
+                         edgecolor="white", linewidth=0.5)
+            _wb_ax_a.axhline(0, color="black", linewidth=1.2, linestyle="--",
+                             label="IF decision boundary (0)")
+            _wb_ax_a.set_xticks(_wb_xpos)
+            _wb_ax_a.set_xticklabels(
+                [n.replace("_", "\n") for n in _wb_all_names],
+                fontsize=8, rotation=0, ha="center",
+            )
+            _wb_ax_a.set_ylabel("DTW-IF Anomaly Score")
+            _wb_ax_a.set_title(
+                "Wholebook Run — DTW-IF Anomaly Scores\n"
+                "Blue = Impostor (train)  |  Green = In-distribution  |  Red = OOD",
+                fontsize=11,
+            )
+            _wb_sep = len(profile_names) - 0.5
+            _wb_ax_a.axvline(_wb_sep, color="grey", linewidth=1, linestyle=":")
+            _wb_ax_a.text(_wb_sep - 0.3, _wb_ax_a.get_ylim()[1] * 0.95,
+                          "Impostors →", ha="right", fontsize=8, color="grey")
+            _wb_ax_a.text(_wb_sep + 0.3, _wb_ax_a.get_ylim()[1] * 0.95,
+                          "← Targets", ha="left", fontsize=8, color="grey")
+            _wb_ax_a.legend(fontsize=9)
+            _wb_fig_a.tight_layout()
+            _wb_fig_a.savefig(results / "gran_wholebook_12a.png", dpi=150)
+            plt.close(_wb_fig_a)
+            logger.info("Saved → gran_wholebook_12a.png")
+
+            # ── 14-style: horizontal bar chart + summary table ────────
+            _wb_fig14 = plt.figure(figsize=(13, 7))
+            _wb_gs14  = _wb_fig14.add_gridspec(2, 1,
+                                               height_ratios=[3, 1.4], hspace=0.45)
+            _wb_ax14_bar   = _wb_fig14.add_subplot(_wb_gs14[0])
+            _wb_ax14_table = _wb_fig14.add_subplot(_wb_gs14[1])
+            _wb_ax14_table.axis("off")
+
+            # Horizontal bars: impostors (light blue) then targets (green/red)
+            _wb14_labels = list(profile_names) + _wb_target_names
+            _wb14_scores = list(imp_dtw_if_scores) + list(_wb_target_scores)
+            _wb14_colors = ["#aec7e8"] * len(profile_names)
+            for _wl, _we in zip(_wb_target_labels, _wb_target_expected):
+                _wb14_colors.append("#2ca02c" if _wl == 1 else "#d62728")
+
+            _wb14_ypos = np.arange(len(_wb14_labels))
+            _wb14_bars = _wb_ax14_bar.barh(
+                _wb14_ypos, _wb14_scores,
+                color=_wb14_colors, edgecolor="white", linewidth=0.6, height=0.7,
+            )
+            _wb_ax14_bar.axvline(0, color="black", linewidth=1.4, linestyle="--",
+                                 label="IF decision boundary (0)")
+            _wb_ax14_bar.set_yticks(_wb14_ypos)
+            _wb_ax14_bar.set_yticklabels(_wb14_labels, fontsize=9)
+            _wb_ax14_bar.set_xlabel(
+                "DTW-IF Anomaly Score  (positive = in-distribution, negative = OOD)"
+            )
+            _wb_ax14_bar.set_title(
+                "Wholebook Run — Isolation Forest: DTW-based anomaly scores\n"
+                "Light blue = Impostor reference  |  "
+                "Green = In-distribution  |  Red = OOD",
+                fontsize=11, fontweight="bold",
+            )
+            # Separator line
+            _wb14_sep = len(profile_names) - 0.5
+            _wb_ax14_bar.axhline(_wb14_sep, color="grey", linewidth=1.2, linestyle=":")
+            _wb_ax14_bar.text(
+                _wb_ax14_bar.get_xlim()[0], _wb14_sep + 0.15,
+                "Targets ↑", fontsize=8, color="grey", va="bottom",
+            )
+            _wb_ax14_bar.text(
+                _wb_ax14_bar.get_xlim()[0], _wb14_sep - 0.15,
+                "Impostors ↓", fontsize=8, color="grey", va="top",
+            )
+            # Score labels
+            for _wbar, _wscore in zip(_wb14_bars, _wb14_scores):
+                _wx_off = 0.002 if _wscore >= 0 else -0.002
+                _wha    = "left" if _wscore >= 0 else "right"
+                _wb_ax14_bar.text(
+                    _wscore + _wx_off,
+                    _wbar.get_y() + _wbar.get_height() / 2,
+                    f"{_wscore:+.4f}", va="center", ha=_wha, fontsize=7.5,
+                )
+            _wb_ax14_bar.legend(fontsize=9, loc="lower right")
+            _wb_ax14_bar.grid(axis="x", alpha=0.3, linestyle="--")
+            _wb_ax14_bar.invert_yaxis()
+
+            # Summary table
+            _wb14_col_labels = ["Target", "DTW-IF Score", "Verdict", "Expected"]
+            _wb14_table_data = []
+            for _wn, _ws, _wl, _we in zip(
+                _wb_target_names, _wb_target_scores,
+                _wb_target_labels, _wb_target_expected,
+            ):
+                _wverdict = "✓ In-distribution" if _wl == 1 else "✗ OOD / Anomalous"
+                _wb14_table_data.append([
+                    _wn.replace("_", " ").capitalize(),
+                    f"{float(_ws):+.5f}",
+                    _wverdict,
+                    "Torah (in-dist)" if _we == "torah" else "OOD",
+                ])
+            _wb14_tbl = _wb_ax14_table.table(
+                cellText=_wb14_table_data,
+                colLabels=_wb14_col_labels,
+                loc="center", cellLoc="center",
+            )
+            _wb14_tbl.auto_set_font_size(False)
+            _wb14_tbl.set_fontsize(9)
+            _wb14_tbl.scale(1, 1.55)
+            # Header styling
+            for _wj in range(len(_wb14_col_labels)):
+                _wb14_tbl[(0, _wj)].set_facecolor("#343a40")
+                _wb14_tbl[(0, _wj)].set_text_props(color="white", fontweight="bold")
+            # Row colouring by verdict
+            for _wi, _wl in enumerate(_wb_target_labels):
+                _wrow_color = "#d4edda" if _wl == 1 else "#f8d7da"
+                for _wj in range(len(_wb14_col_labels)):
+                    _wb14_tbl[(_wi + 1, _wj)].set_facecolor(
+                        _wrow_color if _wj == 2 else "white"
+                    )
+            _wb_ax14_table.set_title(
+                "Per-target DTW-IF verdict", fontsize=10, pad=4
+            )
+            _wb_fig14.tight_layout()
+            _wb_fig14.savefig(results / "gran_wholebook_14.png", dpi=150)
+            plt.close(_wb_fig14)
+            logger.info("Saved → gran_wholebook_14.png")
+
         # ── Summary ───────────────────────────────────────────────────
         logger.info("=" * 68)
         logger.info("GRANULARITY SUMMARY  (%s | backbone: %s)", _gran.upper(), MODEL_NAME)
