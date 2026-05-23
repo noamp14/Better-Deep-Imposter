@@ -4444,6 +4444,57 @@ def main():
                             _br_quarters.append(_ct5_raw[_brpos:_brend].strip())
                             _brpos = _brend
 
+                    # ── BASELINE: score 4 pure Torah quarters (no injection) ──
+                    logger.info("  %s baseline: scoring 4 pure quarters ...", _bk)
+                    _baseline_scores = _score_segments(_quarters_bk)
+                    for _qi2, (_sc, _seg) in enumerate(zip(_baseline_scores, _quarters_bk)):
+                        _tok_cnt = len(_seg.split())
+                        logger.info("    Q%d: ~%d words (~%d batches)  σ=%+.5f",
+                                    _qi2 + 1, _tok_cnt,
+                                    max(1, _tok_cnt // CHUNK_SIZE),
+                                    _sc if not np.isnan(_sc) else float("nan"))
+
+                    _book_color_bl = {
+                        "genesis": "#4878d0", "exodus": "#ee854a",
+                        "leviticus": "#6acc65", "numbers": "#d65f5f",
+                        "deuteronomy": "#956cb4",
+                    }.get(_bk, "#888888")
+                    _vals_bl = np.array([s if not np.isnan(s) else 0.0
+                                         for s in _baseline_scores])
+                    _fig_bl, _ax_bl = plt.subplots(figsize=(8, 5))
+                    _bar_cols_bl = [_book_color_bl if v >= 0 else "#994444"
+                                    for v in _vals_bl]
+                    _ax_bl.bar(np.arange(4), _vals_bl, color=_bar_cols_bl,
+                               width=0.5, linewidth=0, alpha=0.9)
+                    _mean_bl = float(_vals_bl.mean())
+                    _ax_bl.axhline(_mean_bl, color="black", linewidth=1.5,
+                                   linestyle="-", label=f"Mean σ = {_mean_bl:.5f}",
+                                   zorder=3)
+                    _ax_bl.axhline(0, color="red", linewidth=1.4, linestyle="--",
+                                   label="IF boundary (σ=0)", zorder=3)
+                    _ax_bl.set_xticks(np.arange(4))
+                    _ax_bl.set_xticklabels([f"Q{i+1}" for i in range(4)], fontsize=12)
+                    _ax_bl.set_xlim(-0.5, 3.5)
+                    _yr_bl = max(_vals_bl.max() - _vals_bl.min(), 0.01)
+                    _ax_bl.set_ylim(min(0, _vals_bl.min()) - _yr_bl * 0.6,
+                                    _vals_bl.max() + _yr_bl * 0.7)
+                    _ax_bl.legend(fontsize=9, loc="upper right")
+                    _ax_bl.set_xlabel("Book quarter", fontsize=11)
+                    _ax_bl.set_ylabel("DTW-IF Score  σ(quarter)", fontsize=11)
+                    _ax_bl.set_title(
+                        f"CT5-B Baseline — {_bk.capitalize()}  |  "
+                        f"4 Pure Torah Quarters (no injection)\n"
+                        f"All σ > 0 = in-distribution  |  Mean σ = {_mean_bl:+.5f}",
+                        fontsize=11, fontweight="bold",
+                    )
+                    _ax_bl.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.4)
+                    _fig_bl.tight_layout()
+                    _bl_plot_path = results / f"ct5_{_bk}_quarters_baseline.png"
+                    _fig_bl.savefig(_bl_plot_path, dpi=150, bbox_inches="tight")
+                    plt.close(_fig_bl)
+                    logger.info("  Saved baseline plot -> %s", _bl_plot_path.name)
+
+                    # ── INJECTED: pick 1 Brenner quarter and inject ────────────
                     # Pick 1 random Brenner quarter to inject
                     _inj_br_q = _ct5q_rng.choice(_br_quarters)
                     # Pick random injection position among the 5 slots (0–4)
@@ -4508,6 +4559,8 @@ def main():
                         "f1":        round(_f1_q,   4),
                         "detected":  _det_q,
                         "missed":    _miss_q,
+                        "baseline_scores": [round(s, 5) if not np.isnan(s) else None
+                                            for s in _baseline_scores],
                     }
 
                     # ── Plot ─────────────────────────────────────────────────
@@ -4606,6 +4659,41 @@ def main():
                     _fig_q.savefig(_q_plot_path, dpi=150, bbox_inches="tight")
                     plt.close(_fig_q)
                     logger.info("  Saved CT5-B plot -> %s", _q_plot_path.name)
+
+                # ── Save baseline JSON ────────────────────────────────────────
+                _ct5q_bl_json = {
+                    "description": "CT5-B Baseline — 4 pure Torah quarters, no injection",
+                    "mode":    "quarters_baseline",
+                    "results": {
+                        bk: {
+                            "baseline_scores": r["baseline_scores"],
+                            "all_positive": all(
+                                s is not None and s > 0
+                                for s in r["baseline_scores"]
+                            ),
+                        }
+                        for bk, r in _ct5q_results.items()
+                    },
+                }
+                _bl_json_path = results / "ct5_quarters_baseline.json"
+                _bl_json_path.write_text(_json_ct5.dumps(_ct5q_bl_json, indent=2))
+                logger.info("CT5-B baseline JSON saved -> %s", _bl_json_path)
+
+                # ── Baseline summary ──────────────────────────────────────────
+                logger.info("=" * 68)
+                logger.info("CT5-B BASELINE — 4 Pure Torah Quarters (no injection)")
+                logger.info("%-14s  %8s  %8s  %8s  %8s  %8s",
+                            "Book", "Q1", "Q2", "Q3", "Q4", "All σ>0?")
+                logger.info("-" * 68)
+                for _bk_bl, _r_bl in _ct5q_results.items():
+                    _bl_sc = _r_bl["baseline_scores"]
+                    _ok_bl = "YES ✓" if all(s is not None and s > 0
+                                            for s in _bl_sc) else "NO ✗"
+                    logger.info("%-14s  %+8.5f  %+8.5f  %+8.5f  %+8.5f  %8s",
+                                _bk_bl,
+                                *[s if s is not None else float("nan") for s in _bl_sc],
+                                _ok_bl)
+                logger.info("=" * 68)
 
                 # ── Save quarters JSON ────────────────────────────────────────
                 _ct5q_json = {
