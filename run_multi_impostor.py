@@ -4397,11 +4397,10 @@ def main():
             # ══════════════════════════════════════════════════════════════
             if _run_quarters:
                 logger.info("=" * 68)
-                logger.info("CT5-B: quarter-book injection (1 Brenner quarter per book)")
+                logger.info("CT5-B: quarter-book baseline (4 pure quarters per book)")
                 logger.info("=" * 68)
 
                 _ct5q_results: dict = {}
-                _ct5q_rng = _random.Random(42)
 
                 for _bk in book_names:
                     logger.info("CT5-B processing: %s ...", _bk)
@@ -4410,7 +4409,6 @@ def main():
                         logger.warning("CT5-B: corpus file missing for %s — skip", _bk)
                         continue
 
-                    # Load and clean full book text
                     from preprocessing import clean_hebrew as _clean_heb
                     _bk_full = _clean_heb(
                         _bk_corpus.read_text(encoding="utf-8")
@@ -4430,269 +4428,90 @@ def main():
                             _quarters_bk.append(_bk_full[_qpos:_qend].strip())
                             _qpos = _qend
 
-                    # Split Brenner into same-sized quarter
-                    _br_q_size = len(_ct5_raw) // 4
-                    _br_quarters: list[str] = []
-                    _brpos = 0
-                    for _qi in range(4):
-                        if _qi == 3:
-                            _br_quarters.append(_ct5_raw[_brpos:].strip())
-                        else:
-                            _brend = _brpos + _br_q_size
-                            while _brend < len(_ct5_raw) and not _ct5_raw[_brend].isspace():
-                                _brend += 1
-                            _br_quarters.append(_ct5_raw[_brpos:_brend].strip())
-                            _brpos = _brend
-
-                    # ── BASELINE: score 4 pure Torah quarters (no injection) ──
-                    logger.info("  %s baseline: scoring 4 pure quarters ...", _bk)
-                    _baseline_scores = _score_segments(_quarters_bk)
-                    for _qi2, (_sc, _seg) in enumerate(zip(_baseline_scores, _quarters_bk)):
+                    # Score all 4 pure quarters
+                    logger.info("  %s: scoring 4 pure quarters ...", _bk)
+                    _q_scores = _score_segments(_quarters_bk)
+                    for _qi2, (_sc, _seg) in enumerate(zip(_q_scores, _quarters_bk)):
                         _tok_cnt = len(_seg.split())
                         logger.info("    Q%d: ~%d words (~%d batches)  σ=%+.5f",
                                     _qi2 + 1, _tok_cnt,
                                     max(1, _tok_cnt // CHUNK_SIZE),
                                     _sc if not np.isnan(_sc) else float("nan"))
 
-                    _book_color_bl = {
-                        "genesis": "#4878d0", "exodus": "#ee854a",
-                        "leviticus": "#6acc65", "numbers": "#d65f5f",
-                        "deuteronomy": "#956cb4",
-                    }.get(_bk, "#888888")
-                    _vals_bl = np.array([s if not np.isnan(s) else 0.0
-                                         for s in _baseline_scores])
-                    _fig_bl, _ax_bl = plt.subplots(figsize=(8, 5))
-                    _bar_cols_bl = [_book_color_bl if v >= 0 else "#994444"
-                                    for v in _vals_bl]
-                    _ax_bl.bar(np.arange(4), _vals_bl, color=_bar_cols_bl,
-                               width=0.5, linewidth=0, alpha=0.9)
-                    _mean_bl = float(_vals_bl.mean())
-                    _ax_bl.axhline(_mean_bl, color="black", linewidth=1.5,
-                                   linestyle="-", label=f"Mean σ = {_mean_bl:.5f}",
-                                   zorder=3)
-                    _ax_bl.axhline(0, color="red", linewidth=1.4, linestyle="--",
-                                   label="IF boundary (σ=0)", zorder=3)
-                    _ax_bl.set_xticks(np.arange(4))
-                    _ax_bl.set_xticklabels([f"Q{i+1}" for i in range(4)], fontsize=12)
-                    _ax_bl.set_xlim(-0.5, 3.5)
-                    _yr_bl = max(_vals_bl.max() - _vals_bl.min(), 0.01)
-                    _ax_bl.set_ylim(min(0, _vals_bl.min()) - _yr_bl * 0.6,
-                                    _vals_bl.max() + _yr_bl * 0.7)
-                    _ax_bl.legend(fontsize=9, loc="upper right")
-                    _ax_bl.set_xlabel("Book quarter", fontsize=11)
-                    _ax_bl.set_ylabel("DTW-IF Score  σ(quarter)", fontsize=11)
-                    _ax_bl.set_title(
-                        f"CT5-B Baseline — {_bk.capitalize()}  |  "
-                        f"4 Pure Torah Quarters (no injection)\n"
-                        f"All σ > 0 = in-distribution  |  Mean σ = {_mean_bl:+.5f}",
-                        fontsize=11, fontweight="bold",
-                    )
-                    _ax_bl.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.4)
-                    _fig_bl.tight_layout()
-                    _bl_plot_path = results / f"ct5_{_bk}_quarters_baseline.png"
-                    _fig_bl.savefig(_bl_plot_path, dpi=150, bbox_inches="tight")
-                    plt.close(_fig_bl)
-                    logger.info("  Saved baseline plot -> %s", _bl_plot_path.name)
-
-                    # ── INJECTED: pick 1 Brenner quarter and inject ────────────
-                    # Pick 1 random Brenner quarter to inject
-                    _inj_br_q = _ct5q_rng.choice(_br_quarters)
-                    # Pick random injection position among the 5 slots (0–4)
-                    _inj_pos_q = _ct5q_rng.randint(0, 4)
-
-                    # Build contaminated segment list + ground truth
-                    _segs_q: list[str] = []
-                    _labs_q: list[str] = []
-                    _orig_idx_q = 0
-                    for _si in range(5):
-                        if _si == _inj_pos_q:
-                            _segs_q.append(_inj_br_q)
-                            _labs_q.append("injected")
-                        else:
-                            _segs_q.append(_quarters_bk[_orig_idx_q])
-                            _labs_q.append("original")
-                            _orig_idx_q += 1
-
-                    logger.info("  %s: 4 quarters + 1 injected = 5 segments "
-                                "(injected at slot %d)", _bk, _inj_pos_q)
-                    for _qi2, _seg in enumerate(_segs_q):
-                        _tok_cnt = len(_seg.split())
-                        logger.info("    Segment %d [%s]: ~%d words (~%d batches)",
-                                    _qi2 + 1, _labs_q[_qi2], _tok_cnt,
-                                    max(1, _tok_cnt // CHUNK_SIZE))
-
-                    # Score all 5 segments
-                    _q_scores = _score_segments(_segs_q)
-
-                    # Evaluate
-                    _tp_q = _fp_q = _tn_q = _fn_q = 0
-                    _det_q, _miss_q = [], []
-                    for _si2, (_sc, _lb) in enumerate(zip(_q_scores, _labs_q)):
-                        if np.isnan(_sc):
-                            continue
-                        _anom = _sc < 0
-                        if _lb == "injected":
-                            if _anom:
-                                _tp_q += 1; _det_q.append(_si2)
-                            else:
-                                _fn_q += 1; _miss_q.append(_si2)
-                        else:
-                            if _anom: _fp_q += 1
-                            else:     _tn_q += 1
-
-                    _prec_q = _tp_q / max(_tp_q + _fp_q, 1)
-                    _rec_q  = _tp_q / max(_tp_q + _fn_q, 1)
-                    _f1_q   = 2 * _prec_q * _rec_q / max(_prec_q + _rec_q, 1e-9)
-
-                    logger.info("  %s  detected %d/1  (P=%.2f R=%.2f F1=%.2f)",
-                                _bk, _tp_q, _prec_q, _rec_q, _f1_q)
-
                     _ct5q_results[_bk] = {
-                        "n_original": 4, "n_injected": 1,
-                        "inject_position": _inj_pos_q,
-                        "gt_labels":  _labs_q,
-                        "scores":     [round(s, 5) if not np.isnan(s) else None
-                                       for s in _q_scores],
-                        "tp": _tp_q, "fp": _fp_q, "tn": _tn_q, "fn": _fn_q,
-                        "precision": round(_prec_q, 4),
-                        "recall":    round(_rec_q,  4),
-                        "f1":        round(_f1_q,   4),
-                        "detected":  _det_q,
-                        "missed":    _miss_q,
-                        "baseline_scores": [round(s, 5) if not np.isnan(s) else None
-                                            for s in _baseline_scores],
+                        "scores": [round(s, 5) if not np.isnan(s) else None
+                                   for s in _q_scores],
+                        "all_positive": all(
+                            s is not None and s > 0 for s in _q_scores
+                        ),
                     }
 
-                    # ── Plot ─────────────────────────────────────────────────
+                    # Plot
                     _book_color_q = {
                         "genesis": "#4878d0", "exodus": "#ee854a",
                         "leviticus": "#6acc65", "numbers": "#d65f5f",
                         "deuteronomy": "#956cb4",
                     }.get(_bk, "#888888")
-
-                    _vals_q  = np.array([s if s is not None and not np.isnan(s) else 0.0
-                                         for s in _q_scores])
-                    _xs_q    = np.arange(5)
-                    _labels_x = [f"Q{i+1}\n[{_labs_q[i][0].upper()}]" for i in range(5)]
-
-                    _bar_cols_q = []
-                    for _si2, _lb in enumerate(_labs_q):
-                        if _lb == "injected":
-                            _bar_cols_q.append(
-                                "#cc0000" if _si2 in _det_q else "#ff9900"
-                            )
-                        else:
-                            _bar_cols_q.append(
-                                _book_color_q if _vals_q[_si2] >= 0 else "#994444"
-                            )
-
-                    _fig_q, _ax_q = plt.subplots(figsize=(10, 6))
-                    _bars_q = _ax_q.bar(_xs_q, _vals_q, color=_bar_cols_q,
-                                        width=0.55, linewidth=0, alpha=0.9)
-
-                    # Black border on injected bar
-                    for _si2, _lb in enumerate(_labs_q):
-                        if _lb == "injected":
-                            _bars_q[_si2].set_edgecolor("black")
-                            _bars_q[_si2].set_linewidth(2.0)
-
-                    _mean_q = float(_vals_q[[i for i, l in enumerate(_labs_q)
-                                              if l == "original"]].mean())
+                    _vals_q = np.array([s if not np.isnan(s) else 0.0
+                                        for s in _q_scores])
+                    _fig_q, _ax_q = plt.subplots(figsize=(8, 5))
+                    _bar_cols_q = [_book_color_q if v >= 0 else "#994444"
+                                   for v in _vals_q]
+                    _ax_q.bar(np.arange(4), _vals_q, color=_bar_cols_q,
+                              width=0.5, linewidth=0, alpha=0.9)
+                    _mean_q = float(_vals_q.mean())
                     _ax_q.axhline(_mean_q, color="black", linewidth=1.5,
-                                  linestyle="-",
-                                  label=f"Original mean σ = {_mean_q:.5f}", zorder=3)
+                                  linestyle="-", label=f"Mean σ = {_mean_q:.5f}",
+                                  zorder=3)
                     _ax_q.axhline(0, color="red", linewidth=1.4, linestyle="--",
                                   label="IF boundary (σ=0)", zorder=3)
-
-                    # Annotate injected bar
-                    for _si2, _lb in enumerate(_labs_q):
-                        if _lb == "injected":
-                            _det = _si2 in _det_q
-                            _marker_q = "DETECTED ✓" if _det else "MISSED ✗"
-                            _col_q    = "#cc0000"   if _det else "#ff6600"
-                            _ax_q.annotate(
-                                f"Q{_si2+1}\n{_marker_q}",
-                                xy=(_si2, _vals_q[_si2]),
-                                xytext=(_si2, _vals_q[_si2] +
-                                        (0.008 if _vals_q[_si2] >= 0 else -0.008)),
-                                fontsize=10, ha="center", color=_col_q,
-                                fontweight="bold",
-                                arrowprops=dict(arrowstyle="-", color=_col_q, lw=1.0),
-                            )
-
-                    _ax_q.set_xticks(_xs_q)
-                    _ax_q.set_xticklabels(_labels_x, fontsize=11)
-                    _ax_q.set_xlim(-0.5, 4.5)
+                    _ax_q.set_xticks(np.arange(4))
+                    _ax_q.set_xticklabels([f"Q{i+1}" for i in range(4)], fontsize=12)
+                    _ax_q.set_xlim(-0.5, 3.5)
                     _yr_q = max(_vals_q.max() - _vals_q.min(), 0.01)
-                    _ax_q.set_ylim(
-                        min(0, _vals_q.min()) - _yr_q * 0.7,
-                        _vals_q.max() + _yr_q * 0.8,
-                    )
-
-                    _legend_q = [
-                        _mpatches.Patch(color=_book_color_q,
-                                        label="Original quarter (in-dist.)"),
-                        _mpatches.Patch(color="#cc0000",
-                                        label="Injected — DETECTED (σ<0)"),
-                        _mpatches.Patch(color="#ff9900",
-                                        label="Injected — MISSED (σ>0)"),
-                        plt.Line2D([0], [0], color="black", linewidth=1.5,
-                                   label=f"Original mean σ = {_mean_q:.5f}"),
-                        plt.Line2D([0], [0], color="red", linewidth=1.4,
-                                   linestyle="--", label="IF boundary (σ=0)"),
-                    ]
-                    _ax_q.legend(handles=_legend_q, fontsize=9, loc="upper right")
-                    _ax_q.set_xlabel("Book segment  [O=Original  I=Injected]",
-                                     fontsize=11)
-                    _ax_q.set_ylabel("DTW-IF Score  σ(segment)", fontsize=11)
+                    _ax_q.set_ylim(min(0, _vals_q.min()) - _yr_q * 0.6,
+                                   _vals_q.max() + _yr_q * 0.7)
+                    _ax_q.legend(fontsize=9, loc="upper right")
+                    _ax_q.set_xlabel("Book quarter", fontsize=11)
+                    _ax_q.set_ylabel("DTW-IF Score  σ(quarter)", fontsize=11)
+                    _all_pos = all(v >= 0 for v in _vals_q)
                     _ax_q.set_title(
-                        f"CT5-B — {_bk.capitalize()}  |  Quarter-Book Hidden Author Detection\n"
-                        f"Injector: {_ct5_injector_name}  |  "
-                        f"Injection slot: Q{_inj_pos_q+1}  |  "
-                        f"{'DETECTED ✓' if _tp_q else 'MISSED ✗'}  |  "
-                        f"σ(injected)={_vals_q[_inj_pos_q]:+.5f}",
+                        f"CT5-B — {_bk.capitalize()}  |  4 Pure Torah Quarters\n"
+                        f"All σ > 0 = in-distribution  |  "
+                        f"{'✓ All positive' if _all_pos else '✗ Some negative'}  |  "
+                        f"Mean σ = {_mean_q:+.5f}",
                         fontsize=11, fontweight="bold",
                     )
                     _ax_q.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.4)
                     _fig_q.tight_layout()
-                    _q_plot_path = results / f"ct5_{_bk}_quarters_hidden_author.png"
+                    _q_plot_path = results / f"ct5_{_bk}_quarters_baseline.png"
                     _fig_q.savefig(_q_plot_path, dpi=150, bbox_inches="tight")
                     plt.close(_fig_q)
                     logger.info("  Saved CT5-B plot -> %s", _q_plot_path.name)
 
-                # ── Save baseline JSON ────────────────────────────────────────
-                _ct5q_bl_json = {
-                    "description": "CT5-B Baseline — 4 pure Torah quarters, no injection",
-                    "mode":    "quarters_baseline",
-                    "results": {
-                        bk: {
-                            "baseline_scores": r["baseline_scores"],
-                            "all_positive": all(
-                                s is not None and s > 0
-                                for s in r["baseline_scores"]
-                            ),
-                        }
-                        for bk, r in _ct5q_results.items()
-                    },
+                # Save JSON
+                _ct5q_json = {
+                    "description": "CT5-B — 4 pure Torah quarters, no injection",
+                    "mode": "quarters_baseline",
+                    "results": _ct5q_results,
                 }
-                _bl_json_path = results / "ct5_quarters_baseline.json"
-                _bl_json_path.write_text(_json_ct5.dumps(_ct5q_bl_json, indent=2))
-                logger.info("CT5-B baseline JSON saved -> %s", _bl_json_path)
+                _ct5q_json_path = results / "ct5_quarters_baseline.json"
+                _ct5q_json_path.write_text(_json_ct5.dumps(_ct5q_json, indent=2))
+                logger.info("CT5-B JSON saved -> %s", _ct5q_json_path)
 
-                # ── Baseline summary ──────────────────────────────────────────
+                # Summary
                 logger.info("=" * 68)
-                logger.info("CT5-B BASELINE — 4 Pure Torah Quarters (no injection)")
+                logger.info("CT5-B SUMMARY — 4 Pure Torah Quarters")
                 logger.info("%-14s  %8s  %8s  %8s  %8s  %8s",
                             "Book", "Q1", "Q2", "Q3", "Q4", "All σ>0?")
                 logger.info("-" * 68)
-                for _bk_bl, _r_bl in _ct5q_results.items():
-                    _bl_sc = _r_bl["baseline_scores"]
-                    _ok_bl = "YES ✓" if all(s is not None and s > 0
-                                            for s in _bl_sc) else "NO ✗"
+                for _bk_s, _r_s in _ct5q_results.items():
+                    _sc_s = _r_s["scores"]
+                    _ok_s = "YES ✓" if _r_s["all_positive"] else "NO ✗"
                     logger.info("%-14s  %+8.5f  %+8.5f  %+8.5f  %+8.5f  %8s",
-                                _bk_bl,
-                                *[s if s is not None else float("nan") for s in _bl_sc],
-                                _ok_bl)
+                                _bk_s,
+                                *[s if s is not None else float("nan") for s in _sc_s],
+                                _ok_s)
                 logger.info("=" * 68)
 
                 # ── Save quarters JSON ────────────────────────────────────────
