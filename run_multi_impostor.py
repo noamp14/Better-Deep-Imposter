@@ -4447,14 +4447,16 @@ def main():
                 logger.info("%-14s  %6s  %6s  %6s  %5s  %5s  %5s",
                             "Book", "TP", "FP", "FN", "P", "R", "F1")
                 logger.info("-" * 68)
-                for _bk, _r in _ct5_results.items():
+                _torah_ct5 = {k: v for k, v in _ct5_results.items()
+                              if k != "brenner"}
+                for _bk, _r in _torah_ct5.items():
                     logger.info("%-14s  %6d  %6d  %6d  %5.2f  %5.2f  %5.2f",
                                 _bk, _r["tp"], _r["fp"], _r["fn"],
                                 _r["precision"], _r["recall"], _r["f1"])
-                if _ct5_results:
-                    _avg_f1 = np.mean([_r["f1"] for _r in _ct5_results.values()])
-                    _avg_p  = np.mean([_r["precision"] for _r in _ct5_results.values()])
-                    _avg_r  = np.mean([_r["recall"] for _r in _ct5_results.values()])
+                if _torah_ct5:
+                    _avg_f1 = np.mean([_r["f1"] for _r in _torah_ct5.values()])
+                    _avg_p  = np.mean([_r["precision"] for _r in _torah_ct5.values()])
+                    _avg_r  = np.mean([_r["recall"] for _r in _torah_ct5.values()])
                     logger.info("-" * 68)
                     logger.info("%-14s  %18s  %5.2f  %5.2f  %5.2f",
                                 "AVERAGE", "", _avg_p, _avg_r, _avg_f1)
@@ -4471,6 +4473,7 @@ def main():
                 logger.info("CT5-B: quarter-book baseline (4 pure quarters per book)")
                 logger.info("=" * 68)
 
+                from preprocessing import clean_hebrew as _clean_heb  # noqa: PLC0415
                 _ct5q_results: dict = {}
 
                 for _bk in book_names:
@@ -4480,7 +4483,6 @@ def main():
                         logger.warning("CT5-B: corpus file missing for %s — skip", _bk)
                         continue
 
-                    from preprocessing import clean_hebrew as _clean_heb
                     _bk_full = _clean_heb(
                         _bk_corpus.read_text(encoding="utf-8")
                     )
@@ -4562,7 +4564,6 @@ def main():
 
                 # ── CT5-B: score Brenner in 4 quarters as reference ──────────
                 logger.info("CT5-B: scoring Brenner in 4 equal quarters as reference ...")
-                from preprocessing import clean_hebrew as _clean_heb
                 _br_full = _clean_heb(
                     _ct5_corpus_path.read_text(encoding="utf-8")
                 )
@@ -4651,51 +4652,30 @@ def main():
                 _ct5q_json_path.write_text(_json_ct5.dumps(_ct5q_json, indent=2))
                 logger.info("CT5-B JSON saved -> %s", _ct5q_json_path)
 
-                # Summary
+                # Summary (Torah books only — skip "brenner" reference entry)
+                _torah_ct5q = {k: v for k, v in _ct5q_results.items()
+                               if k != "brenner"}
                 logger.info("=" * 68)
                 logger.info("CT5-B SUMMARY — 4 Pure Torah Quarters")
                 logger.info("%-14s  %8s  %8s  %8s  %8s  %8s",
                             "Book", "Q1", "Q2", "Q3", "Q4", "All σ>0?")
                 logger.info("-" * 68)
-                for _bk_s, _r_s in _ct5q_results.items():
+                for _bk_s, _r_s in _torah_ct5q.items():
                     _sc_s = _r_s["scores"]
                     _ok_s = "YES ✓" if _r_s["all_positive"] else "NO ✗"
                     logger.info("%-14s  %+8.5f  %+8.5f  %+8.5f  %+8.5f  %8s",
                                 _bk_s,
                                 *[s if s is not None else float("nan") for s in _sc_s],
                                 _ok_s)
-                logger.info("=" * 68)
-
-                # ── Save quarters JSON ────────────────────────────────────────
-                _ct5q_json = {
-                    "description": "CT5-B — Quarter-book Hidden Author Detection: "
-                                   "1 Brenner quarter injected per Torah book",
-                    "mode":    "quarters",
-                    "injector": _ct5_injector_name,
-                    "n_segments": 5,
-                    "n_injected": 1,
-                    "results": _ct5q_results,
-                }
-                _ct5q_json_path = results / "ct5_quarters_hidden_author.json"
-                _ct5q_json_path.write_text(_json_ct5.dumps(_ct5q_json, indent=2))
-                logger.info("CT5-B JSON saved -> %s", _ct5q_json_path)
-
-                # ── Quarters summary ──────────────────────────────────────────
-                logger.info("=" * 68)
-                logger.info("CT5-B SUMMARY — Quarter-Book Hidden Author Detection")
-                logger.info("%-14s  %8s  %8s  %5s  %5s  %5s",
-                            "Book", "Detected", "Score(inj)", "P", "R", "F1")
-                logger.info("-" * 68)
-                for _bk, _r in _ct5q_results.items():
-                    _inj_sc = _r["scores"][_r["inject_position"]]
-                    _det_str = "YES ✓" if _r["tp"] else "NO ✗"
-                    logger.info("%-14s  %8s  %8s  %5.2f  %5.2f  %5.2f",
-                                _bk, _det_str,
-                                f"{_inj_sc:+.5f}" if _inj_sc is not None else "nan",
-                                _r["precision"], _r["recall"], _r["f1"])
-                _avg_f1q = np.mean([_r["f1"] for _r in _ct5q_results.values()])
-                logger.info("-" * 68)
-                logger.info("Average F1 across books: %.2f", _avg_f1q)
+                # Brenner reference row
+                _br_ref = _ct5q_results.get("brenner")
+                if _br_ref:
+                    _br_sc = _br_ref["scores"]
+                    _ok_br = "YES ✓" if _br_ref["all_negative"] else "NO ✗"
+                    logger.info("%-14s  %+8.5f  %+8.5f  %+8.5f  %+8.5f  %8s  [ref: all σ<0?]",
+                                "brenner",
+                                *[s if s is not None else float("nan") for s in _br_sc],
+                                _ok_br)
                 logger.info("=" * 68)
 
     # ---- Summary
