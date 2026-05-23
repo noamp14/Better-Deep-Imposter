@@ -1,0 +1,406 @@
+{
+  "note": "era_decontaminated=True + pair_tournament=True + abs_ood_gate=True: per-batch row-mean subtracted (removes Biblical/Mishnaic era gap), C(n,2) margin-of-victory tournament (margin=0.00020), pre-tournament abs-OOD gate: MAD-strong threshold (median=6.23307 + 3.0\u00d7MAD=0.28715 = 7.09452). OOD classified if: (1) min-JSD > abs_ood_threshold  OR  (2) winner wins < 6/9 decisive matchups.",
+  "random_baseline_pct": 10.0,
+  "strong_threshold_pct": 20.0,
+  "moderate_threshold_pct": 15.0,
+  "tournament_majority_votes": 6,
+  "n_matchups_per_impostor": 9,
+  "tournament_margin": 0.0002,
+  "ood_method": "MAD-strong (median + 3.0\u00d7MAD)",
+  "inter_impostor_jsd_median": 6.233073,
+  "inter_impostor_jsd_mad": 0.287149,
+  "abs_ood_threshold": 7.09452,
+  "per_book": [
+    {
+      "book": "genesis",
+      "confidence": "STRONG",
+      "primary_influence": "amos",
+      "verdict": "STRONG stylometric influence: amos  (65.4% of batches, 6.5\u00d7 random)",
+      "n_batches_total": 523,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 523,
+      "random_baseline_pct": 10.0,
+      "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 6,
+      "per_impostor": {
+        "isaiah": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "jeremiah": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ezekiel": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "amos": {
+          "vote_share_pct": 65.39,
+          "vs_random": 6.54,
+          "n_batches_won": 342
+        },
+        "psalms": {
+          "vote_share_pct": 34.61,
+          "vs_random": 3.46,
+          "n_batches_won": 181
+        },
+        "proverbs": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "job": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "samuel": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "kings": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ben_sira": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        }
+      }
+    },
+    {
+      "book": "exodus",
+      "confidence": "STRONG",
+      "primary_influence": "amos",
+      "verdict": "STRONG stylometric influence: amos  (69.5% of batches, 7.0\u00d7 random)",
+      "n_batches_total": 538,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 538,
+      "random_baseline_pct": 10.0,
+      "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 6,
+      "per_impostor": {
+        "isaiah": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "jeremiah": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ezekiel": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "amos": {
+          "vote_share_pct": 69.52,
+          "vs_random": 6.95,
+          "n_batches_won": 374
+        },
+        "psalms": {
+          "vote_share_pct": 30.48,
+          "vs_random": 3.05,
+          "n_batches_won": 164
+        },
+        "proverbs": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "job": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "samuel": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "kings": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ben_sira": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        }
+      }
+    },
+    {
+      "book": "leviticus",
+      "confidence": "STRONG",
+      "primary_influence": "amos",
+      "verdict": "STRONG stylometric influence: amos  (69.6% of batches, 7.0\u00d7 random)",
+      "n_batches_total": 326,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 326,
+      "random_baseline_pct": 10.0,
+      "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 6,
+      "per_impostor": {
+        "isaiah": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "jeremiah": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ezekiel": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "amos": {
+          "vote_share_pct": 69.63,
+          "vs_random": 6.96,
+          "n_batches_won": 227
+        },
+        "psalms": {
+          "vote_share_pct": 30.37,
+          "vs_random": 3.04,
+          "n_batches_won": 99
+        },
+        "proverbs": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "job": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "samuel": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "kings": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ben_sira": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        }
+      }
+    },
+    {
+      "book": "numbers",
+      "confidence": "STRONG",
+      "primary_influence": "amos",
+      "verdict": "STRONG stylometric influence: amos  (65.5% of batches, 6.6\u00d7 random)",
+      "n_batches_total": 464,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 464,
+      "random_baseline_pct": 10.0,
+      "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 6,
+      "per_impostor": {
+        "isaiah": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "jeremiah": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ezekiel": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "amos": {
+          "vote_share_pct": 65.52,
+          "vs_random": 6.55,
+          "n_batches_won": 304
+        },
+        "psalms": {
+          "vote_share_pct": 34.48,
+          "vs_random": 3.45,
+          "n_batches_won": 160
+        },
+        "proverbs": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "job": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "samuel": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "kings": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ben_sira": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        }
+      }
+    },
+    {
+      "book": "deuteronomy",
+      "confidence": "STRONG",
+      "primary_influence": "amos",
+      "verdict": "STRONG stylometric influence: amos  (61.7% of batches, 6.2\u00d7 random)",
+      "n_batches_total": 535,
+      "n_batches_ood": 0,
+      "n_batches_attributed": 535,
+      "random_baseline_pct": 10.0,
+      "era_decontaminated": true,
+      "pair_tournament": true,
+      "tournament_majority_threshold": 6,
+      "per_impostor": {
+        "isaiah": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "jeremiah": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ezekiel": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "amos": {
+          "vote_share_pct": 61.68,
+          "vs_random": 6.17,
+          "n_batches_won": 330
+        },
+        "psalms": {
+          "vote_share_pct": 38.32,
+          "vs_random": 3.83,
+          "n_batches_won": 205
+        },
+        "proverbs": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "job": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "samuel": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "kings": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        },
+        "ben_sira": {
+          "vote_share_pct": 0.0,
+          "vs_random": 0.0,
+          "n_batches_won": 0
+        }
+      }
+    }
+  ],
+  "torah_overall": {
+    "confidence": "STRONG",
+    "primary_influence": "amos",
+    "verdict": "STRONG stylometric influence: amos  (66.1% of batches, 6.6\u00d7 random)",
+    "n_batches_total": 2386,
+    "n_batches_ood_abs": 0,
+    "n_batches_ood_vote": 0,
+    "n_batches_ood_total": 0,
+    "n_batches_attributed": 2386,
+    "era_decontaminated": true,
+    "pair_tournament": true,
+    "abs_ood_gate": true,
+    "per_impostor": {
+      "isaiah": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "jeremiah": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "ezekiel": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "amos": {
+        "vote_share_pct": 66.09,
+        "vs_random": 6.61,
+        "n_batches_won": 1577
+      },
+      "psalms": {
+        "vote_share_pct": 33.91,
+        "vs_random": 3.39,
+        "n_batches_won": 809
+      },
+      "proverbs": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "job": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "samuel": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "kings": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      },
+      "ben_sira": {
+        "vote_share_pct": 0.0,
+        "vs_random": 0.0,
+        "n_batches_won": 0
+      }
+    }
+  },
+  "held_out_accuracy": 1.0
+}
