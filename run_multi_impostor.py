@@ -4563,10 +4563,26 @@ def main():
                     logger.info("  Saved CT5-B plot -> %s", _q_plot_path.name)
 
                 # ── CT5-B: score Brenner in 4 quarters as reference ──────────
-                logger.info("CT5-B: scoring Brenner in 4 equal quarters as reference ...")
+                # Cap Brenner to the average Torah book length so each Brenner
+                # quarter is comparable in size (and runtime) to a Torah quarter.
+                _avg_torah_len = int(np.mean([
+                    len(_clean_heb(
+                        (Path("corpora") / f"{_bk2}.txt").read_text(encoding="utf-8")
+                    ))
+                    for _bk2 in book_names
+                    if (Path("corpora") / f"{_bk2}.txt").exists()
+                ]))
+                logger.info("CT5-B: scoring Brenner in 4 equal quarters as reference "
+                            "(capped to avg Torah length: %d chars) ...", _avg_torah_len)
                 _br_full = _clean_heb(
                     _ct5_corpus_path.read_text(encoding="utf-8")
                 )
+                # Truncate at word boundary
+                if len(_br_full) > _avg_torah_len:
+                    _br_full = _br_full[:_avg_torah_len]
+                    _br_full = _br_full[:_br_full.rfind(" ")].strip()
+                    logger.info("  Brenner truncated to %d chars for fair comparison",
+                                len(_br_full))
                 _brq_size = len(_br_full) // 4
                 _br_quarters: list[str] = []
                 _brq_pos = 0
