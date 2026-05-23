@@ -2320,6 +2320,19 @@ def main():
         help="Skip retraining — load CT7 checkpoint from results/ct7/ct7_checkpoint.pkl "
              "and run only CT7 scoring. Requires a prior --ct7 run.",
     )
+    ap.add_argument(
+        "--granularity", choices=["wholebook", "quarterly", "chapters"], default=None,
+        help=(
+            "Run the 3-granularity scoring pipeline. "
+            "wholebook: score each Torah book + Wikipedia + Brenner as one unit. "
+            "quarterly: split each book into 4 equal parts and score each. "
+            "chapters: split each Torah book by chapter (uses *_chaptered.txt); "
+            "Wikipedia and Brenner are split into chapter-sized chunks. "
+            "All targets are capped to the average Torah book length. "
+            "CHUNK_SIZE and BATCHES_PER_CHUNK are auto-set per granularity. "
+            "Results are saved to results/run_{granularity}/."
+        ),
+    )
     args = ap.parse_args()
 
     # ── Dynamic config import ─────────────────────────────────────────────
@@ -2340,6 +2353,21 @@ def main():
         MODEL_NAME = "dicta-il/BEREL"
         logger.info("CT7: backbone overridden → %s", MODEL_NAME)
 
+    # ── Granularity runs: always use BEREL + adjust CHUNK_SIZE/BATCHES ────
+    global CHUNK_SIZE, BATCHES_PER_CHUNK
+    if args.granularity:
+        MODEL_NAME = "dicta-il/BEREL"
+        if args.granularity == "chapters":
+            CHUNK_SIZE = 20
+            BATCHES_PER_CHUNK = 2
+        else:
+            CHUNK_SIZE = 50
+            BATCHES_PER_CHUNK = 5
+        logger.info(
+            "Granularity=%s: backbone=%s  CHUNK_SIZE=%d  BATCHES_PER_CHUNK=%d",
+            args.granularity, MODEL_NAME, CHUNK_SIZE, BATCHES_PER_CHUNK,
+        )
+
     # Override OOD_MAD_MULTIPLIER if --ood-multiplier flag is set
     global OOD_MAD_MULTIPLIER
     if args.ood_multiplier is not None:
@@ -2354,8 +2382,10 @@ def main():
         "config_control4": "results/control4",
     }
     _default_dir = _config_dir_map.get(args.config, f"results/{args.config}")
-    # CT7 always writes to its own directory
-    if args.ct7 or args.ct7_only:
+    # CT7 / granularity always write to their own directory
+    if args.granularity:
+        out_subdir = args.results_dir or f"results/run_{args.granularity}"
+    elif args.ct7 or args.ct7_only:
         out_subdir = args.results_dir or "results/ct7"
     else:
         out_subdir = args.results_dir or _default_dir
@@ -4033,9 +4063,14 @@ def main():
     # ══════════════════════════════════════════════════════════════════
     # CHECKPOINT SAVE  (before CT5, so --ct5-only can reload state)
     # ══════════════════════════════════════════════════════════════════
-    if args.ct5 or args.ct6 or args.ct7 or args.save_checkpoint:
+    if args.ct5 or args.ct6 or args.ct7 or args.granularity or args.save_checkpoint:
         import pickle as _pickle
-        _ckpt_fname = "ct7_checkpoint.pkl" if (args.ct7 or args.ct7_only) else "ct5_checkpoint.pkl"
+        if args.granularity:
+            _ckpt_fname = f"run_{args.granularity}_checkpoint.pkl"
+        elif args.ct7 or args.ct7_only:
+            _ckpt_fname = "ct7_checkpoint.pkl"
+        else:
+            _ckpt_fname = "ct5_checkpoint.pkl"
         _ckpt_path = results / _ckpt_fname
         _ckpt = {
             "model_name":      MODEL_NAME,
@@ -5429,6 +5464,306 @@ def main():
             logger.info("  %-14s  %d/4 σ<0  expected all σ<0  (%s)",
                         "brenner", _br_qua["n_negative"],
                         "PASS ✓" if _br_qua.get("all_negative") else "FAIL ✗")
+        logger.info("=" * 68)
+
+    # ══════════════════════════════════════════════════════════════════
+    # GRANULARITY RUNS — wholebook / quarterly / chapters
+    # Targets: 5 Torah books + Wikipedia + Brenner (all capped to avg Torah len)
+    # ══════════════════════════════════════════════════════════════════
+    if args.granularity:
+        import json as _json_gran
+        import matplotlib.patches as _mpatches_gran
+        from preprocessing import clean_hebrew as _clean_heb_gran
+
+        _gran = args.granularity
+
+        # ── Shared helper: score segments via DTW-IF ──────────────────
+        def _gran_score_segments(segments):
+            """Embed each text segment and return DTW-IF σ score (float or nan)."""
+            _pdict = {p.name: p for p in profiles}
+            _out   = []
+            _n     = len(segments)
+            for _si, _seg in enumerate(segments):
+                if _si % 5 == 0 or _si == _n - 1:
+                    logger.info("  granularity scoring: segment %d/%d ...", _si + 1, _n)
+                _mus_c, _vars_c = _embed_text_batches(
+                    _seg, tokenizer, encoder, head_bank,
+                    device, CHUNK_SIZE, mc_passes=10,
+                )
+                if _mus_c is None:
+                    _out.append(float("nan"))
+                    continue
+                _feat = np.zeros(len(pair_list))
+                _hk   = list(_mus_c.keys())[0]
+                for _pi, (_na, _nb) in enumerate(pair_list):
+                    _raw_a = impostor_pair_signals.get(_pi, {}).get(_na)
+                    _raw_b = impostor_pair_signals.get(_pi, {}).get(_nb)
+                    if _raw_a is None or _raw_b is None:
+                        continue
+                    _ref_a = smooth_signal(_raw_a, SMOOTHING_WINDOW)
+                    _ref_b = smooth_signal(_raw_b, SMOOTHING_WINDOW)
+                    _mu_a  = _pdict[_na].mu.to(device)
+                    _mu_b  = _pdict[_nb].mu.to(device)
+                    _va_p  = _pdict[_na].var.to(device)
+                    _vb_p  = _pdict[_nb].var.to(device)
+                    _mu_ca = _mus_c.get(_na, _mus_c[_hk]).to(device)
+                    _va_ca = _vars_c.get(_na, _vars_c[_hk]).to(device)
+                    _mu_cb = _mus_c.get(_nb, _mus_c[_hk]).to(device)
+                    _va_cb = _vars_c.get(_nb, _vars_c[_hk]).to(device)
+                    _nb2   = _mu_ca.shape[0]
+                    _jsd_a = jsd_gaussian(
+                        _mu_ca, _va_ca,
+                        _mu_a.unsqueeze(0).expand(_nb2, -1),
+                        _va_p.unsqueeze(0).expand(_nb2, -1),
+                    )
+                    _jsd_b = jsd_gaussian(
+                        _mu_cb, _va_cb,
+                        _mu_b.unsqueeze(0).expand(_nb2, -1),
+                        _vb_p.unsqueeze(0).expand(_nb2, -1),
+                    )
+                    _wins = sliding_window_chunks(
+                        (_jsd_a < _jsd_b).cpu().tolist(), BATCHES_PER_CHUNK
+                    )
+                    _rs = [float(np.mean(w)) for w in _wins]
+                    if len(_rs) < 2:
+                        _feat[_pi] = float(_jsd_a.mean() / (_jsd_b.mean() + 1e-9))
+                        continue
+                    _sig = smooth_signal(_rs, min(SMOOTHING_WINDOW, len(_rs)))
+                    _, _da = align_with_dtw(_sig, _ref_a, window_size=None)
+                    _, _db = align_with_dtw(_sig, _ref_b, window_size=None)
+                    _feat[_pi] = min(float(_da), float(_db))
+                _out.append(
+                    float(iso_dtw.decision_function(_feat.reshape(1, -1))[0])
+                )
+            return _out
+
+        def _gran_bar_plot(scores, labels, title, out_path, expected_positive=True):
+            """Bar chart coloured by σ sign — orange = in-dist, red = anomalous."""
+            _colors = []
+            for _s in scores:
+                if np.isnan(_s):
+                    _colors.append("gray")
+                elif _s > 0:
+                    _colors.append("#ff9900")
+                else:
+                    _colors.append("#cc0000")
+            _fig, _ax = plt.subplots(figsize=(max(8, len(scores) * 0.5 + 2), 5))
+            _ax.bar(range(len(scores)),
+                    [_s if not np.isnan(_s) else 0.0 for _s in scores],
+                    color=_colors, edgecolor="black", linewidth=0.4)
+            _ax.axhline(0, color="red", linestyle="--", linewidth=1.5)
+            _mean_s = float(np.nanmean(scores)) if scores else 0.0
+            _ax.axhline(_mean_s, color="black", linewidth=1.5,
+                        label=f"Mean σ = {_mean_s:.5f}")
+            _ax.set_xticks(range(len(scores)))
+            _ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=8)
+            _ax.set_xlabel("Segment")
+            _ax.set_ylabel("DTW-IF Score  σ(segment)")
+            _ax.set_title(title)
+            _n_neg = sum(1 for _s in scores if not np.isnan(_s) and _s < 0)
+            _n_pos = sum(1 for _s in scores if not np.isnan(_s) and _s > 0)
+            _ax.legend(handles=[
+                _mpatches_gran.Patch(color="#cc0000",
+                                     label=f"σ<0 — anomalous ({_n_neg}/{len(scores)})"),
+                _mpatches_gran.Patch(color="#ff9900",
+                                     label=f"σ>0 — in-dist ({_n_pos}/{len(scores)})"),
+                matplotlib.lines.Line2D([0], [0], color="black", linewidth=1.5,
+                                        label=f"Mean σ = {_mean_s:.5f}"),
+                matplotlib.lines.Line2D([0], [0], color="red", linestyle="--",
+                                        linewidth=1.5, label="IF boundary (σ=0)"),
+            ])
+            _fig.tight_layout()
+            _fig.savefig(out_path, dpi=150)
+            plt.close(_fig)
+            logger.info("Saved → %s", Path(out_path).name)
+
+        # ── Compute avg Torah book char length (cap for Wikipedia + Brenner) ──
+        _gran_torah_books = list(book_names)
+        _gran_book_lens   = []
+        for _gbk in _gran_torah_books:
+            _gp = Path("corpora") / f"{_gbk}.txt"
+            if _gp.exists():
+                _gran_book_lens.append(
+                    len(_clean_heb_gran(_gp.read_text(encoding="utf-8")))
+                )
+        _gran_avg_len = int(np.mean(_gran_book_lens)) if _gran_book_lens else 80_000
+        logger.info("Granularity run: avg Torah book length = %d chars (cap)", _gran_avg_len)
+
+        # Avg chapter length (for chapters mode: used to slice Wikipedia/Brenner)
+        _gran_ch_sizes = []
+        for _gbk in _gran_torah_books:
+            _gbk_ch_path = Path("corpora") / f"{_gbk}_chaptered.txt"
+            if _gbk_ch_path.exists():
+                _raw_bk = _gbk_ch_path.read_text(encoding="utf-8")
+                _chs_bk = [c.strip() for c in _raw_bk.split(CHAPTER_SEP) if c.strip()]
+                _gran_ch_sizes += [len(_clean_heb_gran(c)) for c in _chs_bk]
+        _gran_avg_ch_len = int(np.mean(_gran_ch_sizes)) if _gran_ch_sizes else 3000
+        logger.info("Granularity run: avg chapter length = %d chars", _gran_avg_ch_len)
+
+        def _load_and_cap(path, max_chars):
+            """Load a text file, clean Hebrew, and hard-cap to max_chars."""
+            raw = _clean_heb_gran(path.read_text(encoding="utf-8"))
+            if len(raw) > max_chars:
+                raw = raw[:max_chars]
+                sp = raw.rfind(" ")
+                if sp > 0:
+                    raw = raw[:sp].strip()
+            return raw
+
+        def _split_into_chapters(raw_text, chapter_size):
+            """Split a plain text into chapter_size-char chunks."""
+            segs = []
+            pos  = 0
+            while pos < len(raw_text) - chapter_size // 2:
+                end = min(pos + chapter_size, len(raw_text))
+                while end < len(raw_text) and not raw_text[end].isspace():
+                    end += 1
+                segs.append(raw_text[pos:end].strip())
+                pos = end
+            if pos < len(raw_text):
+                segs.append(raw_text[pos:].strip())
+            return [s for s in segs if s]
+
+        # ── Build target list: 5 Torah + Wikipedia + Brenner ─────────
+        _gran_targets = {}   # name → {"raw": str, "label": str, "expected": "torah"|"ood"}
+
+        for _gbk in _gran_torah_books:
+            _gp = Path("corpora") / f"{_gbk}.txt"
+            if _gp.exists():
+                _gran_targets[_gbk] = {
+                    "raw":      _load_and_cap(_gp, _gran_avg_len),
+                    "label":    _gbk.capitalize(),
+                    "expected": "torah",
+                    "chaptered_path": Path("corpora") / f"{_gbk}_chaptered.txt",
+                }
+
+        for _extra_name, _extra_label in [("brenner", "Brenner"), ("wikipedia_he", "Wikipedia")]:
+            _ep = Path("corpora") / f"{_extra_name}.txt"
+            if _ep.exists():
+                _gran_targets[_extra_name] = {
+                    "raw":      _load_and_cap(_ep, _gran_avg_len),
+                    "label":    _extra_label,
+                    "expected": "ood",
+                    "chaptered_path": None,
+                }
+            else:
+                logger.warning("Granularity run: %s.txt not found — skipped.", _extra_name)
+
+        # ── Score each target at the chosen granularity ───────────────
+        _gran_results = {}
+
+        logger.info("=" * 68)
+        logger.info("GRANULARITY RUN (%s) — scoring %d targets", _gran.upper(), len(_gran_targets))
+        logger.info("backbone=%s  CHUNK_SIZE=%d  BATCHES_PER_CHUNK=%d",
+                    MODEL_NAME, CHUNK_SIZE, BATCHES_PER_CHUNK)
+        logger.info("=" * 68)
+
+        for _tname, _tinfo in _gran_targets.items():
+            _raw      = _tinfo["raw"]
+            _expected = _tinfo["expected"]
+
+            if _gran == "wholebook":
+                _segments  = [_raw]
+                _seg_labels = [_tinfo["label"]]
+
+            elif _gran == "quarterly":
+                _q_size   = len(_raw) // 4
+                _segments  = []
+                _seg_labels = []
+                _qpos = 0
+                for _qi in range(4):
+                    if _qi < 3:
+                        _qend = _qpos + _q_size
+                        while _qend < len(_raw) and not _raw[_qend].isspace():
+                            _qend += 1
+                        _segments.append(_raw[_qpos:_qend].strip())
+                    else:
+                        _segments.append(_raw[_qpos:].strip())
+                    _seg_labels.append(f"Q{_qi + 1}")
+                    _qpos = _qend if _qi < 3 else len(_raw)
+
+            else:  # chapters
+                # Torah: use chaptered file if available
+                _ch_path = _tinfo.get("chaptered_path")
+                if _ch_path is not None and _ch_path.exists():
+                    _raw_ch   = _ch_path.read_text(encoding="utf-8")
+                    _segments  = [c.strip() for c in _raw_ch.split(CHAPTER_SEP) if c.strip()]
+                    _seg_labels = [f"Ch{_ci + 1}" for _ci in range(len(_segments))]
+                else:
+                    # Wikipedia / Brenner: split into chapter-sized chunks
+                    _segments  = _split_into_chapters(_raw, _gran_avg_ch_len)
+                    _seg_labels = [f"Seg{_ci + 1}" for _ci in range(len(_segments))]
+
+            logger.info(
+                "Scoring %-14s  %d segment(s)  expected=%s ...",
+                _tname, len(_segments), _expected,
+            )
+            _scores = _gran_score_segments(_segments)
+            _n_pos  = sum(1 for _s in _scores if not np.isnan(_s) and _s > 0)
+            _n_neg  = sum(1 for _s in _scores if not np.isnan(_s) and _s < 0)
+            _gran_results[_tname] = {
+                "label":      _tinfo["label"],
+                "expected":   _expected,
+                "granularity": _gran,
+                "n_segments": len(_segments),
+                "scores":     [round(_s, 5) if not np.isnan(_s) else None for _s in _scores],
+                "seg_labels": _seg_labels,
+                "n_positive": _n_pos,
+                "n_negative": _n_neg,
+                "mean_score": round(float(np.nanmean(_scores)), 5) if _scores else None,
+            }
+            logger.info(
+                "  %-14s  %d/%d σ>0  %d/%d σ<0  mean=%.4f",
+                _tname, _n_pos, len(_scores), _n_neg, len(_scores),
+                float(np.nanmean(_scores)),
+            )
+            # Bar chart
+            _gran_bar_plot(
+                _scores, _seg_labels,
+                title=(
+                    f"{_tinfo['label']}  |  {_gran.capitalize()} granularity  "
+                    f"(backbone: {MODEL_NAME})\n"
+                    f"Expected: {'in-dist (σ>0)' if _expected == 'torah' else 'OOD (σ<0)'}"
+                ),
+                out_path=results / f"gran_{_tname}_{_gran}.png",
+                expected_positive=(_expected == "torah"),
+            )
+
+        # ── Save JSON ─────────────────────────────────────────────────
+        _gran_json = {
+            "description": (
+                f"Granularity run: {_gran}  —  backbone={MODEL_NAME}  "
+                f"CHUNK_SIZE={CHUNK_SIZE}  BATCHES_PER_CHUNK={BATCHES_PER_CHUNK}"
+            ),
+            "granularity": _gran,
+            "backbone":    MODEL_NAME,
+            "chunk_size":  CHUNK_SIZE,
+            "batches_per_chunk": BATCHES_PER_CHUNK,
+            "avg_torah_book_len": _gran_avg_len,
+            "results": _gran_results,
+        }
+        _gran_json_path = results / f"gran_{_gran}_results.json"
+        _gran_json_path.write_text(
+            _json_gran.dumps(_gran_json, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        logger.info("Granularity JSON saved → %s", _gran_json_path.name)
+
+        # ── Summary ───────────────────────────────────────────────────
+        logger.info("=" * 68)
+        logger.info("GRANULARITY SUMMARY  (%s | backbone: %s)", _gran.upper(), MODEL_NAME)
+        for _tname, _tr in _gran_results.items():
+            _pf = "PASS ✓" if (
+                (_tr["expected"] == "torah" and _tr["n_positive"] == _tr["n_segments"]) or
+                (_tr["expected"] == "ood"   and _tr["n_negative"] == _tr["n_segments"])
+            ) else "FAIL ✗"
+            logger.info(
+                "  %-14s  %d/%d σ>0   %d/%d σ<0   expected=%s  %s",
+                _tname,
+                _tr["n_positive"], _tr["n_segments"],
+                _tr["n_negative"], _tr["n_segments"],
+                _tr["expected"], _pf,
+            )
         logger.info("=" * 68)
 
     # ---- Summary
