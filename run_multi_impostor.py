@@ -3956,7 +3956,7 @@ def main():
     # ══════════════════════════════════════════════════════════════════
     # CHECKPOINT SAVE  (before CT5, so --ct5-only can reload state)
     # ══════════════════════════════════════════════════════════════════
-    if args.ct5 or args.save_checkpoint:
+    if args.ct5 or args.ct6 or args.save_checkpoint:
         import pickle as _pickle
         _ckpt_path = results / "ct5_checkpoint.pkl"
         _ckpt = {
@@ -4737,7 +4737,11 @@ def main():
                 """Score text segments → DTW-IF scores via existing model."""
                 _scores = []
                 _pdict  = {p.name: p for p in profiles}
-                for _seg in segments:
+                _n_total = len(segments)
+                for _si, _seg in enumerate(segments):
+                    if _si % 10 == 0 or _si == _n_total - 1:
+                        logger.info("  CT6 scoring: segment %d/%d ...",
+                                    _si + 1, _n_total)
                     _mus_c, _vars_c = _embed_text_batches(
                         _seg, tokenizer, encoder, head_bank,
                         device, CHUNK_SIZE, mc_passes=10,
@@ -4829,7 +4833,6 @@ def main():
                 _fig.tight_layout()
                 _fig.savefig(out_path, dpi=150, bbox_inches="tight")
                 plt.close(_fig)
-                return int(_n_neg), int(_n)
 
             # ══════════════════════════════════════════════════════════════
             # CT6-A — CHAPTER granularity
