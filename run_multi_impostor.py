@@ -4163,10 +4163,10 @@ def main():
                             continue
                         _ref_a = smooth_signal(_raw_ref_a, SMOOTHING_WINDOW)
                         _ref_b = smooth_signal(_raw_ref_b, SMOOTHING_WINDOW)
-                        _mu_a  = profiles_dict_ct5[_na].mu.to(device)
-                        _mu_b  = profiles_dict_ct5[_nb].mu.to(device)
-                        _var_a = profiles_dict_ct5[_na].var.to(device)
-                        _var_b = profiles_dict_ct5[_nb].var.to(device)
+                        _mu_a  = profiles_dict[_na].mu.to(device)
+                        _mu_b  = profiles_dict[_nb].mu.to(device)
+                        _var_a = profiles_dict[_na].var.to(device)
+                        _var_b = profiles_dict[_nb].var.to(device)
 
                         # Use separate head projection for each impostor (A and B)
                         _mu_ch_a  = _mus_c.get(_na, _mus_c[_head_key]).to(device)
@@ -4357,6 +4357,77 @@ def main():
                 plt.close(_fig_ct5)
                 logger.info("  Saved CT5 plot -> %s", _ct5_plot_path.name)
 
+            # ── CT5-A: score Brenner chapters as reference negatives ──────────
+            if _run_chapters and _ct5_chunks:
+                logger.info("CT5-A: scoring %d Brenner chapter-chunks as reference ...",
+                            len(_ct5_chunks))
+                _brenner_ch_scores = _score_segments(_ct5_chunks)
+                _br_n_neg = sum(1 for s in _brenner_ch_scores
+                                if not np.isnan(s) and s < 0)
+                _br_n_pos = len(_ct5_chunks) - _br_n_neg
+                logger.info("  Brenner: %d/%d chapters σ<0  %d/%d σ>0  "
+                            "(expected: all negative)",
+                            _br_n_neg, len(_ct5_chunks),
+                            _br_n_pos, len(_ct5_chunks))
+
+                _vals_br = np.array([s if s is not None and not np.isnan(s) else 0.0
+                                     for s in _brenner_ch_scores])
+                _mean_br = float(_vals_br.mean())
+
+                _fig_br, _ax_br = plt.subplots(
+                    figsize=(max(12, len(_ct5_chunks) * 0.38), 6)
+                )
+                _bar_cols_br = ["#cc0000" if v < 0 else "#ff9900" for v in _vals_br]
+                _ax_br.bar(np.arange(len(_ct5_chunks)), _vals_br,
+                           color=_bar_cols_br, width=0.78, linewidth=0, alpha=0.9)
+                _ax_br.axhline(_mean_br, color="black", linewidth=1.5, linestyle="-",
+                               label=f"Mean σ = {_mean_br:.5f}", zorder=3)
+                _ax_br.axhline(0, color="red", linewidth=1.4, linestyle="--",
+                               label="IF boundary (σ=0)", zorder=3)
+                _ax_br.set_xticks(np.arange(len(_ct5_chunks)))
+                _ax_br.set_xticklabels([str(i + 1) for i in range(len(_ct5_chunks))],
+                                       fontsize=7)
+                _ax_br.set_xlim(-0.5, len(_ct5_chunks) - 0.5)
+                _yr_br = max(_vals_br.max() - _vals_br.min(), 0.01)
+                _ax_br.set_ylim(min(0, _vals_br.min()) - _yr_br * 0.5,
+                                _vals_br.max() + _yr_br * 0.5)
+                _legend_br = [
+                    _mpatches.Patch(color="#cc0000",
+                                    label="σ < 0 — anomalous (expected)"),
+                    _mpatches.Patch(color="#ff9900",
+                                    label="σ > 0 — in-dist (unexpected)"),
+                    plt.Line2D([0], [0], color="black", linewidth=1.5,
+                               label=f"Mean σ = {_mean_br:.5f}"),
+                    plt.Line2D([0], [0], color="red", linewidth=1.4, linestyle="--",
+                               label="IF boundary (σ=0)"),
+                ]
+                _ax_br.legend(handles=_legend_br, fontsize=8.5, loc="upper right")
+                _ax_br.set_xlabel("Brenner chapter index", fontsize=10)
+                _ax_br.set_ylabel("DTW-IF Score  σ(chapter)", fontsize=10)
+                _ax_br.set_title(
+                    f"CT5-A — Brenner (Modern Hebrew Novel) — Reference Group\n"
+                    f"{_br_n_neg}/{len(_ct5_chunks)} chapters σ<0 (anomalous)  |  "
+                    f"Mean σ = {_mean_br:+.5f}",
+                    fontsize=11, fontweight="bold",
+                )
+                _ax_br.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.4)
+                _fig_br.tight_layout()
+                _br_plot_path = results / "ct5_brenner_chapters_reference.png"
+                _fig_br.savefig(_br_plot_path, dpi=150, bbox_inches="tight")
+                plt.close(_fig_br)
+                logger.info("  Saved CT5-A Brenner reference plot -> %s",
+                            _br_plot_path.name)
+
+                _ct5_results["brenner"] = {
+                    "n_chapters":  len(_ct5_chunks),
+                    "scores":      [round(s, 5) if not np.isnan(s) else None
+                                    for s in _brenner_ch_scores],
+                    "n_negative":  _br_n_neg,
+                    "n_positive":  _br_n_pos,
+                    "expected":    "all negative (σ<0)",
+                    "mean_score":  round(_mean_br, 5),
+                }
+
             if _run_chapters and _ct5_results:
                 # ── Save CT5 chapters JSON ────────────────────────────────────
                 _ct5_json = {
@@ -4488,6 +4559,87 @@ def main():
                     _fig_q.savefig(_q_plot_path, dpi=150, bbox_inches="tight")
                     plt.close(_fig_q)
                     logger.info("  Saved CT5-B plot -> %s", _q_plot_path.name)
+
+                # ── CT5-B: score Brenner in 4 quarters as reference ──────────
+                logger.info("CT5-B: scoring Brenner in 4 equal quarters as reference ...")
+                from preprocessing import clean_hebrew as _clean_heb
+                _br_full = _clean_heb(
+                    _ct5_corpus_path.read_text(encoding="utf-8")
+                )
+                _brq_size = len(_br_full) // 4
+                _br_quarters: list[str] = []
+                _brq_pos = 0
+                for _brqi in range(4):
+                    if _brqi == 3:
+                        _br_quarters.append(_br_full[_brq_pos:].strip())
+                    else:
+                        _brq_end = _brq_pos + _brq_size
+                        while _brq_end < len(_br_full) and not _br_full[_brq_end].isspace():
+                            _brq_end += 1
+                        _br_quarters.append(_br_full[_brq_pos:_brq_end].strip())
+                        _brq_pos = _brq_end
+
+                _brq_scores = _score_segments(_br_quarters)
+                _brq_n_neg = sum(1 for s in _brq_scores
+                                 if not np.isnan(s) and s < 0)
+                logger.info("  Brenner quarters: %d/4 σ<0 (expected: all)", _brq_n_neg)
+
+                _vals_brq = np.array([s if not np.isnan(s) else 0.0
+                                      for s in _brq_scores])
+                _mean_brq = float(_vals_brq.mean())
+                _all_neg_brq = all(v < 0 for v in _vals_brq)
+
+                _fig_brq, _ax_brq = plt.subplots(figsize=(8, 5))
+                _bar_cols_brq = ["#cc0000" if v < 0 else "#ff9900"
+                                 for v in _vals_brq]
+                _ax_brq.bar(np.arange(4), _vals_brq, color=_bar_cols_brq,
+                            width=0.5, linewidth=0, alpha=0.9)
+                _ax_brq.axhline(_mean_brq, color="black", linewidth=1.5,
+                                linestyle="-", label=f"Mean σ = {_mean_brq:.5f}",
+                                zorder=3)
+                _ax_brq.axhline(0, color="red", linewidth=1.4, linestyle="--",
+                                label="IF boundary (σ=0)", zorder=3)
+                _ax_brq.set_xticks(np.arange(4))
+                _ax_brq.set_xticklabels([f"Q{i+1}" for i in range(4)], fontsize=12)
+                _ax_brq.set_xlim(-0.5, 3.5)
+                _yr_brq = max(_vals_brq.max() - _vals_brq.min(), 0.01)
+                _ax_brq.set_ylim(min(0, _vals_brq.min()) - _yr_brq * 0.6,
+                                 _vals_brq.max() + _yr_brq * 0.7)
+                _legend_brq = [
+                    _mpatches.Patch(color="#cc0000",
+                                    label="σ < 0 — anomalous (expected)"),
+                    _mpatches.Patch(color="#ff9900",
+                                    label="σ > 0 — in-dist (unexpected)"),
+                    plt.Line2D([0], [0], color="black", linewidth=1.5,
+                               label=f"Mean σ = {_mean_brq:.5f}"),
+                    plt.Line2D([0], [0], color="red", linewidth=1.4, linestyle="--",
+                               label="IF boundary (σ=0)"),
+                ]
+                _ax_brq.legend(handles=_legend_brq, fontsize=9, loc="upper right")
+                _ax_brq.set_xlabel("Book quarter", fontsize=11)
+                _ax_brq.set_ylabel("DTW-IF Score  σ(quarter)", fontsize=11)
+                _ax_brq.set_title(
+                    f"CT5-B — Brenner (Modern Hebrew Novel) — Reference Group\n"
+                    f"{'✓ All σ<0 (anomalous)' if _all_neg_brq else '✗ Some σ>0 (unexpected)'}  |  "
+                    f"Mean σ = {_mean_brq:+.5f}",
+                    fontsize=11, fontweight="bold",
+                )
+                _ax_brq.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.4)
+                _fig_brq.tight_layout()
+                _brq_plot_path = results / "ct5_brenner_quarters_reference.png"
+                _fig_brq.savefig(_brq_plot_path, dpi=150, bbox_inches="tight")
+                plt.close(_fig_brq)
+                logger.info("  Saved CT5-B Brenner quarters reference plot -> %s",
+                            _brq_plot_path.name)
+
+                _ct5q_results["brenner"] = {
+                    "scores":       [round(s, 5) if not np.isnan(s) else None
+                                     for s in _brq_scores],
+                    "all_negative": _all_neg_brq,
+                    "n_negative":   _brq_n_neg,
+                    "expected":     "all negative (σ<0)",
+                    "mean_score":   round(_mean_brq, 5),
+                }
 
                 # Save JSON
                 _ct5q_json = {
