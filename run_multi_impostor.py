@@ -4119,11 +4119,17 @@ def main():
                         )
                         _raw_sig = [float(np.mean(w)) for w in _windows]
                         if len(_raw_sig) < 2:
+                            # too short for DTW — fall back to mean JSD ratio
+                            _dtw_feat[_pidx] = float(
+                                _jsd_a.mean() / (_jsd_b.mean() + 1e-9)
+                            )
                             continue
-                        _sig = smooth_signal(_raw_sig, SMOOTHING_WINDOW)
-                        _dtw_a = float(align_with_dtw(_sig, _ref_a))
-                        _dtw_b = float(align_with_dtw(_sig, _ref_b))
-                        _dtw_feat[_pidx] = min(_dtw_a, _dtw_b)
+                        _sig = smooth_signal(
+                            _raw_sig, min(SMOOTHING_WINDOW, len(_raw_sig))
+                        )
+                        _, _dtw_a = align_with_dtw(_sig, _ref_a, window_size=None)
+                        _, _dtw_b = align_with_dtw(_sig, _ref_b, window_size=None)
+                        _dtw_feat[_pidx] = min(float(_dtw_a), float(_dtw_b))
 
                     _score = float(iso_dtw.decision_function(_dtw_feat.reshape(1, -1))[0])
                     _ch_scores.append(_score)
