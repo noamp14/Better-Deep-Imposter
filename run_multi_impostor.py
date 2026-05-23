@@ -3911,6 +3911,7 @@ def main():
 
         import random as _random
         import json as _json_ct5
+        import matplotlib.patches as _mpatches
 
         _ct5_injector_name = args.ct5_injector
         _ct5_n_inject      = args.ct5_n_inject
@@ -4010,6 +4011,11 @@ def main():
 
                     # Build 45-D DTW feature vector for this chapter
                     _dtw_feat = np.zeros(len(pair_list))
+                    _all_books_ct5 = list(_mus_c.keys())
+                    _head_key = _all_books_ct5[0] if _all_books_ct5 else None
+                    if _head_key is None:
+                        _ch_scores.append(float("nan"))
+                        continue
                     for _pidx, (_na, _nb) in enumerate(pair_list):
                         _raw_ref_a = impostor_pair_signals.get(_pidx, {}).get(_na)
                         _raw_ref_b = impostor_pair_signals.get(_pidx, {}).get(_nb)
@@ -4022,22 +4028,22 @@ def main():
                         _var_a = profiles_dict_ct5[_na].var.to(device)
                         _var_b = profiles_dict_ct5[_nb].var.to(device)
 
-                        _all_books_ct5 = list(_mus_c.keys())
-                        _head_key = _all_books_ct5[0] if _all_books_ct5 else None
-                        if _head_key is None:
-                            continue
-                        _mu_ch = _mus_c[_na] if _na in _mus_c else _mus_c[_head_key]
-                        _mu_ch = _mu_ch.to(device)
+                        # Use separate head projection for each impostor (A and B)
+                        _mu_ch_a  = _mus_c.get(_na, _mus_c[_head_key]).to(device)
+                        _var_ch_a = _vars_c.get(_na, _vars_c[_head_key]).to(device)
+                        _mu_ch_b  = _mus_c.get(_nb, _mus_c[_head_key]).to(device)
+                        _var_ch_b = _vars_c.get(_nb, _vars_c[_head_key]).to(device)
 
+                        _n_bat = _mu_ch_a.shape[0]
                         _jsd_a = jsd_gaussian(
-                            _mu_ch, torch.ones_like(_mu_ch) * 1e-4,
-                            _mu_a.expand(_mu_ch.shape[0], -1),
-                            _var_a.expand(_mu_ch.shape[0], -1),
+                            _mu_ch_a, _var_ch_a,
+                            _mu_a.unsqueeze(0).expand(_n_bat, -1),
+                            _var_a.unsqueeze(0).expand(_n_bat, -1),
                         )
                         _jsd_b = jsd_gaussian(
-                            _mu_ch, torch.ones_like(_mu_ch) * 1e-4,
-                            _mu_b.expand(_mu_ch.shape[0], -1),
-                            _var_b.expand(_mu_ch.shape[0], -1),
+                            _mu_ch_b, _var_ch_b,
+                            _mu_b.unsqueeze(0).expand(_n_bat, -1),
+                            _var_b.unsqueeze(0).expand(_n_bat, -1),
                         )
                         _windows = sliding_window_chunks(
                             (_jsd_a < _jsd_b).cpu().tolist(), BATCHES_PER_CHUNK
@@ -4178,7 +4184,6 @@ def main():
                 )
 
                 # Legend patches
-                import matplotlib.patches as _mpatches
                 _legend_handles = [
                     _mpatches.Patch(color=_book_color,  label="Original chapter (in-dist.)"),
                     _mpatches.Patch(color="#cc0000",     label=f"Injected — DETECTED (σ<0)"),
