@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 import matplotlib
+import matplotlib.lines
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -2307,6 +2308,17 @@ def main():
              "quarter granularity. Expected: all segments σ < 0 (OOD). "
              "Requires wikipedia_he.txt on disk (run fetch_control2.py).",
     )
+    ap.add_argument(
+        "--ct7", action="store_true",
+        help="Run Control Test 7: full pipeline retrain with DictaBERT-ancient backbone, "
+             "then score 6 targets (5 Torah books + Brenner capped) at chapter and "
+             "quarter granularity. Results saved to results/ct7/.",
+    )
+    ap.add_argument(
+        "--ct7-only", action="store_true",
+        help="Skip retraining — load CT7 checkpoint from results/ct7/ct7_checkpoint.pkl "
+             "and run only CT7 scoring. Requires a prior --ct7 run.",
+    )
     args = ap.parse_args()
 
     # ── Dynamic config import ─────────────────────────────────────────────
@@ -2320,6 +2332,12 @@ def main():
 
     logger = setup_logging()
     set_seed()
+
+    # ── CT7: override backbone to DictaBERT-ancient ───────────────────────
+    global MODEL_NAME
+    if args.ct7 or args.ct7_only:
+        MODEL_NAME = "dicta-il/dictabert-ancient"
+        logger.info("CT7: backbone overridden → %s", MODEL_NAME)
 
     # Override OOD_MAD_MULTIPLIER if --ood-multiplier flag is set
     global OOD_MAD_MULTIPLIER
@@ -2335,7 +2353,11 @@ def main():
         "config_control4": "results/control4",
     }
     _default_dir = _config_dir_map.get(args.config, f"results/{args.config}")
-    out_subdir = args.results_dir or _default_dir
+    # CT7 always writes to its own directory
+    if args.ct7 or args.ct7_only:
+        out_subdir = args.results_dir or "results/ct7"
+    else:
+        out_subdir = args.results_dir or _default_dir
     results = Path(out_subdir)
     results.mkdir(parents=True, exist_ok=True)
     logger.info("Output dir: %s", results)
@@ -2361,7 +2383,7 @@ def main():
 
         # Rebuild encoder + head_bank from saved weights
         tokenizer   = AutoTokenizer.from_pretrained(MODEL_NAME)
-        encoder     = MsBERTEncoder().to(device)
+        encoder     = MsBERTEncoder(model_name=MODEL_NAME).to(device)
         _present    = list(_ckpt["head_bank_state"].keys())
         # Extract unique book prefixes from state-dict keys
         _hb_books   = sorted({k.split(".")[1] for k in _present
@@ -2381,6 +2403,41 @@ def main():
         logger.info("Checkpoint loaded — skipping to CT5.")
         # Jump straight to CT5 (args.ct5 flag is implicitly True in this path)
         args.ct5 = True
+
+    # ── CT7-only fast path: load CT7 checkpoint, skip all training ────────
+    if args.ct7_only:
+        import pickle as _pickle_ct7
+        _ct7_ckpt_path = results / "ct7_checkpoint.pkl"
+        if not _ct7_ckpt_path.exists():
+            logger.error(
+                "--ct7-only: checkpoint not found at %s\n"
+                "Run the full pipeline once with --ct7 first.",
+                _ct7_ckpt_path,
+            )
+            return
+        logger.info("--ct7-only: loading CT7 checkpoint from %s ...", _ct7_ckpt_path)
+        with open(_ct7_ckpt_path, "rb") as _f_ct7:
+            _ckpt_ct7 = _pickle_ct7.load(_f_ct7)
+
+        tokenizer   = AutoTokenizer.from_pretrained(MODEL_NAME)
+        encoder     = MsBERTEncoder(model_name=MODEL_NAME).to(device)
+        _present_ct7 = list(_ckpt_ct7["head_bank_state"].keys())
+        _hb_books_ct7 = sorted({k.split(".")[1] for k in _present_ct7
+                                 if k.startswith("mean_heads.")})
+        head_bank   = BookHeadBank(_hb_books_ct7, hidden=encoder.hidden_size).to(device)
+        encoder.load_state_dict(_ckpt_ct7["encoder_state"])
+        head_bank.load_state_dict(_ckpt_ct7["head_bank_state"])
+        encoder.eval()
+        head_bank.eval()
+
+        profiles              = _ckpt_ct7["profiles"]
+        pair_list             = _ckpt_ct7["pair_list"]
+        profile_names         = _ckpt_ct7["profile_names"]
+        book_names            = _ckpt_ct7["book_names"]
+        impostor_pair_signals = _ckpt_ct7["impostor_pair_signals"]
+        iso_dtw               = _ckpt_ct7["iso_dtw"]
+        logger.info("CT7 checkpoint loaded — skipping to CT7 scoring.")
+        args.ct7 = True
 
     # ---- Step 1: tokenize + chunk every impostor
     logger.info("=" * 68)
@@ -2418,10 +2475,10 @@ def main():
 
     # ---- Step 2: encoder + per-book head bank
     logger.info("=" * 68)
-    logger.info("STEP 2 -- load MsBERT encoder + per-book BookHeadBank")
+    logger.info("STEP 2 -- load %s encoder + per-book BookHeadBank", MODEL_NAME)
     logger.info("=" * 68)
     present_books = list(train_chunks.keys())
-    encoder = MsBERTEncoder().to(device)
+    encoder = MsBERTEncoder(model_name=MODEL_NAME).to(device)
     head_bank = BookHeadBank(present_books, hidden=encoder.hidden_size).to(device)
 
     n_enc   = sum(p.numel() for p in encoder.parameters())
@@ -3956,9 +4013,10 @@ def main():
     # ══════════════════════════════════════════════════════════════════
     # CHECKPOINT SAVE  (before CT5, so --ct5-only can reload state)
     # ══════════════════════════════════════════════════════════════════
-    if args.ct5 or args.ct6 or args.save_checkpoint:
+    if args.ct5 or args.ct6 or args.ct7 or args.save_checkpoint:
         import pickle as _pickle
-        _ckpt_path = results / "ct5_checkpoint.pkl"
+        _ckpt_fname = "ct7_checkpoint.pkl" if (args.ct7 or args.ct7_only) else "ct5_checkpoint.pkl"
+        _ckpt_path = results / _ckpt_fname
         _ckpt = {
             "encoder_state":   encoder.state_dict(),
             "head_bank_state": head_bank.state_dict(),
@@ -3971,7 +4029,7 @@ def main():
         }
         with open(_ckpt_path, "wb") as _f:
             _pickle.dump(_ckpt, _f)
-        logger.info("CT5 checkpoint saved -> %s  (%.1f MB)",
+        logger.info("Checkpoint saved -> %s  (%.1f MB)",
                     _ckpt_path, _ckpt_path.stat().st_size / 1e6)
 
     # ══════════════════════════════════════════════════════════════════
@@ -4992,6 +5050,365 @@ def main():
                         _ct6_q_n_neg,
                         "PASS ✓" if _ct6_q_n_neg == 4 else "FAIL ✗")
             logger.info("=" * 68)
+
+    # ══════════════════════════════════════════════════════════════════
+    # CT7 — DictaBERT-ancient backbone: score 6 targets (5 Torah + Brenner)
+    #        at chapter level (CT7-A) and quarter level (CT7-B).
+    # ══════════════════════════════════════════════════════════════════
+    if args.ct7:
+        import json as _json_ct7
+        import matplotlib.patches as _mpatches_ct7
+        from preprocessing import clean_hebrew as _clean_heb_ct7
+
+        _ct7_brenner_path = Path("corpora") / "brenner.txt"
+        _ct7_books = list(book_names)  # 5 Torah books
+
+        # ── Shared scoring helper ─────────────────────────────────────
+        def _ct7_score_segments(segments):
+            """Embed each segment and return DTW-IF σ score (float or nan)."""
+            _scores = []
+            _pdict  = {p.name: p for p in profiles}
+            _n      = len(segments)
+            for _si, _seg in enumerate(segments):
+                if _si % 5 == 0 or _si == _n - 1:
+                    logger.info("  CT7 scoring: segment %d/%d ...", _si + 1, _n)
+                _mus_c, _vars_c = _embed_text_batches(
+                    _seg, tokenizer, encoder, head_bank,
+                    device, CHUNK_SIZE, mc_passes=10,
+                )
+                if _mus_c is None:
+                    _scores.append(float("nan"))
+                    continue
+                _feat = np.zeros(len(pair_list))
+                _hk   = list(_mus_c.keys())[0]
+                for _pi, (_na, _nb) in enumerate(pair_list):
+                    _raw_a = impostor_pair_signals.get(_pi, {}).get(_na)
+                    _raw_b = impostor_pair_signals.get(_pi, {}).get(_nb)
+                    if _raw_a is None or _raw_b is None:
+                        continue
+                    _ref_a = smooth_signal(_raw_a, SMOOTHING_WINDOW)
+                    _ref_b = smooth_signal(_raw_b, SMOOTHING_WINDOW)
+                    _mu_a  = _pdict[_na].mu.to(device)
+                    _mu_b  = _pdict[_nb].mu.to(device)
+                    _va_p  = _pdict[_na].var.to(device)
+                    _vb_p  = _pdict[_nb].var.to(device)
+                    _mu_ca = _mus_c.get(_na, _mus_c[_hk]).to(device)
+                    _va_ca = _vars_c.get(_na, _vars_c[_hk]).to(device)
+                    _mu_cb = _mus_c.get(_nb, _mus_c[_hk]).to(device)
+                    _va_cb = _vars_c.get(_nb, _vars_c[_hk]).to(device)
+                    _nb2   = _mu_ca.shape[0]
+                    _jsd_a = jsd_gaussian(
+                        _mu_ca, _va_ca,
+                        _mu_a.unsqueeze(0).expand(_nb2, -1),
+                        _va_p.unsqueeze(0).expand(_nb2, -1),
+                    )
+                    _jsd_b = jsd_gaussian(
+                        _mu_cb, _va_cb,
+                        _mu_b.unsqueeze(0).expand(_nb2, -1),
+                        _vb_p.unsqueeze(0).expand(_nb2, -1),
+                    )
+                    _wins = sliding_window_chunks(
+                        (_jsd_a < _jsd_b).cpu().tolist(), BATCHES_PER_CHUNK
+                    )
+                    _rs = [float(np.mean(w)) for w in _wins]
+                    if len(_rs) < 2:
+                        _feat[_pi] = float(_jsd_a.mean() / (_jsd_b.mean() + 1e-9))
+                        continue
+                    _sig = smooth_signal(_rs, min(SMOOTHING_WINDOW, len(_rs)))
+                    _, _da = align_with_dtw(_sig, _ref_a, window_size=None)
+                    _, _db = align_with_dtw(_sig, _ref_b, window_size=None)
+                    _feat[_pi] = min(float(_da), float(_db))
+                _scores.append(
+                    float(iso_dtw.decision_function(_feat.reshape(1, -1))[0])
+                )
+            return _scores
+
+        def _ct7_bar_plot(scores, xtick_labels, title, out_path):
+            """Bar chart coloured by σ sign."""
+            _colors = []
+            for _s in scores:
+                if np.isnan(_s):
+                    _colors.append("gray")
+                elif _s > 0:
+                    _colors.append("#ff9900")
+                else:
+                    _colors.append("#cc0000")
+            _fig, _ax = plt.subplots(figsize=(max(10, len(scores) * 0.5), 5))
+            _ax.bar(range(len(scores)),
+                    [_s if not np.isnan(_s) else 0.0 for _s in scores],
+                    color=_colors, edgecolor="black", linewidth=0.4)
+            _ax.axhline(0, color="red", linestyle="--", linewidth=1.5)
+            _mean_s = float(np.nanmean(scores))
+            _ax.axhline(_mean_s, color="black", linewidth=1.5,
+                        label=f"Mean σ = {_mean_s:.5f}")
+            _ax.set_xticks(range(len(scores)))
+            _ax.set_xticklabels(xtick_labels, rotation=45, ha="right", fontsize=7)
+            _ax.set_xlabel("Segment")
+            _ax.set_ylabel("DTW-IF Score  σ(segment)")
+            _ax.set_title(title)
+            _n_neg = sum(1 for _s in scores if not np.isnan(_s) and _s < 0)
+            _n_pos = sum(1 for _s in scores if not np.isnan(_s) and _s > 0)
+            _ax.legend(handles=[
+                _mpatches_ct7.Patch(color="#cc0000",
+                                    label=f"σ<0 — anomalous ({_n_neg}/{len(scores)})"),
+                _mpatches_ct7.Patch(color="#ff9900",
+                                    label=f"σ>0 — in-dist ({_n_pos}/{len(scores)})"),
+                matplotlib.lines.Line2D(
+                    [0], [0], color="black", linewidth=1.5,
+                    label=f"Mean σ = {_mean_s:.5f}"),
+                matplotlib.lines.Line2D(
+                    [0], [0], color="red", linestyle="--", linewidth=1.5,
+                    label="IF boundary (σ=0)"),
+            ])
+            _fig.tight_layout()
+            _fig.savefig(out_path, dpi=150)
+            plt.close(_fig)
+            logger.info("CT7 plot saved -> %s", Path(out_path).name)
+
+        # ── Estimate avg Torah chapter char length ────────────────────
+        _ct7_ch_sizes = []
+        for _bk in _ct7_books:
+            _bk_ch_path = Path("corpora") / f"{_bk}_chaptered.txt"
+            if _bk_ch_path.exists():
+                _raw_bk = _bk_ch_path.read_text(encoding="utf-8")
+                _chs_bk = [c.strip() for c in _raw_bk.split(CHAPTER_SEP) if c.strip()]
+                _ct7_ch_sizes += [len(_clean_heb_ct7(c)) for c in _chs_bk]
+        _ct7_avg_ch_len = int(np.mean(_ct7_ch_sizes)) if _ct7_ch_sizes else 3000
+        logger.info("CT7: avg Torah chapter length = %d chars", _ct7_avg_ch_len)
+
+        # ── Avg Torah book char length (for Brenner cap) ──────────────
+        _ct7_avg_book_len = int(np.mean([
+            len(_clean_heb_ct7(
+                (Path("corpora") / f"{_bk2}.txt").read_text(encoding="utf-8")
+            ))
+            for _bk2 in _ct7_books
+            if (Path("corpora") / f"{_bk2}.txt").exists()
+        ]))
+        logger.info("CT7: avg Torah book length = %d chars (Brenner cap)",
+                    _ct7_avg_book_len)
+
+        # ── Brenner — load + cap once ─────────────────────────────────
+        _ct7_br_raw = None
+        if _ct7_brenner_path.exists():
+            _ct7_br_full = _clean_heb_ct7(
+                _ct7_brenner_path.read_text(encoding="utf-8")
+            )
+            if len(_ct7_br_full) > _ct7_avg_book_len:
+                _ct7_br_full = _ct7_br_full[:_ct7_avg_book_len]
+                _ct7_br_full = _ct7_br_full[:_ct7_br_full.rfind(" ")].strip()
+            _ct7_br_raw = _ct7_br_full
+            logger.info("CT7: Brenner capped to %d chars", len(_ct7_br_raw))
+        else:
+            logger.warning("CT7: brenner.txt not found — Brenner will be skipped.")
+
+        # ══════════════════════════════════════════════════════════════
+        # CT7-A — Chapter-level scoring
+        # ══════════════════════════════════════════════════════════════
+        logger.info("=" * 68)
+        logger.info("CT7-A — Chapter-level scoring  (backbone: %s)", MODEL_NAME)
+        logger.info("=" * 68)
+
+        _ct7a_results = {}
+
+        for _bk in _ct7_books:
+            _bk_ch_path = Path("corpora") / f"{_bk}_chaptered.txt"
+            if not _bk_ch_path.exists():
+                logger.warning("CT7-A: %s_chaptered.txt not found, skipping", _bk)
+                continue
+            _raw_ch = _bk_ch_path.read_text(encoding="utf-8")
+            _chs    = [c.strip() for c in _raw_ch.split(CHAPTER_SEP) if c.strip()]
+            logger.info("CT7-A: scoring %s (%d chapters) ...", _bk, len(_chs))
+            _ch_sc = _ct7_score_segments(_chs)
+            _n_neg_ch = sum(1 for _s in _ch_sc if not np.isnan(_s) and _s < 0)
+            _n_pos_ch = sum(1 for _s in _ch_sc if not np.isnan(_s) and _s > 0)
+            _ct7a_results[_bk] = {
+                "n_chapters":  len(_chs),
+                "scores":      [round(_s, 5) if not np.isnan(_s) else None
+                                for _s in _ch_sc],
+                "n_positive":  _n_pos_ch,
+                "n_negative":  _n_neg_ch,
+                "all_positive": _n_neg_ch == 0,
+                "mean_score":  round(float(np.nanmean(_ch_sc)), 5),
+                "expected":    "all positive (σ>0)",
+            }
+            _ct7_bar_plot(
+                _ch_sc,
+                xtick_labels=[str(_i + 1) for _i in range(len(_chs))],
+                title=(f"CT7-A — {_bk.capitalize()}  |  Chapter-level"
+                       f"  (DictaBERT-ancient)\n"
+                       f"{_n_pos_ch}/{len(_chs)} chapters σ>0  |  Expected: all σ>0"),
+                out_path=results / f"ct7_{_bk}_chapters.png",
+            )
+            logger.info("CT7-A: %-14s → %d/%d chapters σ>0",
+                        _bk, _n_pos_ch, len(_chs))
+
+        # Brenner chapter-level
+        if _ct7_br_raw is not None:
+            _br_chunks: list[str] = []
+            _br_pos = 0
+            while _br_pos < len(_ct7_br_raw) - _ct7_avg_ch_len // 2:
+                _br_end = min(_br_pos + _ct7_avg_ch_len, len(_ct7_br_raw))
+                while (_br_end < len(_ct7_br_raw)
+                       and not _ct7_br_raw[_br_end].isspace()):
+                    _br_end += 1
+                _piece = _ct7_br_raw[_br_pos:_br_end].strip()
+                if _piece:
+                    _br_chunks.append(_piece)
+                _br_pos = _br_end
+            logger.info("CT7-A: scoring Brenner (%d chapter-sized chunks) ...",
+                        len(_br_chunks))
+            _br_ch_sc  = _ct7_score_segments(_br_chunks)
+            _br_n_neg  = sum(1 for _s in _br_ch_sc if not np.isnan(_s) and _s < 0)
+            _br_n_pos  = sum(1 for _s in _br_ch_sc if not np.isnan(_s) and _s > 0)
+            _ct7a_results["brenner"] = {
+                "n_chapters":  len(_br_chunks),
+                "scores":      [round(_s, 5) if not np.isnan(_s) else None
+                                for _s in _br_ch_sc],
+                "n_negative":  _br_n_neg,
+                "n_positive":  _br_n_pos,
+                "all_negative": _br_n_neg == len(_br_chunks),
+                "mean_score":  round(float(np.nanmean(_br_ch_sc)), 5),
+                "expected":    "all negative (σ<0)",
+            }
+            _ct7_bar_plot(
+                _br_ch_sc,
+                xtick_labels=[str(_i + 1) for _i in range(len(_br_chunks))],
+                title=(f"CT7-A — Brenner  |  Chapter-level  (DictaBERT-ancient)\n"
+                       f"{_br_n_neg}/{len(_br_chunks)} chunks σ<0  |  Expected: all σ<0"),
+                out_path=results / "ct7_brenner_chapters.png",
+            )
+            logger.info("CT7-A: %-14s → %d/%d chunks σ<0",
+                        "brenner", _br_n_neg, len(_br_chunks))
+
+        # ══════════════════════════════════════════════════════════════
+        # CT7-B — Quarter-level scoring
+        # ══════════════════════════════════════════════════════════════
+        logger.info("=" * 68)
+        logger.info("CT7-B — Quarter-level scoring  (backbone: %s)", MODEL_NAME)
+        logger.info("=" * 68)
+
+        _ct7b_results = {}
+
+        for _bk in _ct7_books:
+            _bk_path = Path("corpora") / f"{_bk}.txt"
+            if not _bk_path.exists():
+                logger.warning("CT7-B: %s.txt not found, skipping", _bk)
+                continue
+            _bk_full = _clean_heb_ct7(_bk_path.read_text(encoding="utf-8"))
+            _qsize   = len(_bk_full) // 4
+            _quarters: list[str] = []
+            _qpos = 0
+            for _qi in range(4):
+                if _qi == 3:
+                    _quarters.append(_bk_full[_qpos:].strip())
+                else:
+                    _qend = _qpos + _qsize
+                    while (_qend < len(_bk_full)
+                           and not _bk_full[_qend].isspace()):
+                        _qend += 1
+                    _quarters.append(_bk_full[_qpos:_qend].strip())
+                    _qpos = _qend
+            logger.info("CT7-B: scoring %s (4 quarters, ~%d chars each) ...",
+                        _bk, _qsize)
+            _q_sc = _ct7_score_segments(_quarters)
+            _q_n_neg = sum(1 for _s in _q_sc if not np.isnan(_s) and _s < 0)
+            _q_n_pos = sum(1 for _s in _q_sc if not np.isnan(_s) and _s > 0)
+            _ct7b_results[_bk] = {
+                "scores":      [round(_s, 5) if not np.isnan(_s) else None
+                                for _s in _q_sc],
+                "n_positive":  _q_n_pos,
+                "n_negative":  _q_n_neg,
+                "all_positive": _q_n_neg == 0,
+                "mean_score":  round(float(np.nanmean(_q_sc)), 5),
+                "expected":    "all positive (σ>0)",
+            }
+            _ct7_bar_plot(
+                _q_sc,
+                xtick_labels=[f"Q{_qi + 1}" for _qi in range(4)],
+                title=(f"CT7-B — {_bk.capitalize()}  |  Quarter-level"
+                       f"  (DictaBERT-ancient)\n"
+                       f"{_q_n_pos}/4 quarters σ>0  |  Expected: all σ>0"),
+                out_path=results / f"ct7_{_bk}_quarters.png",
+            )
+            logger.info("CT7-B: %-14s → %d/4 quarters σ>0", _bk, _q_n_pos)
+
+        # Brenner quarter-level
+        if _ct7_br_raw is not None:
+            _brq_size = len(_ct7_br_raw) // 4
+            _br_quarters: list[str] = []
+            _brq_pos = 0
+            for _qi in range(4):
+                if _qi == 3:
+                    _br_quarters.append(_ct7_br_raw[_brq_pos:].strip())
+                else:
+                    _brq_end = _brq_pos + _brq_size
+                    while (_brq_end < len(_ct7_br_raw)
+                           and not _ct7_br_raw[_brq_end].isspace()):
+                        _brq_end += 1
+                    _br_quarters.append(_ct7_br_raw[_brq_pos:_brq_end].strip())
+                    _brq_pos = _brq_end
+            _brq_sc   = _ct7_score_segments(_br_quarters)
+            _brq_n_neg = sum(1 for _s in _brq_sc if not np.isnan(_s) and _s < 0)
+            _brq_n_pos = sum(1 for _s in _brq_sc if not np.isnan(_s) and _s > 0)
+            _ct7b_results["brenner"] = {
+                "scores":      [round(_s, 5) if not np.isnan(_s) else None
+                                for _s in _brq_sc],
+                "n_negative":  _brq_n_neg,
+                "n_positive":  _brq_n_pos,
+                "all_negative": _brq_n_neg == 4,
+                "mean_score":  round(float(np.nanmean(_brq_sc)), 5),
+                "expected":    "all negative (σ<0)",
+            }
+            _ct7_bar_plot(
+                _brq_sc,
+                xtick_labels=[f"Q{_qi + 1}" for _qi in range(4)],
+                title=(f"CT7-B — Brenner  |  Quarter-level  (DictaBERT-ancient)\n"
+                       f"{_brq_n_neg}/4 quarters σ<0  |  Expected: all σ<0"),
+                out_path=results / "ct7_brenner_quarters.png",
+            )
+            logger.info("CT7-B: %-14s → %d/4 quarters σ<0",
+                        "brenner", _brq_n_neg)
+
+        # ── Save CT7 JSON ─────────────────────────────────────────────
+        _ct7_json_data = {
+            "description": ("CT7 — DictaBERT-ancient backbone, "
+                            "6 targets (5 Torah + Brenner capped), "
+                            "chapter + quarter granularity"),
+            "model":    MODEL_NAME,
+            "chapters": _ct7a_results,
+            "quarters": _ct7b_results,
+        }
+        _ct7_json_path = results / "ct7_results.json"
+        _ct7_json_path.write_text(_json_ct7.dumps(_ct7_json_data, indent=2),
+                                  encoding="utf-8")
+        logger.info("CT7 JSON saved -> %s", _ct7_json_path.name)
+
+        # ── CT7 Summary ───────────────────────────────────────────────
+        logger.info("=" * 68)
+        logger.info("CT7 SUMMARY  (backbone: %s)", MODEL_NAME)
+        logger.info("CT7-A — Chapters:")
+        for _bk in _ct7_books:
+            _r = _ct7a_results.get(_bk, {})
+            logger.info("  %-14s  %d/%d σ>0  (%s)",
+                        _bk, _r.get("n_positive", 0), _r.get("n_chapters", 0),
+                        "PASS ✓" if _r.get("all_positive") else "FAIL ✗")
+        _br_cha = _ct7a_results.get("brenner")
+        if _br_cha:
+            logger.info("  %-14s  %d/%d σ<0  expected all σ<0  (%s)",
+                        "brenner", _br_cha["n_negative"], _br_cha["n_chapters"],
+                        "PASS ✓" if _br_cha.get("all_negative") else "FAIL ✗")
+        logger.info("CT7-B — Quarters:")
+        for _bk in _ct7_books:
+            _r = _ct7b_results.get(_bk, {})
+            logger.info("  %-14s  %d/4 σ>0  (%s)",
+                        _bk, _r.get("n_positive", 0),
+                        "PASS ✓" if _r.get("all_positive") else "FAIL ✗")
+        _br_qua = _ct7b_results.get("brenner")
+        if _br_qua:
+            logger.info("  %-14s  %d/4 σ<0  expected all σ<0  (%s)",
+                        "brenner", _br_qua["n_negative"],
+                        "PASS ✓" if _br_qua.get("all_negative") else "FAIL ✗")
+        logger.info("=" * 68)
 
     # ---- Summary
     logger.info("=" * 68)
