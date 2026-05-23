@@ -2272,6 +2272,20 @@ def main():
         "--config", default="config",
         help="Config module to use: 'config' (default) or 'config_control2'.",
     )
+    ap.add_argument(
+        "--ct5", action="store_true",
+        help="Run Control Test 5 after the main pipeline: inject modern Hebrew chapters "
+             "into each Torah book and test whether the model detects the hidden impostor.",
+    )
+    ap.add_argument(
+        "--ct5-injector", default="brenner",
+        help="Corpus name (without .txt) to use as the injected impostor for CT5. "
+             "Must exist in corpora/. Default: brenner.",
+    )
+    ap.add_argument(
+        "--ct5-n-inject", type=int, default=4,
+        help="Number of chapters to inject per Torah book in CT5 (default: 4).",
+    )
     args = ap.parse_args()
 
     # ── Dynamic config import ─────────────────────────────────────────────
@@ -3879,6 +3893,348 @@ def main():
         results_dir=results,
         logger=logger,
     )
+
+    # ══════════════════════════════════════════════════════════════════
+    # STEP 13 -- Control Test 5: Hidden Author Detection
+    #
+    # Inject N chapters of a Modern Hebrew novel (Brenner/Bialik) into
+    # each Torah book at random positions.  The model has NO knowledge of
+    # which chapters are fake.  We then check whether the DTW-IF scorer
+    # flags the injected chapters as anomalous (σ < 0).
+    #
+    # Ground truth is known → report precision, recall, F1 per book.
+    # ══════════════════════════════════════════════════════════════════
+    if args.ct5:
+        logger.info("=" * 68)
+        logger.info("STEP 13 -- Control Test 5: Hidden Author Detection")
+        logger.info("=" * 68)
+
+        import random as _random
+        import json as _json_ct5
+
+        _ct5_injector_name = args.ct5_injector
+        _ct5_n_inject      = args.ct5_n_inject
+        _ct5_corpus_path   = Path("corpora") / f"{_ct5_injector_name}.txt"
+
+        if not _ct5_corpus_path.exists():
+            logger.error("CT5 injector corpus not found: %s  "
+                         "— run fetch_corpora.py or fetch_control2.py first.", _ct5_corpus_path)
+        else:
+            # ── Load injector corpus and split into Torah-chapter-sized chunks ──
+            _ct5_raw = _ct5_corpus_path.read_text(encoding="utf-8").strip()
+            logger.info("CT5 injector: %s  (%d chars)", _ct5_injector_name, len(_ct5_raw))
+
+            # Estimate average Torah chapter char length across all books
+            _torah_chapter_sizes = []
+            for _bk in book_names:
+                _bk_path = Path("corpora") / f"{_bk}_chaptered.txt"
+                if _bk_path.exists():
+                    _bk_text = _bk_path.read_text(encoding="utf-8")
+                    _bk_chapters = [c.strip() for c in _bk_text.split(CHAPTER_SEP) if c.strip()]
+                    _torah_chapter_sizes += [len(c) for c in _bk_chapters]
+            _avg_ch_len = int(np.mean(_torah_chapter_sizes)) if _torah_chapter_sizes else 3000
+            logger.info("CT5 avg Torah chapter length: %d chars — used to split injector",
+                        _avg_ch_len)
+
+            # Split injector corpus into chapter-sized pieces (word-boundary aware)
+            _ct5_chunks: list[str] = []
+            _pos = 0
+            while _pos < len(_ct5_raw) - _avg_ch_len // 2:
+                _end = min(_pos + _avg_ch_len, len(_ct5_raw))
+                while _end < len(_ct5_raw) and not _ct5_raw[_end].isspace():
+                    _end += 1
+                _piece = _ct5_raw[_pos:_end].strip()
+                if _piece:
+                    _ct5_chunks.append(_piece)
+                _pos = _end
+            logger.info("CT5 injector split into %d chapter-sized chunks", len(_ct5_chunks))
+
+            if len(_ct5_chunks) < _ct5_n_inject:
+                logger.warning("CT5: injector has only %d chunks, need %d — "
+                               "reducing n_inject to %d",
+                               len(_ct5_chunks), _ct5_n_inject, len(_ct5_chunks))
+                _ct5_n_inject = len(_ct5_chunks)
+
+            # ── Run injection + scoring for each Torah book ───────────────────
+            _ct5_results: dict = {}
+            _ct5_rng = _random.Random(42)
+
+            profiles_dict_ct5 = {p.name: p for p in profiles}
+
+            for _bk in book_names:
+                logger.info("CT5 processing: %s ...", _bk)
+                _bk_path = Path("corpora") / f"{_bk}_chaptered.txt"
+                if not _bk_path.exists():
+                    logger.warning("CT5: chaptered file missing for %s — skip", _bk)
+                    continue
+
+                _bk_text     = _bk_path.read_text(encoding="utf-8")
+                _orig_chapters = [c.strip() for c in _bk_text.split(CHAPTER_SEP) if c.strip()]
+                _n_orig      = len(_orig_chapters)
+
+                # Pick random injection positions (without replacement)
+                _inject_positions = sorted(
+                    _ct5_rng.sample(range(_n_orig + _ct5_n_inject), _ct5_n_inject)
+                )
+                # Pick random injector chunks (without replacement)
+                _inject_chunks = _ct5_rng.sample(_ct5_chunks, _ct5_n_inject)
+
+                # Build contaminated chapter list + ground truth labels
+                _contaminated: list[str] = []
+                _gt_labels:    list[str] = []   # 'original' or 'injected'
+                _inject_idx = 0
+                _orig_idx   = 0
+                for _ci in range(_n_orig + _ct5_n_inject):
+                    if _inject_idx < _ct5_n_inject and _ci == _inject_positions[_inject_idx]:
+                        _contaminated.append(_inject_chunks[_inject_idx])
+                        _gt_labels.append("injected")
+                        _inject_idx += 1
+                    else:
+                        _contaminated.append(_orig_chapters[_orig_idx])
+                        _gt_labels.append("original")
+                        _orig_idx += 1
+
+                logger.info("  %s: %d original + %d injected = %d total chapters",
+                            _bk, _n_orig, _ct5_n_inject, len(_contaminated))
+
+                # Score every contaminated chapter independently
+                _ch_scores: list[float] = []
+                for _ch_idx, _ch_text in enumerate(_contaminated):
+                    _mus_c, _vars_c = _embed_text_batches(
+                        _ch_text, tokenizer, encoder, head_bank,
+                        device, CHUNK_SIZE, mc_passes=10,   # fewer passes for speed
+                    )
+                    if _mus_c is None:
+                        _ch_scores.append(float("nan"))
+                        continue
+
+                    # Build 45-D DTW feature vector for this chapter
+                    _dtw_feat = np.zeros(len(pair_list))
+                    for _pidx, (_na, _nb) in enumerate(pair_list):
+                        _raw_ref_a = impostor_pair_signals.get(_pidx, {}).get(_na)
+                        _raw_ref_b = impostor_pair_signals.get(_pidx, {}).get(_nb)
+                        if _raw_ref_a is None or _raw_ref_b is None:
+                            continue
+                        _ref_a = smooth_signal(_raw_ref_a, SMOOTHING_WINDOW)
+                        _ref_b = smooth_signal(_raw_ref_b, SMOOTHING_WINDOW)
+                        _mu_a  = profiles_dict_ct5[_na].mu.to(device)
+                        _mu_b  = profiles_dict_ct5[_nb].mu.to(device)
+                        _var_a = profiles_dict_ct5[_na].var.to(device)
+                        _var_b = profiles_dict_ct5[_nb].var.to(device)
+
+                        _all_books_ct5 = list(_mus_c.keys())
+                        _head_key = _all_books_ct5[0] if _all_books_ct5 else None
+                        if _head_key is None:
+                            continue
+                        _mu_ch = _mus_c[_na] if _na in _mus_c else _mus_c[_head_key]
+                        _mu_ch = _mu_ch.to(device)
+
+                        _jsd_a = jsd_gaussian(
+                            _mu_ch, torch.ones_like(_mu_ch) * 1e-4,
+                            _mu_a.expand(_mu_ch.shape[0], -1),
+                            _var_a.expand(_mu_ch.shape[0], -1),
+                        )
+                        _jsd_b = jsd_gaussian(
+                            _mu_ch, torch.ones_like(_mu_ch) * 1e-4,
+                            _mu_b.expand(_mu_ch.shape[0], -1),
+                            _var_b.expand(_mu_ch.shape[0], -1),
+                        )
+                        _windows = sliding_window_chunks(
+                            (_jsd_a < _jsd_b).cpu().tolist(), BATCHES_PER_CHUNK
+                        )
+                        _raw_sig = [float(np.mean(w)) for w in _windows]
+                        if len(_raw_sig) < 2:
+                            continue
+                        _sig = smooth_signal(_raw_sig, SMOOTHING_WINDOW)
+                        _dtw_a = align_with_dtw(_sig, _ref_a)
+                        _dtw_b = align_with_dtw(_sig, _ref_b)
+                        _dtw_feat[_pidx] = min(_dtw_a, _dtw_b)
+
+                    _score = float(iso_dtw.decision_function(_dtw_feat.reshape(1, -1))[0])
+                    _ch_scores.append(_score)
+
+                # ── Evaluate detection ────────────────────────────────────────
+                _tp = _fp = _tn = _fn = 0
+                _detected_injected = []
+                _missed_injected   = []
+                for _ci, (_score, _label) in enumerate(zip(_ch_scores, _gt_labels)):
+                    if np.isnan(_score):
+                        continue
+                    _predicted_anomaly = _score < 0
+                    if _label == "injected":
+                        if _predicted_anomaly:
+                            _tp += 1
+                            _detected_injected.append(_ci)
+                        else:
+                            _fn += 1
+                            _missed_injected.append(_ci)
+                    else:
+                        if _predicted_anomaly:
+                            _fp += 1
+                        else:
+                            _tn += 1
+
+                _precision = _tp / max(_tp + _fp, 1)
+                _recall    = _tp / max(_tp + _fn, 1)
+                _f1        = (2 * _precision * _recall / max(_precision + _recall, 1e-9))
+
+                logger.info("  %s  detected %d/%d injected chapters  "
+                            "(P=%.2f  R=%.2f  F1=%.2f)",
+                            _bk, _tp, _ct5_n_inject, _precision, _recall, _f1)
+                if _missed_injected:
+                    logger.info("  Missed injected at positions: %s", _missed_injected)
+                if _fp:
+                    logger.info("  False positives (original flagged): %d", _fp)
+
+                _ct5_results[_bk] = {
+                    "n_original":        _n_orig,
+                    "n_injected":        _ct5_n_inject,
+                    "inject_positions":  _inject_positions,
+                    "gt_labels":         _gt_labels,
+                    "scores":            [round(s, 5) if not np.isnan(s) else None
+                                         for s in _ch_scores],
+                    "tp": _tp, "fp": _fp, "tn": _tn, "fn": _fn,
+                    "precision": round(_precision, 4),
+                    "recall":    round(_recall,    4),
+                    "f1":        round(_f1,        4),
+                    "detected_injected": _detected_injected,
+                    "missed_injected":   _missed_injected,
+                }
+
+                # ── Plot for this book ────────────────────────────────────────
+                _book_color = {
+                    "genesis": "#4878d0", "exodus": "#ee854a",
+                    "leviticus": "#6acc65", "numbers": "#d65f5f",
+                    "deuteronomy": "#956cb4",
+                }.get(_bk, "#888888")
+
+                _n_total_ct5 = len(_contaminated)
+                _xs_ct5      = np.arange(_n_total_ct5)
+                _vals_ct5    = np.array([s if s is not None and not np.isnan(s) else 0.0
+                                         for s in _ch_scores])
+
+                _fig_ct5, _ax_ct5 = plt.subplots(
+                    figsize=(max(12, _n_total_ct5 * 0.42), 6)
+                )
+
+                # Bar colours: book colour=original, dark red=injected detected,
+                #              orange=injected missed (FN)
+                _bar_cols_ct5 = []
+                for _ci2, _lbl in enumerate(_gt_labels):
+                    if _lbl == "injected":
+                        _bar_cols_ct5.append(
+                            "#cc0000" if _ci2 in _detected_injected else "#ff9900"
+                        )
+                    else:
+                        _bar_cols_ct5.append(
+                            _book_color if _vals_ct5[_ci2] >= 0 else "#994444"
+                        )
+
+                _bars_ct5 = _ax_ct5.bar(
+                    _xs_ct5, _vals_ct5, color=_bar_cols_ct5,
+                    width=0.78, linewidth=0, alpha=0.9
+                )
+
+                # Black border on injected bars so they stand out
+                for _ci2, _lbl in enumerate(_gt_labels):
+                    if _lbl == "injected":
+                        _bars_ct5[_ci2].set_edgecolor("black")
+                        _bars_ct5[_ci2].set_linewidth(1.8)
+
+                _mean_ct5 = float(_vals_ct5[
+                    [i for i, l in enumerate(_gt_labels) if l == "original"]
+                ].mean()) if any(l == "original" for l in _gt_labels) else 0.0
+                _ax_ct5.axhline(_mean_ct5, color="black", linewidth=1.5,
+                                linestyle="-", label=f"Original mean = {_mean_ct5:.5f}",
+                                zorder=3)
+                _ax_ct5.axhline(0, color="red", linewidth=1.4, linestyle="--",
+                                label="IF boundary (σ=0)", zorder=3)
+
+                # Annotate each injected position
+                for _ci2, _lbl in enumerate(_gt_labels):
+                    if _lbl == "injected":
+                        _detected = _ci2 in _detected_injected
+                        _marker   = "DETECTED ✓" if _detected else "MISSED ✗"
+                        _col_ann  = "#cc0000" if _detected else "#ff6600"
+                        _ax_ct5.annotate(
+                            f"Ch.{_ci2+1}\n{_marker}",
+                            xy=(_ci2, _vals_ct5[_ci2]),
+                            xytext=(_ci2, _vals_ct5[_ci2] +
+                                    (0.008 if _vals_ct5[_ci2] >= 0 else -0.008)),
+                            fontsize=7.5, ha="center", color=_col_ann,
+                            fontweight="bold",
+                            arrowprops=dict(arrowstyle="-", color=_col_ann, lw=0.8),
+                        )
+
+                # X-axis ticks
+                _ax_ct5.set_xticks(_xs_ct5)
+                _ax_ct5.set_xticklabels([str(i + 1) for i in range(_n_total_ct5)],
+                                        fontsize=7)
+                _ax_ct5.set_xlim(-0.5, _n_total_ct5 - 0.5)
+                _y_range_ct5 = max(_vals_ct5.max() - _vals_ct5.min(), 0.01)
+                _ax_ct5.set_ylim(
+                    min(0, _vals_ct5.min()) - _y_range_ct5 * 0.6,
+                    _vals_ct5.max() + _y_range_ct5 * 0.7,
+                )
+
+                # Legend patches
+                import matplotlib.patches as _mpatches
+                _legend_handles = [
+                    _mpatches.Patch(color=_book_color,  label="Original chapter (in-dist.)"),
+                    _mpatches.Patch(color="#cc0000",     label=f"Injected — DETECTED (σ<0)"),
+                    _mpatches.Patch(color="#ff9900",     label=f"Injected — MISSED (σ>0)"),
+                    plt.Line2D([0], [0], color="black", linewidth=1.5,
+                               label=f"Original mean σ = {_mean_ct5:.5f}"),
+                    plt.Line2D([0], [0], color="red", linewidth=1.4, linestyle="--",
+                               label="IF boundary (σ=0)"),
+                ]
+                _ax_ct5.legend(handles=_legend_handles, fontsize=8.5, loc="upper right")
+                _ax_ct5.set_xlabel("Chapter position (including injected)", fontsize=10)
+                _ax_ct5.set_ylabel("DTW-IF Score  σ(chapter)", fontsize=10)
+                _ax_ct5.set_title(
+                    f"CT5 — {_bk.capitalize()}  |  Hidden Author Detection\n"
+                    f"Injector: {_ct5_injector_name}  |  "
+                    f"Injected: {_ct5_n_inject}  |  "
+                    f"Detected: {_tp}/{_ct5_n_inject}  |  "
+                    f"P={_precision:.2f}  R={_recall:.2f}  F1={_f1:.2f}",
+                    fontsize=11, fontweight="bold",
+                )
+                _ax_ct5.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.4)
+                _fig_ct5.tight_layout()
+                _ct5_plot_path = results / f"ct5_{_bk}_hidden_author.png"
+                _fig_ct5.savefig(_ct5_plot_path, dpi=150, bbox_inches="tight")
+                plt.close(_fig_ct5)
+                logger.info("  Saved CT5 plot -> %s", _ct5_plot_path.name)
+
+            # ── Save CT5 JSON ─────────────────────────────────────────────────
+            _ct5_json = {
+                "description": "CT5 — Hidden Author Detection: "
+                               "modern Hebrew injected into Torah chapters",
+                "injector":    _ct5_injector_name,
+                "n_inject_per_book": _ct5_n_inject,
+                "results":     _ct5_results,
+            }
+            _ct5_json_path = results / "ct5_hidden_author.json"
+            _ct5_json_path.write_text(_json_ct5.dumps(_ct5_json, indent=2))
+            logger.info("CT5 JSON saved -> %s", _ct5_json_path)
+
+            # ── CT5 summary ───────────────────────────────────────────────────
+            logger.info("=" * 68)
+            logger.info("CT5 SUMMARY — Hidden Author Detection")
+            logger.info("%-14s  %6s  %6s  %6s  %5s  %5s  %5s",
+                        "Book", "TP", "FP", "FN", "P", "R", "F1")
+            logger.info("-" * 68)
+            for _bk, _r in _ct5_results.items():
+                logger.info("%-14s  %6d  %6d  %6d  %5.2f  %5.2f  %5.2f",
+                            _bk, _r["tp"], _r["fp"], _r["fn"],
+                            _r["precision"], _r["recall"], _r["f1"])
+            _avg_f1 = np.mean([_r["f1"] for _r in _ct5_results.values()])
+            _avg_p  = np.mean([_r["precision"] for _r in _ct5_results.values()])
+            _avg_r  = np.mean([_r["recall"] for _r in _ct5_results.values()])
+            logger.info("-" * 68)
+            logger.info("%-14s  %18s  %5.2f  %5.2f  %5.2f",
+                        "AVERAGE", "", _avg_p, _avg_r, _avg_f1)
+            logger.info("=" * 68)
 
     # ---- Summary
     logger.info("=" * 68)
