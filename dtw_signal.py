@@ -97,10 +97,11 @@ def smooth_signal(signal: np.ndarray, window: int = 5) -> np.ndarray:
     and last (window // 2) entries are averaged against a shorter window
     (edge handling via numpy convolve-mode='same').
     """
+    signal = np.asarray(signal, dtype=float)
     if window <= 1:
-        return signal.astype(float)
+        return signal
     kernel = np.ones(window) / window
-    return np.convolve(signal.astype(float), kernel, mode="same")
+    return np.convolve(signal, kernel, mode="same")
 
 
 def align_with_dtw(
