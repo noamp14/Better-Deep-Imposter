@@ -2382,6 +2382,16 @@ def main():
         with open(_ckpt_path, "rb") as _f:
             _ckpt = _pickle.load(_f)
 
+        # Guard: reject checkpoint if it was saved with a different backbone
+        _ckpt_model = _ckpt.get("model_name", "dicta-il/MsBERT")
+        if _ckpt_model != MODEL_NAME:
+            logger.error(
+                "--ct5-only: checkpoint was saved with backbone '%s' but current "
+                "MODEL_NAME is '%s'. Delete the checkpoint and retrain.",
+                _ckpt_model, MODEL_NAME,
+            )
+            return
+
         # Rebuild encoder + head_bank from saved weights
         tokenizer   = AutoTokenizer.from_pretrained(MODEL_NAME)
         encoder     = MsBERTEncoder(model_name=MODEL_NAME).to(device)
@@ -2419,6 +2429,15 @@ def main():
         logger.info("--ct7-only: loading CT7 checkpoint from %s ...", _ct7_ckpt_path)
         with open(_ct7_ckpt_path, "rb") as _f_ct7:
             _ckpt_ct7 = _pickle_ct7.load(_f_ct7)
+
+        _ckpt_ct7_model = _ckpt_ct7.get("model_name", "dicta-il/BEREL")
+        if _ckpt_ct7_model != MODEL_NAME:
+            logger.error(
+                "--ct7-only: checkpoint was saved with backbone '%s' but current "
+                "MODEL_NAME is '%s'. Delete the checkpoint and retrain.",
+                _ckpt_ct7_model, MODEL_NAME,
+            )
+            return
 
         tokenizer   = AutoTokenizer.from_pretrained(MODEL_NAME)
         encoder     = MsBERTEncoder(model_name=MODEL_NAME).to(device)
@@ -4019,6 +4038,7 @@ def main():
         _ckpt_fname = "ct7_checkpoint.pkl" if (args.ct7 or args.ct7_only) else "ct5_checkpoint.pkl"
         _ckpt_path = results / _ckpt_fname
         _ckpt = {
+            "model_name":      MODEL_NAME,
             "encoder_state":   encoder.state_dict(),
             "head_bank_state": head_bank.state_dict(),
             "profiles":        profiles,
@@ -5417,10 +5437,10 @@ def main():
     logger.info("Headline: %.1f%% overall attribution accuracy "
                 "(chance = %.1f%%)",
                 overall_acc * 100, 100 / len(profile_names))
-    logger.info("Flow: MsBERT -> (mu, sigma^2) -> N(mu, Sigma) -> "
+    logger.info("Flow: %s -> (mu, sigma^2) -> N(mu, Sigma) -> "
                 "JSD (calibrated) -> chunk signal -> Isolation Forest  "
                 "[training noise sigma=%.2f]",
-                TRAIN_NOISE_SIGMA)
+                MODEL_NAME, TRAIN_NOISE_SIGMA)
     logger.info("Architecture: per-book BookHeadBank (mu+var both trained, no freeze)")
     logger.info("=" * 68)
 
