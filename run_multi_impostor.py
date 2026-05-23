@@ -2301,6 +2301,12 @@ def main():
         help="Save a CT5 checkpoint (model + profiles + IF) after Step 12, "
              "even if --ct5 is not set.",
     )
+    ap.add_argument(
+        "--ct6", action="store_true",
+        help="Run Control Test 6: score Wikipedia Hebrew at chapter and "
+             "quarter granularity. Expected: all segments σ < 0 (OOD). "
+             "Requires wikipedia_he.txt on disk (run fetch_control2.py).",
+    )
     args = ap.parse_args()
 
     # ── Dynamic config import ─────────────────────────────────────────────
@@ -4693,6 +4699,296 @@ def main():
                                 *[s if s is not None else float("nan") for s in _br_sc],
                                 _ok_br)
                 logger.info("=" * 68)
+
+    # ══════════════════════════════════════════════════════════════════
+    # STEP 14 -- Control Test 6: Wikipedia OOD Validation
+    #
+    # Score Wikipedia Hebrew at two granularities:
+    #   - Chapters: split into Torah-chapter-sized chunks (~3,000 chars each)
+    #   - Quarters: split into 4 equal parts, capped to avg Torah book size
+    #
+    # Expected: ALL segments σ < 0  (Wikipedia = strong OOD)
+    # This validates the DTW-IF detector at sub-book granularity using a
+    # text that is maximally distant from Classical Hebrew impostors.
+    # ══════════════════════════════════════════════════════════════════
+    if args.ct6:
+        logger.info("=" * 68)
+        logger.info("STEP 14 -- Control Test 6: Wikipedia OOD Validation")
+        logger.info("=" * 68)
+
+        import json as _json_ct6
+        import matplotlib.patches as _mpatches_ct6
+        from preprocessing import clean_hebrew as _clean_heb_ct6
+
+        _ct6_corpus_path = Path("corpora") / "wikipedia_he.txt"
+
+        if not _ct6_corpus_path.exists():
+            logger.error(
+                "CT6: wikipedia_he.txt not found — run fetch_control2.py first."
+            )
+        else:
+            _ct6_raw = _clean_heb_ct6(
+                _ct6_corpus_path.read_text(encoding="utf-8")
+            )
+            logger.info("CT6: wikipedia_he loaded  (%d chars)", len(_ct6_raw))
+
+            # ── Shared scorer (same logic as CT5 _score_segments) ─────────
+            def _ct6_score_segments(segments):
+                """Score text segments → DTW-IF scores via existing model."""
+                _scores = []
+                _pdict  = {p.name: p for p in profiles}
+                for _seg in segments:
+                    _mus_c, _vars_c = _embed_text_batches(
+                        _seg, tokenizer, encoder, head_bank,
+                        device, CHUNK_SIZE, mc_passes=10,
+                    )
+                    if _mus_c is None:
+                        _scores.append(float("nan"))
+                        continue
+                    _feat = np.zeros(len(pair_list))
+                    _hk   = list(_mus_c.keys())[0]
+                    for _pi, (_na, _nb) in enumerate(pair_list):
+                        _raw_a = impostor_pair_signals.get(_pi, {}).get(_na)
+                        _raw_b = impostor_pair_signals.get(_pi, {}).get(_nb)
+                        if _raw_a is None or _raw_b is None:
+                            continue
+                        _ref_a = smooth_signal(_raw_a, SMOOTHING_WINDOW)
+                        _ref_b = smooth_signal(_raw_b, SMOOTHING_WINDOW)
+                        _mu_a  = _pdict[_na].mu.to(device)
+                        _mu_b  = _pdict[_nb].mu.to(device)
+                        _va_p  = _pdict[_na].var.to(device)
+                        _vb_p  = _pdict[_nb].var.to(device)
+                        _mu_ca = _mus_c.get(_na, _mus_c[_hk]).to(device)
+                        _va_ca = _vars_c.get(_na, _vars_c[_hk]).to(device)
+                        _mu_cb = _mus_c.get(_nb, _mus_c[_hk]).to(device)
+                        _va_cb = _vars_c.get(_nb, _vars_c[_hk]).to(device)
+                        _nb2   = _mu_ca.shape[0]
+                        _jsd_a = jsd_gaussian(
+                            _mu_ca, _va_ca,
+                            _mu_a.unsqueeze(0).expand(_nb2, -1),
+                            _va_p.unsqueeze(0).expand(_nb2, -1),
+                        )
+                        _jsd_b = jsd_gaussian(
+                            _mu_cb, _va_cb,
+                            _mu_b.unsqueeze(0).expand(_nb2, -1),
+                            _vb_p.unsqueeze(0).expand(_nb2, -1),
+                        )
+                        _wins = sliding_window_chunks(
+                            (_jsd_a < _jsd_b).cpu().tolist(), BATCHES_PER_CHUNK
+                        )
+                        _rs = [float(np.mean(w)) for w in _wins]
+                        if len(_rs) < 2:
+                            _feat[_pi] = float(
+                                _jsd_a.mean() / (_jsd_b.mean() + 1e-9)
+                            )
+                            continue
+                        _sig = smooth_signal(_rs, min(SMOOTHING_WINDOW, len(_rs)))
+                        _, _da = align_with_dtw(_sig, _ref_a, window_size=None)
+                        _, _db = align_with_dtw(_sig, _ref_b, window_size=None)
+                        _feat[_pi] = min(float(_da), float(_db))
+                    _scores.append(
+                        float(iso_dtw.decision_function(_feat.reshape(1, -1))[0])
+                    )
+                return _scores
+
+            # ── Helper: plot a single-corpus bar chart ─────────────────────
+            def _ct6_plot(scores, title, xlabel, xtick_labels, out_path):
+                _vals = np.array([s if not np.isnan(s) else 0.0 for s in scores])
+                _n    = len(_vals)
+                _fig, _ax = plt.subplots(figsize=(max(10, _n * 0.38), 6))
+                _cols = ["#cc0000" if v < 0 else "#ff9900" for v in _vals]
+                _ax.bar(np.arange(_n), _vals, color=_cols,
+                        width=0.72, linewidth=0, alpha=0.9)
+                _mean = float(_vals.mean())
+                _ax.axhline(_mean, color="black", linewidth=1.5, linestyle="-",
+                            label=f"Mean σ = {_mean:.5f}", zorder=3)
+                _ax.axhline(0, color="red", linewidth=1.4, linestyle="--",
+                            label="IF boundary (σ=0)", zorder=3)
+                _ax.set_xticks(np.arange(_n))
+                _ax.set_xticklabels(xtick_labels, fontsize=7 if _n > 20 else 11)
+                _ax.set_xlim(-0.5, _n - 0.5)
+                _yr = max(_vals.max() - _vals.min(), 0.01)
+                _ax.set_ylim(min(0, _vals.min()) - _yr * 0.6,
+                             _vals.max() + _yr * 0.7)
+                _n_neg = sum(1 for v in _vals if v < 0)
+                _legend = [
+                    _mpatches_ct6.Patch(color="#cc0000",
+                                        label=f"σ<0 — anomalous ({_n_neg}/{_n})"),
+                    _mpatches_ct6.Patch(color="#ff9900",
+                                        label=f"σ>0 — in-dist ({_n-_n_neg}/{_n})"),
+                    plt.Line2D([0], [0], color="black", linewidth=1.5,
+                               label=f"Mean σ = {_mean:.5f}"),
+                    plt.Line2D([0], [0], color="red", linewidth=1.4,
+                               linestyle="--", label="IF boundary (σ=0)"),
+                ]
+                _ax.legend(handles=_legend, fontsize=9, loc="upper right")
+                _ax.set_xlabel(xlabel, fontsize=11)
+                _ax.set_ylabel("DTW-IF Score  σ(segment)", fontsize=11)
+                _ax.set_title(title, fontsize=11, fontweight="bold")
+                _ax.grid(axis="y", linestyle=":", linewidth=0.5, alpha=0.4)
+                _fig.tight_layout()
+                _fig.savefig(out_path, dpi=150, bbox_inches="tight")
+                plt.close(_fig)
+                return int(_n_neg), int(_n)
+
+            # ══════════════════════════════════════════════════════════════
+            # CT6-A — CHAPTER granularity
+            # Split Wikipedia into Torah-chapter-sized chunks
+            # ══════════════════════════════════════════════════════════════
+            logger.info("CT6-A: chapter-level scoring of Wikipedia ...")
+
+            # Compute avg Torah chapter length
+            _ct6_torah_ch_sizes = []
+            for _bk in book_names:
+                _bk_ch_path = Path("corpora") / f"{_bk}_chaptered.txt"
+                if _bk_ch_path.exists():
+                    _bk_ch_text = _bk_ch_path.read_text(encoding="utf-8")
+                    _ct6_torah_ch_sizes += [
+                        len(c.strip())
+                        for c in _bk_ch_text.split(CHAPTER_SEP) if c.strip()
+                    ]
+            _ct6_avg_ch_len = (int(np.mean(_ct6_torah_ch_sizes))
+                               if _ct6_torah_ch_sizes else 3000)
+            logger.info("CT6: avg Torah chapter length = %d chars", _ct6_avg_ch_len)
+
+            # Split Wikipedia into that-sized chunks
+            _ct6_chapters: list[str] = []
+            _ct6_pos = 0
+            while _ct6_pos < len(_ct6_raw) - _ct6_avg_ch_len // 2:
+                _ct6_end = min(_ct6_pos + _ct6_avg_ch_len, len(_ct6_raw))
+                while _ct6_end < len(_ct6_raw) and not _ct6_raw[_ct6_end].isspace():
+                    _ct6_end += 1
+                _piece = _ct6_raw[_ct6_pos:_ct6_end].strip()
+                if _piece:
+                    _ct6_chapters.append(_piece)
+                _ct6_pos = _ct6_end
+
+            # Cap to a reasonable number of chapters (max 60) to keep runtime sane
+            _ct6_chapters = _ct6_chapters[:60]
+            logger.info("CT6-A: scoring %d Wikipedia chapters (~%d chars each) ...",
+                        len(_ct6_chapters), _ct6_avg_ch_len)
+
+            _ct6_ch_scores = _ct6_score_segments(_ct6_chapters)
+            _ct6_ch_n_neg, _ct6_ch_n = int(sum(
+                1 for s in _ct6_ch_scores if not np.isnan(s) and s < 0
+            )), len(_ct6_chapters)
+
+            logger.info("CT6-A: %d/%d chapters σ<0  (expected: all)",
+                        _ct6_ch_n_neg, _ct6_ch_n)
+
+            _ct6_ch_plot = results / "ct6_wikipedia_chapters.png"
+            _ct6_plot(
+                _ct6_ch_scores,
+                title=(f"CT6-A — Wikipedia Hebrew  |  Chapter-level OOD Validation\n"
+                       f"{_ct6_ch_n_neg}/{_ct6_ch_n} segments σ<0 (anomalous)  |  "
+                       f"Expected: all σ<0"),
+                xlabel=f"Wikipedia segment index  (~{_ct6_avg_ch_len} chars each)",
+                xtick_labels=[str(i + 1) for i in range(_ct6_ch_n)],
+                out_path=_ct6_ch_plot,
+            )
+            logger.info("CT6-A: saved -> %s", _ct6_ch_plot.name)
+
+            # ══════════════════════════════════════════════════════════════
+            # CT6-B — QUARTER granularity
+            # Split Wikipedia into 4 quarters, capped to avg Torah book size
+            # ══════════════════════════════════════════════════════════════
+            logger.info("CT6-B: quarter-level scoring of Wikipedia ...")
+
+            # Cap Wikipedia to avg Torah book length for fair comparison
+            _ct6_avg_torah_book_len = int(np.mean([
+                len(_clean_heb_ct6(
+                    (Path("corpora") / f"{_bk2}.txt").read_text(encoding="utf-8")
+                ))
+                for _bk2 in book_names
+                if (Path("corpora") / f"{_bk2}.txt").exists()
+            ]))
+            _ct6_wiki_capped = _ct6_raw
+            if len(_ct6_wiki_capped) > _ct6_avg_torah_book_len:
+                _ct6_wiki_capped = _ct6_wiki_capped[:_ct6_avg_torah_book_len]
+                _ct6_wiki_capped = _ct6_wiki_capped[
+                    :_ct6_wiki_capped.rfind(" ")
+                ].strip()
+            logger.info("CT6-B: Wikipedia capped to %d chars (avg Torah book = %d)",
+                        len(_ct6_wiki_capped), _ct6_avg_torah_book_len)
+
+            # Split into 4 quarters
+            _ct6_qsize = len(_ct6_wiki_capped) // 4
+            _ct6_quarters: list[str] = []
+            _ct6_qpos = 0
+            for _ct6_qi in range(4):
+                if _ct6_qi == 3:
+                    _ct6_quarters.append(_ct6_wiki_capped[_ct6_qpos:].strip())
+                else:
+                    _ct6_qend = _ct6_qpos + _ct6_qsize
+                    while (_ct6_qend < len(_ct6_wiki_capped)
+                           and not _ct6_wiki_capped[_ct6_qend].isspace()):
+                        _ct6_qend += 1
+                    _ct6_quarters.append(
+                        _ct6_wiki_capped[_ct6_qpos:_ct6_qend].strip()
+                    )
+                    _ct6_qpos = _ct6_qend
+
+            _ct6_q_scores = _ct6_score_segments(_ct6_quarters)
+            _ct6_q_n_neg = sum(
+                1 for s in _ct6_q_scores if not np.isnan(s) and s < 0
+            )
+            for _qi, (_sc, _seg) in enumerate(zip(_ct6_q_scores, _ct6_quarters)):
+                logger.info("  Q%d: ~%d words (~%d batches)  σ=%+.5f",
+                            _qi + 1, len(_seg.split()),
+                            max(1, len(_seg.split()) // CHUNK_SIZE),
+                            _sc if not np.isnan(_sc) else float("nan"))
+            logger.info("CT6-B: %d/4 quarters σ<0  (expected: all)", _ct6_q_n_neg)
+
+            _ct6_q_plot = results / "ct6_wikipedia_quarters.png"
+            _ct6_plot(
+                _ct6_q_scores,
+                title=(f"CT6-B — Wikipedia Hebrew  |  Quarter-level OOD Validation\n"
+                       f"{_ct6_q_n_neg}/4 quarters σ<0 (anomalous)  |  "
+                       f"Expected: all σ<0"),
+                xlabel="Wikipedia quarter",
+                xtick_labels=[f"Q{i+1}" for i in range(4)],
+                out_path=_ct6_q_plot,
+            )
+            logger.info("CT6-B: saved -> %s", _ct6_q_plot.name)
+
+            # ── Save CT6 JSON ─────────────────────────────────────────────
+            _ct6_json = {
+                "description": "CT6 — Wikipedia Hebrew OOD Validation "
+                               "(chapter + quarter granularity)",
+                "corpus": "wikipedia_he",
+                "chapters": {
+                    "n_segments":      _ct6_ch_n,
+                    "avg_chars":       _ct6_avg_ch_len,
+                    "n_negative":      _ct6_ch_n_neg,
+                    "n_positive":      _ct6_ch_n - _ct6_ch_n_neg,
+                    "all_negative":    _ct6_ch_n_neg == _ct6_ch_n,
+                    "scores":          [round(s, 5) if not np.isnan(s) else None
+                                        for s in _ct6_ch_scores],
+                },
+                "quarters": {
+                    "n_segments":      4,
+                    "avg_chars":       _ct6_avg_torah_book_len // 4,
+                    "n_negative":      _ct6_q_n_neg,
+                    "n_positive":      4 - _ct6_q_n_neg,
+                    "all_negative":    _ct6_q_n_neg == 4,
+                    "scores":          [round(s, 5) if not np.isnan(s) else None
+                                        for s in _ct6_q_scores],
+                },
+            }
+            _ct6_json_path = results / "ct6_wikipedia.json"
+            _ct6_json_path.write_text(_json_ct6.dumps(_ct6_json, indent=2))
+            logger.info("CT6 JSON saved -> %s", _ct6_json_path)
+
+            # ── CT6 Summary ───────────────────────────────────────────────
+            logger.info("=" * 68)
+            logger.info("CT6 SUMMARY — Wikipedia OOD Validation")
+            logger.info("  Chapters : %d/%d σ<0  (%s)",
+                        _ct6_ch_n_neg, _ct6_ch_n,
+                        "PASS ✓" if _ct6_ch_n_neg == _ct6_ch_n else "FAIL ✗")
+            logger.info("  Quarters : %d/4 σ<0  (%s)",
+                        _ct6_q_n_neg,
+                        "PASS ✓" if _ct6_q_n_neg == 4 else "FAIL ✗")
+            logger.info("=" * 68)
 
     # ---- Summary
     logger.info("=" * 68)
