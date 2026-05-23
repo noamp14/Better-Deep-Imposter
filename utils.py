@@ -18,10 +18,10 @@ import torch
 
 # Project-wide constants
 DEFAULT_SEED: int = 42
-MODEL_NAME: str = "dicta-il/MsBERT"          # manuscript-pretrained Hebrew BERT
+MODEL_NAME: str = "dicta-il/BEREL"           # classical/ancient Hebrew BERT (Bible, Talmud, Midrash)
 CHUNK_SIZE: int = 50                         # tokens per batch (L in the Shakespeare paper)
 MC_SAMPLES: int = 30                         # MC Dropout forward passes per embedding
-HIDDEN_SIZE: int = 768                       # MsBERT hidden dim (override if model changes)
+HIDDEN_SIZE: int = 768                       # BEREL hidden dim
 HEBREW_DIACRITICS: str = r"[\u0591-\u05C7]"  # Niqqud + Teamim Unicode block
 
 # Shakespeare-paper two-unit structure (Algorithm 2, Vol­kovich-Avros 2025):

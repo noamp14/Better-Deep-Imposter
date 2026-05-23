@@ -1,7 +1,7 @@
 """Phase 2+ pipeline — train, analyse, and evaluate on all 5 impostors.
 
 Implements the flowchart algorithm from the book (Shulman & Anteby),
-post-empirical-ablation: MsBERT → (μ, Σ) heads → Gaussian N(μ, Σ) →
+post-empirical-ablation: BEREL → (μ, Σ) heads → Gaussian N(μ, Σ) →
 JSD separator → batch-level 0/1 score → k-batch chunk averaging →
 smoothing → DTW alignment → Isolation Forest. Produces plots in
 ``results/multi/``:
