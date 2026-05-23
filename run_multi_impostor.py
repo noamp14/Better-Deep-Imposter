@@ -2286,6 +2286,16 @@ def main():
         "--ct5-n-inject", type=int, default=4,
         help="Number of chapters to inject per Torah book in CT5 (default: 4).",
     )
+    ap.add_argument(
+        "--ct5-only", action="store_true",
+        help="Skip training — load checkpoint from results/multi/ct5_checkpoint.pkl "
+             "and run only CT5. Requires a prior run with --ct5 or --save-checkpoint.",
+    )
+    ap.add_argument(
+        "--save-checkpoint", action="store_true",
+        help="Save a CT5 checkpoint (model + profiles + IF) after Step 12, "
+             "even if --ct5 is not set.",
+    )
     args = ap.parse_args()
 
     # ── Dynamic config import ─────────────────────────────────────────────
@@ -2322,6 +2332,44 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("Using device: %s", device)
+
+    # ── CT5-only fast path: load checkpoint, skip all training ────────────
+    if args.ct5_only:
+        import pickle as _pickle
+        _ckpt_path = results / "ct5_checkpoint.pkl"
+        if not _ckpt_path.exists():
+            logger.error(
+                "--ct5-only: checkpoint not found at %s\n"
+                "Run the full pipeline once with --ct5 or --save-checkpoint first.",
+                _ckpt_path,
+            )
+            return
+        logger.info("--ct5-only: loading checkpoint from %s ...", _ckpt_path)
+        with open(_ckpt_path, "rb") as _f:
+            _ckpt = _pickle.load(_f)
+
+        # Rebuild encoder + head_bank from saved weights
+        tokenizer   = AutoTokenizer.from_pretrained(MODEL_NAME)
+        encoder     = MsBERTEncoder().to(device)
+        _present    = list(_ckpt["head_bank_state"].keys())
+        # Extract unique book prefixes from state-dict keys
+        _hb_books   = sorted({k.split(".")[1] for k in _present
+                               if k.startswith("mean_heads.")})
+        head_bank   = BookHeadBank(_hb_books, hidden=encoder.hidden_size).to(device)
+        encoder.load_state_dict(_ckpt["encoder_state"])
+        head_bank.load_state_dict(_ckpt["head_bank_state"])
+        encoder.eval()
+        head_bank.eval()
+
+        profiles             = _ckpt["profiles"]
+        pair_list            = _ckpt["pair_list"]
+        profile_names        = _ckpt["profile_names"]
+        book_names           = _ckpt["book_names"]
+        impostor_pair_signals = _ckpt["impostor_pair_signals"]
+        iso_dtw              = _ckpt["iso_dtw"]
+        logger.info("Checkpoint loaded — skipping to CT5.")
+        # Jump straight to CT5 (args.ct5 flag is implicitly True in this path)
+        args.ct5 = True
 
     # ---- Step 1: tokenize + chunk every impostor
     logger.info("=" * 68)
@@ -3895,6 +3943,27 @@ def main():
     )
 
     # ══════════════════════════════════════════════════════════════════
+    # CHECKPOINT SAVE  (before CT5, so --ct5-only can reload state)
+    # ══════════════════════════════════════════════════════════════════
+    if args.ct5 or args.save_checkpoint:
+        import pickle as _pickle
+        _ckpt_path = results / "ct5_checkpoint.pkl"
+        _ckpt = {
+            "encoder_state":   encoder.state_dict(),
+            "head_bank_state": head_bank.state_dict(),
+            "profiles":        profiles,
+            "pair_list":       pair_list,
+            "profile_names":   profile_names,
+            "book_names":      book_names,
+            "impostor_pair_signals": impostor_pair_signals,
+            "iso_dtw":         iso_dtw,
+        }
+        with open(_ckpt_path, "wb") as _f:
+            _pickle.dump(_ckpt, _f)
+        logger.info("CT5 checkpoint saved -> %s  (%.1f MB)",
+                    _ckpt_path, _ckpt_path.stat().st_size / 1e6)
+
+    # ══════════════════════════════════════════════════════════════════
     # STEP 13 -- Control Test 5: Hidden Author Detection
     #
     # Inject N chapters of a Modern Hebrew novel (Brenner/Bialik) into
@@ -4052,8 +4121,8 @@ def main():
                         if len(_raw_sig) < 2:
                             continue
                         _sig = smooth_signal(_raw_sig, SMOOTHING_WINDOW)
-                        _dtw_a = align_with_dtw(_sig, _ref_a)
-                        _dtw_b = align_with_dtw(_sig, _ref_b)
+                        _dtw_a = float(align_with_dtw(_sig, _ref_a))
+                        _dtw_b = float(align_with_dtw(_sig, _ref_b))
                         _dtw_feat[_pidx] = min(_dtw_a, _dtw_b)
 
                     _score = float(iso_dtw.decision_function(_dtw_feat.reshape(1, -1))[0])
