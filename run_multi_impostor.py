@@ -2310,7 +2310,8 @@ def main():
     )
     ap.add_argument(
         "--ct7", action="store_true",
-        help="Run Control Test 7: full pipeline retrain with DictaBERT-ancient backbone, "
+        help="Run Control Test 7: full pipeline retrain with BEREL backbone "
+             "(dicta-il/BEREL — trained on classical/ancient Hebrew), "
              "then score 6 targets (5 Torah books + Brenner capped) at chapter and "
              "quarter granularity. Results saved to results/ct7/.",
     )
@@ -2336,7 +2337,7 @@ def main():
     # ── CT7: override backbone to DictaBERT-ancient ───────────────────────
     global MODEL_NAME
     if args.ct7 or args.ct7_only:
-        MODEL_NAME = "dicta-il/dictabert-ancient"
+        MODEL_NAME = "dicta-il/BEREL"
         logger.info("CT7: backbone overridden → %s", MODEL_NAME)
 
     # Override OOD_MAD_MULTIPLIER if --ood-multiplier flag is set
