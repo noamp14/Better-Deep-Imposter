@@ -5790,20 +5790,9 @@ def main():
             _wb_fig_a, _wb_ax_a = plt.subplots(figsize=(14, 5))
             _wb_all_names  = list(profile_names) + _wb_target_names
             _wb_all_scores = list(imp_dtw_if_scores) + list(_wb_target_scores)
-            _wb_colors = []
-            for _wn, _wl, _we in zip(
-                _wb_target_names, _wb_target_labels, _wb_target_expected
-            ):
-                pass   # computed below per-bar
-            for _wn in profile_names:
-                _wb_colors.append("#1f77b4")                       # blue = impostor
-            for _wn, _wl, _we in zip(
-                _wb_target_names, _wb_target_labels, _wb_target_expected
-            ):
-                if _we == "torah":
-                    _wb_colors.append("#2ca02c" if _wl == 1 else "#d62728")
-                else:
-                    _wb_colors.append("#2ca02c" if _wl == 1 else "#d62728")
+            _wb_colors = ["#1f77b4"] * len(profile_names)   # blue = impostor
+            for _wl in _wb_target_labels:
+                _wb_colors.append("#2ca02c" if _wl == 1 else "#d62728")
 
             _wb_xpos = np.arange(len(_wb_all_names))
             _wb_ax_a.bar(_wb_xpos, _wb_all_scores, color=_wb_colors,
@@ -5823,9 +5812,10 @@ def main():
             )
             _wb_sep = len(profile_names) - 0.5
             _wb_ax_a.axvline(_wb_sep, color="grey", linewidth=1, linestyle=":")
-            _wb_ax_a.text(_wb_sep - 0.3, _wb_ax_a.get_ylim()[1] * 0.95,
+            _wb_ymax = max(_wb_all_scores) if _wb_all_scores else 0.1
+            _wb_ax_a.text(_wb_sep - 0.3, _wb_ymax * 0.95,
                           "Impostors →", ha="right", fontsize=8, color="grey")
-            _wb_ax_a.text(_wb_sep + 0.3, _wb_ax_a.get_ylim()[1] * 0.95,
+            _wb_ax_a.text(_wb_sep + 0.3, _wb_ymax * 0.95,
                           "← Targets", ha="left", fontsize=8, color="grey")
             _wb_ax_a.legend(fontsize=9)
             _wb_fig_a.tight_layout()
@@ -5867,14 +5857,15 @@ def main():
                 fontsize=11, fontweight="bold",
             )
             # Separator line
-            _wb14_sep = len(profile_names) - 0.5
+            _wb14_sep  = len(profile_names) - 0.5
+            _wb14_xmin = min(_wb14_scores) - 0.01 if _wb14_scores else -0.1
             _wb_ax14_bar.axhline(_wb14_sep, color="grey", linewidth=1.2, linestyle=":")
             _wb_ax14_bar.text(
-                _wb_ax14_bar.get_xlim()[0], _wb14_sep + 0.15,
+                _wb14_xmin, _wb14_sep + 0.15,
                 "Targets ↑", fontsize=8, color="grey", va="bottom",
             )
             _wb_ax14_bar.text(
-                _wb_ax14_bar.get_xlim()[0], _wb14_sep - 0.15,
+                _wb14_xmin, _wb14_sep - 0.15,
                 "Impostors ↓", fontsize=8, color="grey", va="top",
             )
             # Score labels
