@@ -1,0 +1,63 @@
+{
+  "description": "CT5-B \u2014 4 pure Torah quarters, no injection",
+  "mode": "quarters_baseline",
+  "results": {
+    "genesis": {
+      "scores": [
+        0.07236,
+        0.06936,
+        0.06805,
+        0.07147
+      ],
+      "all_positive": true
+    },
+    "exodus": {
+      "scores": [
+        0.06833,
+        0.06815,
+        0.07357,
+        0.06429
+      ],
+      "all_positive": true
+    },
+    "leviticus": {
+      "scores": [
+        0.06348,
+        0.06973,
+        0.06398,
+        0.06658
+      ],
+      "all_positive": true
+    },
+    "numbers": {
+      "scores": [
+        0.06783,
+        0.07147,
+        0.06883,
+        0.0657
+      ],
+      "all_positive": true
+    },
+    "deuteronomy": {
+      "scores": [
+        0.06739,
+        0.06886,
+        0.0714,
+        0.06805
+      ],
+      "all_positive": true
+    },
+    "brenner": {
+      "scores": [
+        0.06252,
+        0.06207,
+        0.06805,
+        0.06178
+      ],
+      "all_negative": false,
+      "n_negative": 0,
+      "expected": "all negative (\u03c3<0)",
+      "mean_score": 0.0636
+    }
+  }
+}
