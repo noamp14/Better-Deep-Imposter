@@ -5710,17 +5710,18 @@ def main():
                 pos = end
             return segs
 
-        # ── Build target list: 5 Torah books only ────────────────────
-        # NOTE: Wikipedia / Brenner are intentionally excluded from BEREL
-        # granularity runs.  BEREL is trained exclusively on classical/ancient
-        # Hebrew (Bible, Talmud, Midrash).  Both ancient-Hebrew impostors and
-        # modern-Hebrew controls (Wikipedia, Brenner) project into overlapping
-        # latent regions under BEREL — the DTW-IF boundary cannot separate them.
-        # MsBERT (trained on modern Hebrew) does achieve clean OOD separation,
-        # but is not used here.  Keeping only Torah targets keeps the results
-        # honest: the granularity runs answer "which Torah book is most similar
-        # to each impostor?" not "is Wikipedia OOD?".
-        _gran_targets = {}   # name → {"raw": str, "label": str, "expected": "torah"}
+        # ── Build target list: 5 Torah books + Isaiah (OOD) ─────────
+        # Torah books: scored normally — expected σ > 0 (in-distribution with
+        #   the Biblical-Hebrew impostor bank that they stylistically resemble).
+        # Isaiah: OOD control — expected σ < 0.  Isaiah is a prophetic book
+        #   (oracular poetry) that was removed from the impostor bank precisely
+        #   so it can serve as a stylistically distinct OOD reference here.
+        #   Having it in both impostor training AND OOD target would bias the
+        #   DTW-IF boundary toward it and make the OOD test circular.
+        #   Research question: "Does the pipeline correctly flag prophetic
+        #   literature (Isaiah) as stylistically different from the
+        #   legal/narrative/wisdom impostor bank?"
+        _gran_targets = {}   # name → {"raw": str, "label": str, "expected": str}
 
         for _gbk in _gran_torah_books:
             _gp = Path("corpora") / f"{_gbk}.txt"
@@ -5731,6 +5732,23 @@ def main():
                     "expected": "torah",
                     "chaptered_path": Path("corpora") / f"{_gbk}_chaptered.txt",
                 }
+
+        # Isaiah — OOD target (prophetic poetry vs. legal/narrative impostor bank)
+        _isaiah_path = Path("corpora") / "isaiah.txt"
+        if _isaiah_path.exists():
+            _gran_targets["isaiah"] = {
+                "raw":      _load_and_cap(_isaiah_path, _gran_avg_len),  # cap to avg Torah len
+                "label":    "Isaiah",
+                "expected": "ood",
+                "chaptered_path": None,   # use _split_into_chapters fallback
+            }
+            logger.info("Isaiah loaded as OOD target (capped to %d chars)", _gran_avg_len)
+        else:
+            logger.warning(
+                "Granularity run: corpora/isaiah.txt not found — Isaiah OOD target skipped.\n"
+                "  Isaiah was previously an impostor; its corpus file should already be on disk.\n"
+                "  Re-run: python fetch_corpora.py"
+            )
 
         # ── Score each target at the chosen granularity ───────────────
         _gran_results = {}

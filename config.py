@@ -79,10 +79,9 @@ TARGET_BOOKS: List[CorpusSpec] = [
 # =============================================================
 IMPOSTOR_BOOKS: List[CorpusSpec] = [
     # --- Major Prophets (8th–6th century BCE) ---
-    CorpusSpec("isaiah",           ["Isaiah"],
-               role="impostor", era="8th–6th c. BCE", genre="prophetic",
-               notes="66 chapters; Deutero-Isaiah (40-66) stylistically distinct "
-                     "from Proto-Isaiah (1-39); large corpus ~250 chunks"),
+    # NOTE: Isaiah removed from impostors — it is used as an OOD target in
+    # granularity runs (--granularity flag). Having it in both impostor training
+    # and OOD target would bias the DTW-IF boundary toward it.
     CorpusSpec("jeremiah",         ["Jeremiah"],
                role="impostor", era="7th–6th c. BCE", genre="prophetic",
                notes="52 chapters; prose+poetry mix; strong Deuteronomistic "
@@ -109,7 +108,7 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
                notes="42 chapters; archaic vocabulary; non-standard syntax; "
                      "most linguistically distinct of any HB book"),
 
-    # --- Historical Narrative (Deuteronomistic History) ---
+    # --- Historical Narrative (Deuteronomistic History + Chronicler) ---
     CorpusSpec("samuel",           ["I Samuel", "II Samuel"],
                role="impostor", era="10th–8th c. BCE (composed)", genre="historical narrative",
                notes="I Samuel (31 ch) + II Samuel (24 ch) concatenated = 55 chapters; "
@@ -119,6 +118,12 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
                role="impostor", era="10th–6th c. BCE (composed)", genre="historical narrative",
                notes="I Kings (22 ch) + II Kings (25 ch) = 47 chapters; "
                      "Deuteronomistic editorial frame; annalistic prose"),
+    CorpusSpec("chronicles",       ["I Chronicles", "II Chronicles"],
+               role="impostor", era="4th c. BCE (composed)", genre="historical narrative",
+               notes="I Chronicles (29 ch) + II Chronicles (36 ch) = 65 chapters; "
+                     "Chronicler's distinctive late Biblical Hebrew; reworks Samuel/Kings "
+                     "with Priestly-Levitical perspective; fills Isaiah's slot; "
+                     "sefaria_refs lists both books — fetcher concatenates them"),
 
     # --- Late Biblical Hebrew bridge (2nd c. BCE) ---
     CorpusSpec("ben_sira",         ["Ben Sira"],
