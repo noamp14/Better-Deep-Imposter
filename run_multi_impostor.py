@@ -2545,7 +2545,7 @@ def main():
         tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
         _ckpt_gc_books = _ckpt_gc["book_names"]
         encoder   = HebrewBERTEncoder(MODEL_NAME).to(device)
-        head_bank = BookHeadBank(encoder.hidden_size, _ckpt_gc_books).to(device)
+        head_bank = BookHeadBank(_ckpt_gc_books, hidden=encoder.hidden_size).to(device)
         encoder.load_state_dict(_ckpt_gc["encoder_state"])
         head_bank.load_state_dict(_ckpt_gc["head_bank_state"])
         encoder.eval()
