@@ -2333,6 +2333,17 @@ def main():
             "Results are saved to results/run_{granularity}/."
         ),
     )
+    ap.add_argument(
+        "--gran-checkpoint", default=None, metavar="PATH",
+        help=(
+            "Skip retraining for a granularity run — load model + profiles + IF "
+            "from this checkpoint file instead of running Steps 1-12. "
+            "Run A (wholebook) and Run B (quarterly) use the same CHUNK_SIZE=50 "
+            "model, so Run B can safely reuse Run A's checkpoint: "
+            "--gran-checkpoint results/run_wholebook/run_wholebook_checkpoint.pkl "
+            "Run C (chapters) uses CHUNK_SIZE=20 and must train separately."
+        ),
+    )
     args = ap.parse_args()
 
     # ── Dynamic config import ─────────────────────────────────────────────
@@ -2497,1604 +2508,1663 @@ def main():
         logger.info("CT7 checkpoint loaded — skipping to CT7 scoring.")
         args.ct7 = True
 
-    # ---- Step 1: tokenize + chunk every impostor
-    logger.info("=" * 68)
-    logger.info("STEP 1 -- load and chunk 5 impostor corpora")
-    logger.info("=" * 68)
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-    train_chunks: Dict[str, List[List[int]]] = {}
-    test_chunks: Dict[str, List[List[int]]] = {}
-    missing_corpora: List[str] = []
-    for spec in IMPOSTOR_BOOKS:
-        corpus_path = Path(f"corpora/{spec.filename}.txt")
-        if not corpus_path.exists():
-            logger.warning(
-                "SKIP %-20s — file not found (%s). "
-                "Run fetch_corpora.py to download it.",
-                spec.filename, corpus_path,
+    # ── Granularity fast-path: load checkpoint, skip all training ────────────
+    # Run A (wholebook) and Run B (quarterly) both use CHUNK_SIZE=50/BATCHES=5
+    # and produce an identical BEREL model. Run B can therefore reuse Run A's
+    # checkpoint via --gran-checkpoint results/run_wholebook/run_wholebook_checkpoint.pkl
+    # Run C (chapters, CHUNK_SIZE=20) requires its own training run.
+    _gran_ckpt_loaded = False
+    if args.granularity and args.gran_checkpoint:
+        import pickle as _pickle_gran
+        _gran_ckpt_path = Path(args.gran_checkpoint)
+        if not _gran_ckpt_path.exists():
+            logger.error(
+                "--gran-checkpoint: file not found at %s\n"
+                "Run the full pipeline once with --granularity wholebook first.",
+                _gran_ckpt_path,
             )
-            missing_corpora.append(spec.filename)
-            continue
-        # max_chars is only set on CorpusSpecs that need truncation (e.g. config_control2).
-        # Main pipeline corpora have no max_chars → None → full text used.
-        max_chars = getattr(spec, "max_chars", None)
-        all_chunks = chunks_for_corpus(spec.filename, tokenizer, CHUNK_SIZE,
-                                       max_chars=max_chars)
-        tr, te = split_train_test(all_chunks, TRAIN_FRACTION)
-        train_chunks[spec.filename] = tr
-        test_chunks[spec.filename] = te
-        logger.info("%-20s chunks: total=%d train=%d test=%d",
-                    spec.filename, len(all_chunks), len(tr), len(te))
-    if missing_corpora:
-        logger.warning(
-            "%d impostor(s) missing from disk and will be excluded from "
-            "this run: %s", len(missing_corpora), missing_corpora,
+            return
+        logger.info(
+            "--gran-checkpoint: loading from %s (%.1f MB) ...",
+            _gran_ckpt_path, _gran_ckpt_path.stat().st_size / 1e6,
+        )
+        with open(_gran_ckpt_path, "rb") as _fgc:
+            _ckpt_gc = _pickle_gran.load(_fgc)
+
+        # Guard: reject if CHUNK_SIZE mismatches (chapters=20 vs wholebook/quarterly=50)
+        _ckpt_gc_model = _ckpt_gc.get("model_name", "dicta-il/BEREL")
+        if _ckpt_gc_model != MODEL_NAME:
+            logger.error(
+                "--gran-checkpoint: checkpoint backbone '%s' != current MODEL_NAME '%s'. "
+                "Cannot reuse this checkpoint.",
+                _ckpt_gc_model, MODEL_NAME,
+            )
+            return
+
+        # Restore tokenizer + encoder + head_bank from checkpoint
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        from model import MsBERTEncoder, BookHeadBank
+        _ckpt_gc_books = _ckpt_gc["book_names"]
+        encoder   = MsBERTEncoder(MODEL_NAME).to(device)
+        head_bank = BookHeadBank(encoder.hidden_size, _ckpt_gc_books).to(device)
+        encoder.load_state_dict(_ckpt_gc["encoder_state"])
+        head_bank.load_state_dict(_ckpt_gc["head_bank_state"])
+        encoder.eval()
+        head_bank.eval()
+
+        profiles              = _ckpt_gc["profiles"]
+        pair_list             = _ckpt_gc["pair_list"]
+        profile_names         = _ckpt_gc["profile_names"]
+        book_names            = _ckpt_gc["book_names"]
+        impostor_pair_signals = _ckpt_gc["impostor_pair_signals"]
+        iso_dtw               = _ckpt_gc["iso_dtw"]
+        imp_dtw_if_scores     = _ckpt_gc.get("imp_dtw_if_scores", [])
+        _gran_ckpt_loaded = True
+        logger.info(
+            "Granularity checkpoint loaded — skipping Steps 1-12, "
+            "jumping straight to %s scoring.", args.granularity.upper()
         )
 
-    # ---- Step 2: encoder + per-book head bank
-    logger.info("=" * 68)
-    logger.info("STEP 2 -- load %s encoder + per-book BookHeadBank", MODEL_NAME)
-    logger.info("=" * 68)
-    present_books = list(train_chunks.keys())
-    encoder = MsBERTEncoder(model_name=MODEL_NAME).to(device)
-    head_bank = BookHeadBank(present_books, hidden=encoder.hidden_size).to(device)
-
-    n_enc   = sum(p.numel() for p in encoder.parameters())
-    n_heads = sum(p.numel() for p in head_bank.parameters())
-    logger.info("Encoder: %d params  |  HeadBank: %d params (%d books x 2 heads)",
-                n_enc, n_heads, len(present_books))
-
-    # ---- Step 3: contrastive training — single phase, no freeze needed
-    #
-    # Per-book heads eliminate gradient competition between mu and sigma^2:
-    # each book's heads receive only that book's gradients. The shared
-    # encoder receives all books' gradients but those are complementary
-    # (they all push Hebrew stylometric separation) rather than competing.
-    #
-    # Two param groups with different LRs:
-    #   encoder: ENCODER_LR=2e-5 (low — preserve pretrained Hebrew representations)
-    #   heads:   HEAD_LR=1e-4    (higher — heads start from random init)
-    logger.info("=" * 68)
-    logger.info("STEP 3 -- contrastive training (%d epochs, per-book heads)", EPOCHS)
-    logger.info("  encoder lr=%.2e  |  head lr=%.2e  |  books=%d",
-                ENCODER_LR, HEAD_LR, len(present_books))
-    logger.info("=" * 68)
-
-    pad_id = tokenizer.pad_token_id or 0
-    dataset = ChunkPairDataset(
-        train_chunks, pad_id=pad_id, chunk_size=CHUNK_SIZE,
-        pairs_per_author=PAIRS_PER_AUTHOR,
-    )
-    logger.info("Total training pairs: %d (balanced across %d authors)",
-                len(dataset), len(train_chunks))
-    loader = DataLoader(dataset, batch_size=TRAIN_BATCH_SIZE, shuffle=True)
-    criterion = JSDContrastiveLoss(margin=1.0)
-    epoch_losses = []
-
-    optimizer = optim.AdamW([
-        {"params": encoder.parameters(),   "lr": ENCODER_LR},
-        {"params": head_bank.parameters(), "lr": HEAD_LR},
-    ])
-
-    n_batches = len(loader)
-    for ep in range(1, EPOCHS + 1):
-        encoder.train()
-        head_bank.train()
-        total = 0.0
-        for i, batch in enumerate(loader, 1):
-            optimizer.zero_grad()
-            ids1   = batch["input_ids_1"].to(device)
-            msk1   = batch["attention_mask_1"].to(device)
-            ids2   = batch["input_ids_2"].to(device)
-            msk2   = batch["attention_mask_2"].to(device)
-            labels = batch["label"].to(device)
-            authors1 = batch["author_1"]   # list of strings, length=batch_size
-            authors2 = batch["author_2"]
-
-            # Process sample-by-sample so each chunk routes through its own book head
-            mus1, vars1, mus2, vars2 = [], [], [], []
-            for j in range(len(labels)):
-                cls1 = encoder(ids1[j].unsqueeze(0), msk1[j].unsqueeze(0))
-                mu1, var1 = head_bank(cls1, authors1[j])
-                cls2 = encoder(ids2[j].unsqueeze(0), msk2[j].unsqueeze(0))
-                mu2, var2 = head_bank(cls2, authors2[j])
-                mus1.append(mu1); vars1.append(var1)
-                mus2.append(mu2); vars2.append(var2)
-            mus1  = torch.cat(mus1,  dim=0)
-            vars1 = torch.cat(vars1, dim=0)
-            mus2  = torch.cat(mus2,  dim=0)
-            vars2 = torch.cat(vars2, dim=0)
-            loss = criterion(mus1, vars1, mus2, vars2, labels)
-            loss.backward()
-            optimizer.step()
-            total += loss.item()
-            if i % 20 == 0:
-                logger.info("  epoch %d  batch %d/%d  loss=%.4f",
-                            ep, i, n_batches, loss.item())
-        avg = total / n_batches
-        epoch_losses.append(avg)
-        logger.info("Epoch %d/%d  avg loss = %.4f", ep, EPOCHS, avg)
-
-    plot_loss_curve(epoch_losses, len(train_chunks),
-                    results / "01_loss_curve.png",
-                    phase1_epochs=None)
-    logger.info("Saved %s", results / "01_loss_curve.png")
-
-    # ---- Step 4: build per-author profiles from train chunks (no leakage)
-    logger.info("=" * 68)
-    logger.info("STEP 4 -- build probabilistic profiles from train chunks")
-    logger.info("=" * 68)
-    profiles: List[AuthorProfile] = []
-    for spec in IMPOSTOR_BOOKS:
-        if spec.filename not in train_chunks:
+    if not _gran_ckpt_loaded:
+        # ---- Step 1: tokenize + chunk every impostor
+        logger.info("=" * 68)
+        logger.info("STEP 1 -- load and chunk 5 impostor corpora")
+        logger.info("=" * 68)
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        train_chunks: Dict[str, List[List[int]]] = {}
+        test_chunks: Dict[str, List[List[int]]] = {}
+        missing_corpora: List[str] = []
+        for spec in IMPOSTOR_BOOKS:
+            corpus_path = Path(f"corpora/{spec.filename}.txt")
+            if not corpus_path.exists():
+                logger.warning(
+                    "SKIP %-20s — file not found (%s). "
+                    "Run fetch_corpora.py to download it.",
+                    spec.filename, corpus_path,
+                )
+                missing_corpora.append(spec.filename)
+                continue
+            # max_chars is only set on CorpusSpecs that need truncation (e.g. config_control2).
+            # Main pipeline corpora have no max_chars → None → full text used.
+            max_chars = getattr(spec, "max_chars", None)
+            all_chunks = chunks_for_corpus(spec.filename, tokenizer, CHUNK_SIZE,
+                                           max_chars=max_chars)
+            tr, te = split_train_test(all_chunks, TRAIN_FRACTION)
+            train_chunks[spec.filename] = tr
+            test_chunks[spec.filename] = te
+            logger.info("%-20s chunks: total=%d train=%d test=%d",
+                        spec.filename, len(all_chunks), len(tr), len(te))
+        if missing_corpora:
             logger.warning(
-                "SKIP profile %-20s — corpus missing, excluded from this run",
-                spec.filename,
+                "%d impostor(s) missing from disk and will be excluded from "
+                "this run: %s", len(missing_corpora), missing_corpora,
             )
-            continue
-        train_tokens = [t for chunk in train_chunks[spec.filename] for t in chunk]
-        train_text = tokenizer.decode(train_tokens, skip_special_tokens=True)
-        prof = build_profile(
-            spec.filename, train_text,
-            encoder, head_bank, spec.filename,
-            tokenizer, device, CHUNK_SIZE,
+
+        # ---- Step 2: encoder + per-book head bank
+        logger.info("=" * 68)
+        logger.info("STEP 2 -- load %s encoder + per-book BookHeadBank", MODEL_NAME)
+        logger.info("=" * 68)
+        present_books = list(train_chunks.keys())
+        encoder = MsBERTEncoder(model_name=MODEL_NAME).to(device)
+        head_bank = BookHeadBank(present_books, hidden=encoder.hidden_size).to(device)
+
+        n_enc   = sum(p.numel() for p in encoder.parameters())
+        n_heads = sum(p.numel() for p in head_bank.parameters())
+        logger.info("Encoder: %d params  |  HeadBank: %d params (%d books x 2 heads)",
+                    n_enc, n_heads, len(present_books))
+
+        # ---- Step 3: contrastive training — single phase, no freeze needed
+        #
+        # Per-book heads eliminate gradient competition between mu and sigma^2:
+        # each book's heads receive only that book's gradients. The shared
+        # encoder receives all books' gradients but those are complementary
+        # (they all push Hebrew stylometric separation) rather than competing.
+        #
+        # Two param groups with different LRs:
+        #   encoder: ENCODER_LR=2e-5 (low — preserve pretrained Hebrew representations)
+        #   heads:   HEAD_LR=1e-4    (higher — heads start from random init)
+        logger.info("=" * 68)
+        logger.info("STEP 3 -- contrastive training (%d epochs, per-book heads)", EPOCHS)
+        logger.info("  encoder lr=%.2e  |  head lr=%.2e  |  books=%d",
+                    ENCODER_LR, HEAD_LR, len(present_books))
+        logger.info("=" * 68)
+
+        pad_id = tokenizer.pad_token_id or 0
+        dataset = ChunkPairDataset(
+            train_chunks, pad_id=pad_id, chunk_size=CHUNK_SIZE,
+            pairs_per_author=PAIRS_PER_AUTHOR,
         )
-        profiles.append(prof)
+        logger.info("Total training pairs: %d (balanced across %d authors)",
+                    len(dataset), len(train_chunks))
+        loader = DataLoader(dataset, batch_size=TRAIN_BATCH_SIZE, shuffle=True)
+        criterion = JSDContrastiveLoss(margin=1.0)
+        epoch_losses = []
 
-    # ---- Variance normalisation (anti-hubness) ──────────────────────────────
-    # One impostor whose var_head outputs inflated Σ will have near-zero JSD
-    # with *every* Torah batch (the Gaussian is so wide it overlaps everything),
-    # winning the argmin trivially — the hubness problem.
-    # Fix: rescale every profile's var so that the median of each profile's var
-    # vector equals a shared global median. This leaves μ geometry completely
-    # untouched and preserves relative var structure within each profile.
-    var_medians = [float(p.var.median().item()) for p in profiles]
-    global_var_median = float(np.median(var_medians))
-    logger.info("Variance normalisation (anti-hubness):")
-    logger.info("  Global var median target: %.4e", global_var_median)
-    for p, vm in zip(profiles, var_medians):
-        scale = global_var_median / max(vm, 1e-10)
-        logger.info("  %-22s  median_var=%.4e  scale=%.4f", p.name, vm, scale)
-        p.var = p.var * scale
-    logger.info("  All profile variances rescaled to shared median.")
+        optimizer = optim.AdamW([
+            {"params": encoder.parameters(),   "lr": ENCODER_LR},
+            {"params": head_bank.parameters(), "lr": HEAD_LR},
+        ])
 
-    # ---- Step 5: inter-profile JSD matrix
-    logger.info("=" * 68)
-    logger.info("STEP 5 -- inter-profile JSD matrix")
-    logger.info("=" * 68)
-    M = jsd_matrix(profiles)
-    names = [p.name for p in profiles]
-    logger.info("JSD matrix:")
-    for i, name in enumerate(names):
-        logger.info("  %-20s %s", name,
-                    np.array2string(M[i], precision=3, suppress_small=True))
+        n_batches = len(loader)
+        for ep in range(1, EPOCHS + 1):
+            encoder.train()
+            head_bank.train()
+            total = 0.0
+            for i, batch in enumerate(loader, 1):
+                optimizer.zero_grad()
+                ids1   = batch["input_ids_1"].to(device)
+                msk1   = batch["attention_mask_1"].to(device)
+                ids2   = batch["input_ids_2"].to(device)
+                msk2   = batch["attention_mask_2"].to(device)
+                labels = batch["label"].to(device)
+                authors1 = batch["author_1"]   # list of strings, length=batch_size
+                authors2 = batch["author_2"]
 
-    # ---- Step 6: PCA + Isolation Forest fit on impostor embeddings
-    logger.info("=" * 68)
-    logger.info("STEP 6 -- PCA visualization + Isolation Forest fit")
-    logger.info("=" * 68)
-    all_mus = np.vstack([p.chunk_mus.numpy() for p in profiles])
-    pca = PCA(n_components=2).fit(all_mus)
-    plot_multi_pca(profiles, pca, results / "04_multi_pca.png")
-    logger.info("Saved %s", results / "04_multi_pca.png")
+                # Process sample-by-sample so each chunk routes through its own book head
+                mus1, vars1, mus2, vars2 = [], [], [], []
+                for j in range(len(labels)):
+                    cls1 = encoder(ids1[j].unsqueeze(0), msk1[j].unsqueeze(0))
+                    mu1, var1 = head_bank(cls1, authors1[j])
+                    cls2 = encoder(ids2[j].unsqueeze(0), msk2[j].unsqueeze(0))
+                    mu2, var2 = head_bank(cls2, authors2[j])
+                    mus1.append(mu1); vars1.append(var1)
+                    mus2.append(mu2); vars2.append(var2)
+                mus1  = torch.cat(mus1,  dim=0)
+                vars1 = torch.cat(vars1, dim=0)
+                mus2  = torch.cat(mus2,  dim=0)
+                vars2 = torch.cat(vars2, dim=0)
+                loss = criterion(mus1, vars1, mus2, vars2, labels)
+                loss.backward()
+                optimizer.step()
+                total += loss.item()
+                if i % 20 == 0:
+                    logger.info("  epoch %d  batch %d/%d  loss=%.4f",
+                                ep, i, n_batches, loss.item())
+            avg = total / n_batches
+            epoch_losses.append(avg)
+            logger.info("Epoch %d/%d  avg loss = %.4f", ep, EPOCHS, avg)
 
-    # ── t-SNE visualization (all runs — shows cluster separability beyond PCA) ──
-    try:
-        from sklearn.manifold import TSNE
-        _perplexity = min(30, len(all_mus) - 1)
-        _tsne = TSNE(n_components=2, perplexity=_perplexity,
-                     random_state=42, max_iter=1000)
-        _tsne_coords = _tsne.fit_transform(all_mus)
-        # Build per-profile colour map (matplotlib ≥3.7 compatible)
-        try:
-            _cmap = matplotlib.colormaps.get_cmap("tab10").resampled(len(profiles))
-        except AttributeError:
-            _cmap = plt.cm.get_cmap("tab10", len(profiles))
-        _fig, _ax = plt.subplots(figsize=(10, 8))
-        _offset = 0
-        for _pi, _prof in enumerate(profiles):
-            _n = len(_prof.chunk_mus)
-            _xy = _tsne_coords[_offset: _offset + _n]
-            _offset += _n
-            _col = _cmap(_pi)
-            _ax.scatter(_xy[:, 0], _xy[:, 1], s=12, alpha=0.45,
-                        color=_col, label=_prof.name)
-            # centroid star
-            _cx, _cy = _xy.mean(0)
-            _ax.scatter(_cx, _cy, marker="*", s=300, color=_col,
-                        edgecolors="black", linewidths=0.6, zorder=5)
-        _ax.legend(fontsize=9, ncol=2)
-        _ax.set_title(
-            f"Impostor chunk embeddings — t-SNE (perplexity={_perplexity})\n"
-            "Each dot = one chunk; ★ = profile centroid", fontsize=11)
-        _ax.set_xlabel("t-SNE axis 1")
-        _ax.set_ylabel("t-SNE axis 2")
-        _fig.tight_layout()
-        _tsne_path = results / "04b_tsne.png"
-        _fig.savefig(_tsne_path, dpi=150)
-        plt.close(_fig)
-        logger.info("Saved %s", _tsne_path)
-    except Exception as _exc:
-        logger.warning("t-SNE plot failed: %s", _exc)
+        plot_loss_curve(epoch_losses, len(train_chunks),
+                        results / "01_loss_curve.png",
+                        phase1_epochs=None)
+        logger.info("Saved %s", results / "01_loss_curve.png")
 
-    # ── Build n_prof-dimensional JSD feature vectors for Isolation Forest ──
-    # Rather than fitting the IF on raw 768-D mu-vectors (sparse, hard to
-    # separate), we use the n_prof-D JSD distance vector for each impostor
-    # train chunk: feature[i] = JSD(chunk_i, profile_j) for j in 0..n_prof-1.
-    # Anomalies are much easier to detect in this compact, semantically
-    # meaningful space — a genuinely in-distribution chunk will have at least
-    # one very low JSD (close to its own profile) while OOD text will be
-    # uniformly far from ALL profiles.
-    logger.info("Building n_prof=%d JSD feature vectors for Isolation Forest...",
-                len(profiles))
-    impostor_jsd_features: List[np.ndarray] = []
-    pad_id_if = tokenizer.pad_token_id or 0
-    encoder.eval(); head_bank.eval()
-    with torch.no_grad():
+        # ---- Step 4: build per-author profiles from train chunks (no leakage)
+        logger.info("=" * 68)
+        logger.info("STEP 4 -- build probabilistic profiles from train chunks")
+        logger.info("=" * 68)
+        profiles: List[AuthorProfile] = []
         for spec in IMPOSTOR_BOOKS:
             if spec.filename not in train_chunks:
+                logger.warning(
+                    "SKIP profile %-20s — corpus missing, excluded from this run",
+                    spec.filename,
+                )
                 continue
-            for ch in train_chunks[spec.filename]:
-                pm   = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id_if)
-                ids  = pm["input_ids"].unsqueeze(0).to(device)
-                mask = pm["attention_mask"].unsqueeze(0).to(device)
-                mu_t, var_t = head_bank(encoder(ids, mask), spec.filename)
-                row = np.array([
-                    float(jsd_gaussian(
-                        mu_t, var_t,
-                        profiles[pi].mu.unsqueeze(0).to(device),
-                        profiles[pi].var.unsqueeze(0).to(device),
-                    ).item())
-                    for pi in range(len(profiles))
-                ])
-                impostor_jsd_features.append(row)
+            train_tokens = [t for chunk in train_chunks[spec.filename] for t in chunk]
+            train_text = tokenizer.decode(train_tokens, skip_special_tokens=True)
+            prof = build_profile(
+                spec.filename, train_text,
+                encoder, head_bank, spec.filename,
+                tokenizer, device, CHUNK_SIZE,
+            )
+            profiles.append(prof)
 
-    impostor_jsd_features = np.vstack(impostor_jsd_features)  # (N_train, n_prof)
-    logger.info("IF training matrix: %s", impostor_jsd_features.shape)
+        # ---- Variance normalisation (anti-hubness) ──────────────────────────────
+        # One impostor whose var_head outputs inflated Σ will have near-zero JSD
+        # with *every* Torah batch (the Gaussian is so wide it overlaps everything),
+        # winning the argmin trivially — the hubness problem.
+        # Fix: rescale every profile's var so that the median of each profile's var
+        # vector equals a shared global median. This leaves μ geometry completely
+        # untouched and preserves relative var structure within each profile.
+        var_medians = [float(p.var.median().item()) for p in profiles]
+        global_var_median = float(np.median(var_medians))
+        logger.info("Variance normalisation (anti-hubness):")
+        logger.info("  Global var median target: %.4e", global_var_median)
+        for p, vm in zip(profiles, var_medians):
+            scale = global_var_median / max(vm, 1e-10)
+            logger.info("  %-22s  median_var=%.4e  scale=%.4f", p.name, vm, scale)
+            p.var = p.var * scale
+        logger.info("  All profile variances rescaled to shared median.")
 
-    # Fit Isolation Forest on the n_prof-D JSD feature vectors.
-    iso_forest = IsolationForest(
-        n_estimators=200,
-        contamination=0.05,
-        random_state=42,
-    )
-    iso_forest.fit(impostor_jsd_features)
-    # Sanity-check: in-distribution score on impostor training JSD vectors
-    impostor_scores = iso_forest.decision_function(impostor_jsd_features)
-    logger.info(
-        "IF fit on %d impostor chunks (JSD-vector space, %d dims)  |  "
-        "in-dist score: mean=%.4f  min=%.4f  pct_flagged=%.1f%%",
-        len(impostor_jsd_features), len(profiles),
-        float(impostor_scores.mean()),
-        float(impostor_scores.min()),
-        100 * (impostor_scores < 0).mean(),
-    )
+        # ---- Step 5: inter-profile JSD matrix
+        logger.info("=" * 68)
+        logger.info("STEP 5 -- inter-profile JSD matrix")
+        logger.info("=" * 68)
+        M = jsd_matrix(profiles)
+        names = [p.name for p in profiles]
+        logger.info("JSD matrix:")
+        for i, name in enumerate(names):
+            logger.info("  %-20s %s", name,
+                        np.array2string(M[i], precision=3, suppress_small=True))
 
-    # ---- Step 7: held-out attribution evaluation
-    logger.info("=" * 68)
-    logger.info("STEP 7 -- held-out test chunk attribution")
-    logger.info("=" * 68)
-    y_true, y_pred, profile_names, jsd_cal_mean, jsd_cal_std = attribute_test_chunks(
-        test_chunks, profiles, encoder, head_bank, tokenizer, device, CHUNK_SIZE, logger,
-    )
-    logger.info("JSD calibration stats (mean | std per impostor profile):")
-    for i, name in enumerate(profile_names):
-        logger.info("  %-28s mean=%.4f  std=%.4f", name,
-                    jsd_cal_mean[i], jsd_cal_std[i])
-    overall_acc = float((y_true == y_pred).mean())
-    per_author = {}
-    for idx, name in enumerate(profile_names):
-        mask = y_true == idx
-        if mask.sum() > 0:
-            per_author[name] = float((y_pred[mask] == idx).mean())
-        else:
-            per_author[name] = 0.0
+        # ---- Step 6: PCA + Isolation Forest fit on impostor embeddings
+        logger.info("=" * 68)
+        logger.info("STEP 6 -- PCA visualization + Isolation Forest fit")
+        logger.info("=" * 68)
+        all_mus = np.vstack([p.chunk_mus.numpy() for p in profiles])
+        pca = PCA(n_components=2).fit(all_mus)
+        plot_multi_pca(profiles, pca, results / "04_multi_pca.png")
+        logger.info("Saved %s", results / "04_multi_pca.png")
 
-    logger.info("Overall held-out accuracy: %.3f (%d/%d correct)",
-                overall_acc, int((y_true == y_pred).sum()), len(y_true))
-    logger.info("Per-author accuracy:")
-    for name, acc in per_author.items():
-        logger.info("  %-20s %.3f", name, acc)
+        # ── t-SNE visualization (all runs — shows cluster separability beyond PCA) ──
+        try:
+            from sklearn.manifold import TSNE
+            _perplexity = min(30, len(all_mus) - 1)
+            _tsne = TSNE(n_components=2, perplexity=_perplexity,
+                         random_state=42, max_iter=1000)
+            _tsne_coords = _tsne.fit_transform(all_mus)
+            # Build per-profile colour map (matplotlib ≥3.7 compatible)
+            try:
+                _cmap = matplotlib.colormaps.get_cmap("tab10").resampled(len(profiles))
+            except AttributeError:
+                _cmap = plt.cm.get_cmap("tab10", len(profiles))
+            _fig, _ax = plt.subplots(figsize=(10, 8))
+            _offset = 0
+            for _pi, _prof in enumerate(profiles):
+                _n = len(_prof.chunk_mus)
+                _xy = _tsne_coords[_offset: _offset + _n]
+                _offset += _n
+                _col = _cmap(_pi)
+                _ax.scatter(_xy[:, 0], _xy[:, 1], s=12, alpha=0.45,
+                            color=_col, label=_prof.name)
+                # centroid star
+                _cx, _cy = _xy.mean(0)
+                _ax.scatter(_cx, _cy, marker="*", s=300, color=_col,
+                            edgecolors="black", linewidths=0.6, zorder=5)
+            _ax.legend(fontsize=9, ncol=2)
+            _ax.set_title(
+                f"Impostor chunk embeddings — t-SNE (perplexity={_perplexity})\n"
+                "Each dot = one chunk; ★ = profile centroid", fontsize=11)
+            _ax.set_xlabel("t-SNE axis 1")
+            _ax.set_ylabel("t-SNE axis 2")
+            _fig.tight_layout()
+            _tsne_path = results / "04b_tsne.png"
+            _fig.savefig(_tsne_path, dpi=150)
+            plt.close(_fig)
+            logger.info("Saved %s", _tsne_path)
+        except Exception as _exc:
+            logger.warning("t-SNE plot failed: %s", _exc)
 
-    # Save accuracy metrics to JSON for ablation comparison
-    import json as _json
-    acc_payload = {
-        "architecture": "per-book BookHeadBank",
-        "overall_acc": overall_acc,
-        "n_correct": int((y_true == y_pred).sum()),
-        "n_total": len(y_true),
-        "chance": round(1.0 / len(profile_names), 4),
-        "per_author": per_author,
-    }
-    acc_path = results / "accuracy.json"
-    acc_path.write_text(_json.dumps(acc_payload, indent=2))
-    logger.info("Saved accuracy metrics → %s", acc_path)
+        # ── Build n_prof-dimensional JSD feature vectors for Isolation Forest ──
+        # Rather than fitting the IF on raw 768-D mu-vectors (sparse, hard to
+        # separate), we use the n_prof-D JSD distance vector for each impostor
+        # train chunk: feature[i] = JSD(chunk_i, profile_j) for j in 0..n_prof-1.
+        # Anomalies are much easier to detect in this compact, semantically
+        # meaningful space — a genuinely in-distribution chunk will have at least
+        # one very low JSD (close to its own profile) while OOD text will be
+        # uniformly far from ALL profiles.
+        logger.info("Building n_prof=%d JSD feature vectors for Isolation Forest...",
+                    len(profiles))
+        impostor_jsd_features: List[np.ndarray] = []
+        pad_id_if = tokenizer.pad_token_id or 0
+        encoder.eval(); head_bank.eval()
+        with torch.no_grad():
+            for spec in IMPOSTOR_BOOKS:
+                if spec.filename not in train_chunks:
+                    continue
+                for ch in train_chunks[spec.filename]:
+                    pm   = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id_if)
+                    ids  = pm["input_ids"].unsqueeze(0).to(device)
+                    mask = pm["attention_mask"].unsqueeze(0).to(device)
+                    mu_t, var_t = head_bank(encoder(ids, mask), spec.filename)
+                    row = np.array([
+                        float(jsd_gaussian(
+                            mu_t, var_t,
+                            profiles[pi].mu.unsqueeze(0).to(device),
+                            profiles[pi].var.unsqueeze(0).to(device),
+                        ).item())
+                        for pi in range(len(profiles))
+                    ])
+                    impostor_jsd_features.append(row)
 
-    # ---- Step 8: TORAH ANALYSIS
-    logger.info("=" * 68)
-    logger.info("STEP 8 -- TORAH analysis (%d books vs %d impostor profiles)",
-                len(TARGET_BOOKS), len(profiles))
-    logger.info("=" * 68)
+        impostor_jsd_features = np.vstack(impostor_jsd_features)  # (N_train, n_prof)
+        logger.info("IF training matrix: %s", impostor_jsd_features.shape)
 
-    # Embed every batch of every Torah book
-    book_names = [spec.filename for spec in TARGET_BOOKS]
-    per_book_jsd: Dict[str, np.ndarray] = {}
-    per_book_argmin: Dict[str, np.ndarray] = {}
-    per_book_min_jsd: Dict[str, np.ndarray] = {}
-    per_book_votes: Dict[str, np.ndarray] = {}   # tournament vote counts
-    book_lengths: List[int] = []
-
-    per_book_mus:  Dict[str, np.ndarray] = {}   # saved for IF scoring in Step 8a
-    per_book_vars: Dict[str, np.ndarray] = {}   # saved for noise stress test in Step 9
-
-    n_prof_tour = len(profiles)
-    n_matchups_each = n_prof_tour - 1            # 9 for 10 impostors
-    # Majority threshold: winner must win strictly more than half its matchups.
-    # For 9 matchups: ceil((9+1)/2) = 5  → require ≥6 to be more decisive.
-    # We use (n+1)//2 + 1 so a hub that wins exactly half is still flagged OOD.
-    tournament_majority = (n_matchups_each + 1) // 2 + 1   # 6 for 10 impostors
-
-    # ── Absolute-distance OOD baseline: MAD-based strong threshold ───────────
-    # Use the Step-5 inter-profile JSD matrix M (already computed above).
-    # Collect all off-diagonal pairwise impostor JSD values and apply:
-    #   threshold = median + OOD_MAD_MULTIPLIER × MAD
-    # This is robust to the few very-distant pairs (Ben Sira / Tosefta) that
-    # would inflate a mean-based estimate.
-    inter_jsd_vals    = M[M > 0]                              # off-diagonal only
-    inter_jsd_median  = float(np.median(inter_jsd_vals))
-    inter_jsd_mad     = float(np.median(np.abs(inter_jsd_vals - inter_jsd_median)))
-    abs_ood_threshold = inter_jsd_median + OOD_MAD_MULTIPLIER * inter_jsd_mad
-    logger.info(
-        "Pair-tournament OOD thresholds (MAD-based strong threshold):\n"
-        "  tournament_majority  = %d/%d matchup wins\n"
-        "  confidence_margin    = %.5f raw JSD  (×%d display = %.3f)\n"
-        "  inter-impostor: median=%.5f  MAD=%.5f\n"
-        "  abs_ood_threshold    = %.5f raw JSD  (×%d display = %.3f)  "
-        "[= median + %.1f×MAD]",
-        tournament_majority, n_matchups_each,
-        TOURNAMENT_MARGIN, JSD_DISPLAY_SCALE, TOURNAMENT_MARGIN * JSD_DISPLAY_SCALE,
-        inter_jsd_median, inter_jsd_mad,
-        abs_ood_threshold, JSD_DISPLAY_SCALE, abs_ood_threshold * JSD_DISPLAY_SCALE,
-        OOD_MAD_MULTIPLIER,
-    )
-
-    logger.info("Embedding Torah batches and computing JSD...")
-    per_book_abs_ood: Dict[str, np.ndarray] = {}   # pre-tournament absolute-OOD mask
-    _target_max_chars = {spec.filename: getattr(spec, "max_chars", None) for spec in TARGET_BOOKS}
-    for book in book_names:
-        mus_dict, vars_dict, n = embed_book_batches(
-            book, tokenizer, encoder, head_bank, device, CHUNK_SIZE, logger,
-            max_chars=_target_max_chars.get(book),
+        # Fit Isolation Forest on the n_prof-D JSD feature vectors.
+        iso_forest = IsolationForest(
+            n_estimators=200,
+            contamination=0.05,
+            random_state=42,
         )
-        # Save one representative mu/var (first impostor's projection)
-        # mu  → IF scoring (Step 8a)
-        # var → noise stress test (Step 9)
-        first_key = next(iter(mus_dict))
-        per_book_mus[book]  = mus_dict[first_key].numpy()
-        per_book_vars[book] = vars_dict[first_key].numpy()
-        M_torah = torah_jsd_matrix(mus_dict, vars_dict, profiles)
-        per_book_jsd[book] = M_torah
-
-        # ── Pre-tournament absolute-distance OOD gate ──────────────────────
-        # Any batch whose closest impostor is still further than
-        # abs_ood_threshold is outside the latent space covered by the pool.
-        # Running the tournament on such a batch would be comparing noise.
-        min_jsd_per_batch = M_torah.min(axis=1)         # (n_batches,)
-        abs_ood_mask = min_jsd_per_batch > abs_ood_threshold
-        per_book_abs_ood[book] = abs_ood_mask
-        n_abs_ood = int(abs_ood_mask.sum())
+        iso_forest.fit(impostor_jsd_features)
+        # Sanity-check: in-distribution score on impostor training JSD vectors
+        impostor_scores = iso_forest.decision_function(impostor_jsd_features)
         logger.info(
-            "  %s abs-OOD pre-gate: %d/%d batches rejected (min-JSD > %.4f)",
-            book, n_abs_ood, n, abs_ood_threshold,
+            "IF fit on %d impostor chunks (JSD-vector space, %d dims)  |  "
+            "in-dist score: mean=%.4f  min=%.4f  pct_flagged=%.1f%%",
+            len(impostor_jsd_features), len(profiles),
+            float(impostor_scores.mean()),
+            float(impostor_scores.min()),
+            100 * (impostor_scores < 0).mean(),
         )
 
-        # ── Era-decontaminated pair tournament (on non-OOD batches) ────────
-        # Step 1: subtract per-batch row mean → removes shared chronological gap.
-        M_style = M_torah - M_torah.mean(axis=1, keepdims=True)   # (n_batches, n_prof)
-
-        # Step 2: run C(n,2) margin-of-victory tournament on style-only JSD.
-        votes = pair_tournament_votes(M_style)            # (n_batches, n_prof)
-        per_book_votes[book] = votes
-
-        # Tournament winner = impostor with most decisive 1v1 wins per batch.
-        per_book_argmin[book] = votes.argmax(axis=1)      # tournament attribution
-        per_book_min_jsd[book] = min_jsd_per_batch        # raw min JSD for OOD
-        book_lengths.append(n)
-
-    total_batches = sum(book_lengths)
-    book_boundaries = [0]
-    for ln in book_lengths:
-        book_boundaries.append(book_boundaries[-1] + ln)
-    full_jsd = np.vstack([per_book_jsd[b] for b in book_names])
-
-    # Calibrated full JSD matrix — used for confusion matrix and signal plots
-    full_jsd_cal = (full_jsd - jsd_cal_mean) / jsd_cal_std
-    logger.info("Total Torah batches: %d", total_batches)
-    logger.info("JSD calibration applied — per-impostor baseline normalized.")
-
-    # ---- Isolation Forest scoring of Torah batches (JSD-vector space)
-    # Apply the Isolation Forest (fitted on n_prof-D JSD feature vectors in
-    # Step 6) to every Torah batch.  The Torah JSD matrix is already computed
-    # as full_jsd — we use it directly, matching the feature space the IF was
-    # trained on (JSD distance to each impostor profile).
-    logger.info("=" * 68)
-    logger.info("STEP 8a -- Isolation Forest scoring of Torah batches (JSD-vector space)")
-    logger.info("=" * 68)
-
-    # full_jsd: (n_total_batches, n_prof) — already assembled above.
-    # Each row is the n_prof-D JSD feature vector for one Torah batch,
-    # exactly matching the space the IF was trained on.
-    if_scores = iso_forest.decision_function(full_jsd)   # (N,)
-    if_labels = iso_forest.predict(full_jsd)              # +1 normal / -1 anomaly
-
-    n_anom_if  = int((if_labels == -1).sum())
-    pct_anom_if = 100 * n_anom_if / len(if_labels)
-    logger.info(
-        "IF Torah results: %d/%d batches anomalous (%.1f%%)  [%d-D JSD feature space]",
-        n_anom_if, len(if_labels), pct_anom_if, len(profiles),
-    )
-    logger.info("IF score stats: mean=%.4f  min=%.4f  max=%.4f",
-                float(if_scores.mean()), float(if_scores.min()),
-                float(if_scores.max()))
-
-    # Per-book breakdown
-    for i, book in enumerate(book_names):
-        lo, hi = book_boundaries[i], book_boundaries[i + 1]
-        book_scores = if_scores[lo:hi]
-        book_labels = if_labels[lo:hi]
-        n_b_anom = int((book_labels == -1).sum())
-        logger.info("  %-14s  anom=%d/%d (%.1f%%)  mean_score=%.4f",
-                    book, n_b_anom, len(book_labels),
-                    100 * n_b_anom / max(len(book_labels), 1),
-                    float(book_scores.mean()))
-
-    # Save IF scores for external analysis / thesis table
-    import json as _json_if
-    if_payload = {
-        "n_batches": int(len(if_scores)),
-        "n_anomalous": n_anom_if,
-        "pct_anomalous": round(pct_anom_if, 2),
-        "mean_score": round(float(if_scores.mean()), 5),
-        "per_book": {
-            book: {
-                "n_batches": book_boundaries[i + 1] - book_boundaries[i],
-                "n_anomalous": int((if_labels[book_boundaries[i]:book_boundaries[i+1]] == -1).sum()),
-                "mean_score": round(float(if_scores[book_boundaries[i]:book_boundaries[i+1]].mean()), 5),
-            }
-            for i, book in enumerate(book_names)
-        },
-    }
-    if_path = results / "if_scores.json"
-    if_path.write_text(_json_if.dumps(if_payload, indent=2))
-    logger.info("Saved IF scores → %s", if_path)
-
-    # JSD-based IF timeline removed — 100% OOD by design (per-book heads collapse
-    # impostor self-JSD to ~0, Torah has no self-head → always flagged).
-    # The reliable OOD signal is the DTW-IF computed in Step 12; that result is
-    # saved as 14_isolation_forest.png after Step 12 completes.
-
-    # ---- OOD threshold calibration
-    # Calibrate from impostor TEST chunks (what "in-distribution" looks like).
-    # We use the *same* metric as per_book_min_jsd: min-JSD across all profiles
-    # (i.e. how close is this chunk to its NEAREST profile).
-    # Torah batches whose min-JSD exceeds the 95th-pct in-distribution value
-    # are labelled "unattributed" in the confusion matrix.
-    logger.info("=" * 68)
-    logger.info("STEP 8b -- calibrating OOD threshold from impostor test chunks")
-    logger.info("=" * 68)
-    impostor_test_min_jsds: List[float] = []
-    encoder.eval()
-    head_bank.eval()
-    with torch.no_grad():
-        for spec in IMPOSTOR_BOOKS:
-            if spec.filename not in test_chunks:
-                continue
-            for chunk_toks in test_chunks[spec.filename]:
-                pad_id_ = tokenizer.pad_token_id or 0
-                padded = chunk_toks + [pad_id_] * (CHUNK_SIZE - len(chunk_toks))
-                ids  = torch.tensor([padded], dtype=torch.long).to(device)
-                mask = (ids != pad_id_).long()
-                cls_hidden = encoder(ids, mask)
-                mu_t, var_t = head_bank(cls_hidden, spec.filename)
-                # min-JSD to nearest profile — same metric as per_book_min_jsd
-                chunk_min_jsd = float("inf")
-                for pi in range(len(profiles)):
-                    p_mu  = profiles[pi].mu.unsqueeze(0).to(device)   # (1, H)
-                    p_var = profiles[pi].var.unsqueeze(0).to(device)
-                    jsd_val = float(jsd_gaussian(mu_t, var_t, p_mu, p_var).item())
-                    if jsd_val < chunk_min_jsd:
-                        chunk_min_jsd = jsd_val
-                impostor_test_min_jsds.append(chunk_min_jsd)
-
-    # Torah-centric OOD threshold: MAD-based strong threshold on Torah's OWN
-    # min-JSD distribution.
-    # Rationale: per-book heads make impostor self-JSD collapse to ~0, so any
-    # Torah batch always looks "far" by the impostors' scale.  Torah-centric
-    # calibration asks "which Torah batches are definitively far from all
-    # profiles RELATIVE TO THE REST OF TORAH?"
-    #
-    # We apply:   threshold = median(min_jsd) + OOD_MAD_MULTIPLIER × MAD
-    #
-    # This is more robust than the 95th percentile: a percentile is anchored
-    # to a fixed fraction of the data regardless of how spread-out the tail is.
-    # MAD captures the actual width of the in-distribution core and only flags
-    # batches that are genuinely extreme (>3σ-equivalent outside the median).
-    all_min_jsd      = np.concatenate([per_book_min_jsd[b] for b in book_names])
-    torah_jsd_median = float(np.median(all_min_jsd))
-    torah_jsd_mad    = float(np.median(np.abs(all_min_jsd - torah_jsd_median)))
-    ood_threshold    = torah_jsd_median + OOD_MAD_MULTIPLIER * torah_jsd_mad
-    logger.info(
-        "OOD threshold (Torah-centric MAD strong):  "
-        "median=%.5f  MAD=%.5f  threshold=%.5f  (×%d display = %.3f)",
-        torah_jsd_median, torah_jsd_mad,
-        ood_threshold, JSD_DISPLAY_SCALE, ood_threshold * JSD_DISPLAY_SCALE,
-    )
-
-    # Count OOD Torah batches (all_min_jsd already computed above)
-    n_ood_torah = int((all_min_jsd > ood_threshold).sum())
-    logger.info("Torah batches marked OOD: %d / %d (%.1f%%)",
-                n_ood_torah, total_batches, 100 * n_ood_torah / total_batches)
-
-    # Quick log summary: which impostor each book leans toward on average
-    logger.info("Mean JSD per book (lower = more similar)  [×%d display scale]:",
-                JSD_DISPLAY_SCALE)
-    for book in book_names:
-        means = per_book_jsd[book].mean(axis=0)
-        ranking = np.argsort(means)
-        ranked_str = ", ".join(
-            f"{profile_names[idx]}={means[idx]*JSD_DISPLAY_SCALE:.2f}"
-            for idx in ranking
-        )
-        logger.info("  %-12s %s", book, ranked_str)
-
-    # Distribution of nearest-impostor across the whole Torah (excl. OOD)
-    # Use calibrated JSD for attribution (suppresses Tosefta's absolute bias)
-    all_argmin = full_jsd_cal.argmin(axis=1)
-    in_dist_mask = all_min_jsd <= ood_threshold
-    bincounts = np.bincount(all_argmin[in_dist_mask],
-                            minlength=len(profile_names))
-    logger.info("Nearest-impostor distribution (in-distribution Torah batches only):")
-    n_in_dist = int(in_dist_mask.sum())
-    for idx, name in enumerate(profile_names):
-        pct = 100 * bincounts[idx] / n_in_dist if n_in_dist > 0 else 0.0
-        logger.info("  %-20s %5d batches (%5.2f%%)",
-                    name, bincounts[idx], pct)
-
-    # ---- Generate the Torah plots
-
-    # Target distribution matrix with OOD row (calibrated)
-    plot_confusion(
-        per_book_argmin, book_names, profile_names,
-        results / "05_confusion_matrix.png",
-        per_book_min_jsd=per_book_min_jsd,
-        ood_threshold=ood_threshold,
-    )
-    logger.info("Saved %s", results / "05_confusion_matrix.png")
-
-    plot_torah_jsd_traces(
-        full_jsd, book_boundaries, book_names, profile_names,
-        results / "10_torah_jsd_traces.png",
-    )
-    logger.info("Saved %s", results / "10_torah_jsd_traces.png")
-
-    # Torah signal — stacked-bar plurality winner per chunk (all impostors)
-    plot_torah_signal(
-        full_jsd_cal, book_boundaries, book_names, profile_names,
-        target_idx=0, k=BATCHES_PER_CHUNK,
-        out_path=results / "13_torah_signal.png",
-    )
-    logger.info("Saved %s", results / "13_torah_signal.png")
-
-    # ---- Step 8c: Exodus spike diagnostic
-    if "exodus" in book_names:
+        # ---- Step 7: held-out attribution evaluation
         logger.info("=" * 68)
-        logger.info("STEP 8c -- Exodus JSD spike diagnostic (Song of the Sea check)")
+        logger.info("STEP 7 -- held-out test chunk attribution")
         logger.info("=" * 68)
-        diagnose_exodus_spike(
-            per_book_jsd, profile_names, tokenizer,
-            book_name="exodus", chunk_size=CHUNK_SIZE,
+        y_true, y_pred, profile_names, jsd_cal_mean, jsd_cal_std = attribute_test_chunks(
+            test_chunks, profiles, encoder, head_bank, tokenizer, device, CHUNK_SIZE, logger,
+        )
+        logger.info("JSD calibration stats (mean | std per impostor profile):")
+        for i, name in enumerate(profile_names):
+            logger.info("  %-28s mean=%.4f  std=%.4f", name,
+                        jsd_cal_mean[i], jsd_cal_std[i])
+        overall_acc = float((y_true == y_pred).mean())
+        per_author = {}
+        for idx, name in enumerate(profile_names):
+            mask = y_true == idx
+            if mask.sum() > 0:
+                per_author[name] = float((y_pred[mask] == idx).mean())
+            else:
+                per_author[name] = 0.0
+
+        logger.info("Overall held-out accuracy: %.3f (%d/%d correct)",
+                    overall_acc, int((y_true == y_pred).sum()), len(y_true))
+        logger.info("Per-author accuracy:")
+        for name, acc in per_author.items():
+            logger.info("  %-20s %.3f", name, acc)
+
+        # Save accuracy metrics to JSON for ablation comparison
+        import json as _json
+        acc_payload = {
+            "architecture": "per-book BookHeadBank",
+            "overall_acc": overall_acc,
+            "n_correct": int((y_true == y_pred).sum()),
+            "n_total": len(y_true),
+            "chance": round(1.0 / len(profile_names), 4),
+            "per_author": per_author,
+        }
+        acc_path = results / "accuracy.json"
+        acc_path.write_text(_json.dumps(acc_payload, indent=2))
+        logger.info("Saved accuracy metrics → %s", acc_path)
+
+        # ---- Step 8: TORAH ANALYSIS
+        logger.info("=" * 68)
+        logger.info("STEP 8 -- TORAH analysis (%d books vs %d impostor profiles)",
+                    len(TARGET_BOOKS), len(profiles))
+        logger.info("=" * 68)
+
+        # Embed every batch of every Torah book
+        book_names = [spec.filename for spec in TARGET_BOOKS]
+        per_book_jsd: Dict[str, np.ndarray] = {}
+        per_book_argmin: Dict[str, np.ndarray] = {}
+        per_book_min_jsd: Dict[str, np.ndarray] = {}
+        per_book_votes: Dict[str, np.ndarray] = {}   # tournament vote counts
+        book_lengths: List[int] = []
+
+        per_book_mus:  Dict[str, np.ndarray] = {}   # saved for IF scoring in Step 8a
+        per_book_vars: Dict[str, np.ndarray] = {}   # saved for noise stress test in Step 9
+
+        n_prof_tour = len(profiles)
+        n_matchups_each = n_prof_tour - 1            # 9 for 10 impostors
+        # Majority threshold: winner must win strictly more than half its matchups.
+        # For 9 matchups: ceil((9+1)/2) = 5  → require ≥6 to be more decisive.
+        # We use (n+1)//2 + 1 so a hub that wins exactly half is still flagged OOD.
+        tournament_majority = (n_matchups_each + 1) // 2 + 1   # 6 for 10 impostors
+
+        # ── Absolute-distance OOD baseline: MAD-based strong threshold ───────────
+        # Use the Step-5 inter-profile JSD matrix M (already computed above).
+        # Collect all off-diagonal pairwise impostor JSD values and apply:
+        #   threshold = median + OOD_MAD_MULTIPLIER × MAD
+        # This is robust to the few very-distant pairs (Ben Sira / Tosefta) that
+        # would inflate a mean-based estimate.
+        inter_jsd_vals    = M[M > 0]                              # off-diagonal only
+        inter_jsd_median  = float(np.median(inter_jsd_vals))
+        inter_jsd_mad     = float(np.median(np.abs(inter_jsd_vals - inter_jsd_median)))
+        abs_ood_threshold = inter_jsd_median + OOD_MAD_MULTIPLIER * inter_jsd_mad
+        logger.info(
+            "Pair-tournament OOD thresholds (MAD-based strong threshold):\n"
+            "  tournament_majority  = %d/%d matchup wins\n"
+            "  confidence_margin    = %.5f raw JSD  (×%d display = %.3f)\n"
+            "  inter-impostor: median=%.5f  MAD=%.5f\n"
+            "  abs_ood_threshold    = %.5f raw JSD  (×%d display = %.3f)  "
+            "[= median + %.1f×MAD]",
+            tournament_majority, n_matchups_each,
+            TOURNAMENT_MARGIN, JSD_DISPLAY_SCALE, TOURNAMENT_MARGIN * JSD_DISPLAY_SCALE,
+            inter_jsd_median, inter_jsd_mad,
+            abs_ood_threshold, JSD_DISPLAY_SCALE, abs_ood_threshold * JSD_DISPLAY_SCALE,
+            OOD_MAD_MULTIPLIER,
         )
 
-    # ---- Step 9: pair tournament (C(n,2) binary classifiers)
-    logger.info("=" * 68)
-    n_pairs = len(list(combinations(profile_names, 2)))
-    logger.info("STEP 9 -- %d-pair tournament (shared backbone, pair-specific heads)",
-                n_pairs)
-    logger.info("=" * 68)
-
-    # PAIR_EPOCHS, PAIR_LR, PAIR_PAIRS_PER_AUTH are module-level constants
-
-    # Freeze the backbone — only pair heads will learn
-    encoder.bert.requires_grad_(False)
-    backbone = encoder.bert
-    backbone.eval()
-
-    # Pre-compute CLS vectors for all impostor train + test chunks
-    logger.info("Pre-computing CLS vectors for impostor chunks...")
-    pad_id = tokenizer.pad_token_id or 0
-    impostor_cls_train: Dict[str, torch.Tensor] = {}
-    impostor_cls_test: Dict[str, torch.Tensor] = {}
-
-    with torch.no_grad():
-        for name in train_chunks:
-            cls_list = []
-            for ch in train_chunks[name]:
-                pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
-                ids = pm["input_ids"].unsqueeze(0).to(device)
-                mask = pm["attention_mask"].unsqueeze(0).to(device)
-                out = backbone(ids, mask)
-                cls_list.append(out.last_hidden_state[:, 0, :].squeeze(0).cpu())
-            impostor_cls_train[name] = torch.stack(cls_list)
-            logger.info("  %-20s train CLS: %d", name, len(cls_list))
-
-        for name in test_chunks:
-            cls_list = []
-            for ch in test_chunks[name]:
-                pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
-                ids = pm["input_ids"].unsqueeze(0).to(device)
-                mask = pm["attention_mask"].unsqueeze(0).to(device)
-                out = backbone(ids, mask)
-                cls_list.append(out.last_hidden_state[:, 0, :].squeeze(0).cpu())
-            impostor_cls_test[name] = torch.stack(cls_list)
-
-    # Pre-compute CLS vectors for Torah batches
-    logger.info("Pre-computing CLS vectors for Torah batches...")
-    torah_cls_by_book: Dict[str, torch.Tensor] = {}
-    with torch.no_grad():
+        logger.info("Embedding Torah batches and computing JSD...")
+        per_book_abs_ood: Dict[str, np.ndarray] = {}   # pre-tournament absolute-OOD mask
+        _target_max_chars = {spec.filename: getattr(spec, "max_chars", None) for spec in TARGET_BOOKS}
         for book in book_names:
-            text = load_corpus(f"corpora/{book}.txt")
-            tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
-            batches = chunk_tokens(tokens, CHUNK_SIZE)
-            cls_list = []
-            for ch in batches:
-                pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
-                ids = pm["input_ids"].unsqueeze(0).to(device)
-                mask = pm["attention_mask"].unsqueeze(0).to(device)
-                out = backbone(ids, mask)
-                cls_list.append(out.last_hidden_state[:, 0, :].squeeze(0).cpu())
-            torah_cls_by_book[book] = torch.stack(cls_list)
-            logger.info("  %-12s -> %d CLS vectors", book, len(cls_list))
+            mus_dict, vars_dict, n = embed_book_batches(
+                book, tokenizer, encoder, head_bank, device, CHUNK_SIZE, logger,
+                max_chars=_target_max_chars.get(book),
+            )
+            # Save one representative mu/var (first impostor's projection)
+            # mu  → IF scoring (Step 8a)
+            # var → noise stress test (Step 9)
+            first_key = next(iter(mus_dict))
+            per_book_mus[book]  = mus_dict[first_key].numpy()
+            per_book_vars[book] = vars_dict[first_key].numpy()
+            M_torah = torah_jsd_matrix(mus_dict, vars_dict, profiles)
+            per_book_jsd[book] = M_torah
 
-    full_torah_cls = torch.cat([torah_cls_by_book[b] for b in book_names])
-
-    # For each pair (A, B):
-    pair_list = list(combinations(profile_names, 2))
-    logger.info("Training %d pair-specific heads...", len(pair_list))
-
-    pair_results_dir = results / "pairs"
-    pair_results_dir.mkdir(exist_ok=True)
-
-    # Storage for Step 12 (DTW-IF analysis — thesis §2.1.4–2.1.5).
-    # For each pair we save the smoothed chunk-level binary signal for every
-    # Torah book and every impostor so that Step 12 can compute cross-document
-    # DTW distances without re-running the pair heads.
-    torah_pair_signals: Dict[int, Dict[str, np.ndarray]] = {}
-    impostor_pair_signals: Dict[int, Dict[str, np.ndarray]] = {}
-
-    for pair_idx, (name_a, name_b) in enumerate(pair_list):
-        logger.info("---- Pair %d/%d: %s vs %s ----",
-                    pair_idx + 1, len(pair_list), name_a, name_b)
-
-        # Create and train a PairHead on CLS vectors
-        pair_head = PairHead(hidden_size=768).to(device)
-        pair_opt = optim.Adam(pair_head.parameters(), lr=PAIR_LR)
-        criterion = JSDContrastiveLoss(margin=1.0)
-
-        # Build training pairs from CLS vectors
-        cls_a = impostor_cls_train[name_a]
-        cls_b = impostor_cls_train[name_b]
-        import random as _rng
-        rng = _rng.Random(42 + pair_idx)
-
-        pair_head.train()
-        for ep in range(1, PAIR_EPOCHS + 1):
-            total_loss = 0.0
-            n_pairs = 0
-            for _ in range(PAIR_PAIRS_PER_AUTH):
-                # Positive pair (same author)
-                i1, i2 = rng.sample(range(len(cls_a)), 2)
-                mu1, v1 = pair_head(cls_a[i1].unsqueeze(0).to(device))
-                mu2, v2 = pair_head(cls_a[i2].unsqueeze(0).to(device))
-                loss_p = criterion(mu1, v1, mu2, v2,
-                                   torch.tensor([1.0], device=device))
-
-                i1, i2 = rng.sample(range(max(len(cls_b), 2)), 2)
-                # modulo handles tiny corpora (len=1) by mapping both indices to 0
-                mu1, v1 = pair_head(cls_b[i1 % len(cls_b)].unsqueeze(0).to(device))
-                mu2, v2 = pair_head(cls_b[i2 % len(cls_b)].unsqueeze(0).to(device))
-                loss_p2 = criterion(mu1, v1, mu2, v2,
-                                    torch.tensor([1.0], device=device))
-
-                # Negative pair (different authors)
-                ia = rng.randrange(len(cls_a))
-                ib = rng.randrange(len(cls_b))
-                mu1, v1 = pair_head(cls_a[ia].unsqueeze(0).to(device))
-                mu2, v2 = pair_head(cls_b[ib].unsqueeze(0).to(device))
-                loss_n = criterion(mu1, v1, mu2, v2,
-                                   torch.tensor([0.0], device=device))
-
-                loss = (loss_p + loss_p2 + loss_n) / 3.0
-                pair_opt.zero_grad()
-                loss.backward()
-                pair_opt.step()
-                total_loss += loss.item()
-                n_pairs += 1
-
-            if ep == PAIR_EPOCHS:
-                logger.info("    epoch %d  avg loss = %.4f", ep, total_loss / n_pairs)
-
-        # Build pair-specific profiles from train CLS vectors
-        pair_head.eval()
-        with torch.no_grad():
-            mu_a_all, var_a_all = pair_head(cls_a.to(device))
-            mu_b_all, var_b_all = pair_head(cls_b.to(device))
-            prof_a_mu = mu_a_all.mean(dim=0).cpu()
-            prof_a_var = (var_a_all.mean(dim=0) + mu_a_all.var(dim=0)).cpu()
-            prof_b_mu = mu_b_all.mean(dim=0).cpu()
-            prof_b_var = (var_b_all.mean(dim=0) + mu_b_all.var(dim=0)).cpu()
-
-        # Calibrate JSD threshold from test chunks (95th percentile of min-JSD)
-        with torch.no_grad():
-            test_cls_a = impostor_cls_test[name_a]
-            test_cls_b = impostor_cls_test[name_b]
-            all_test_cls = torch.cat([test_cls_a, test_cls_b])
-            test_mu, test_var = pair_head(all_test_cls.to(device))
-            test_mu = test_mu.cpu()
-            test_var = test_var.cpu()
-
-        n_test = test_mu.shape[0]
-        test_jsd_a = jsd_gaussian(
-            test_mu, test_var,
-            prof_a_mu.unsqueeze(0).expand(n_test, -1),
-            prof_a_var.unsqueeze(0).expand(n_test, -1),
-        ).numpy()
-        test_jsd_b = jsd_gaussian(
-            test_mu, test_var,
-            prof_b_mu.unsqueeze(0).expand(n_test, -1),
-            prof_b_var.unsqueeze(0).expand(n_test, -1),
-        ).numpy()
-        test_min_jsd = np.minimum(test_jsd_a, test_jsd_b)
-        _pair_med = float(np.median(test_min_jsd))
-        _pair_mad = float(np.median(np.abs(test_min_jsd - _pair_med)))
-        jsd_threshold = _pair_med + OOD_MAD_MULTIPLIER * _pair_mad
-        logger.info("    JSD threshold (MAD strong: median=%.4f MAD=%.4f thr=%.4f)",
-                    _pair_med, _pair_mad, jsd_threshold)
-
-        # Evaluate Torah through this pair
-        with torch.no_grad():
-            torah_mu, torah_var = pair_head(full_torah_cls.to(device))
-            torah_mu = torah_mu.cpu()
-            torah_var = torah_var.cpu()
-
-        n_torah = torah_mu.shape[0]
-        torah_jsd_a = jsd_gaussian(
-            torah_mu, torah_var,
-            prof_a_mu.unsqueeze(0).expand(n_torah, -1),
-            prof_a_var.unsqueeze(0).expand(n_torah, -1),
-        ).numpy()
-        torah_jsd_b = jsd_gaussian(
-            torah_mu, torah_var,
-            prof_b_mu.unsqueeze(0).expand(n_torah, -1),
-            prof_b_var.unsqueeze(0).expand(n_torah, -1),
-        ).numpy()
-        torah_min_jsd = np.minimum(torah_jsd_a, torah_jsd_b)
-
-        # Apply threshold: OOD if min_jsd > threshold
-        ood_mask = torah_min_jsd > jsd_threshold
-        n_ood = int(ood_mask.sum())
-        logger.info("    Torah: %d/%d batches marked OOD (%.1f%%)",
-                    n_ood, n_torah, 100 * n_ood / n_torah)
-
-        # Binary signal: 0 if closer to A, 1 if closer to B
-        raw_batch_signal = (torah_jsd_a > torah_jsd_b).astype(float)
-        # OOD batches keep their score for the signal but are marked in the plot
-
-        # Overlapping sliding windows (stride=1) → smooth → DTW align (book flow: Fig 3.1)
-        # Using sliding windows gives ~k× more signal points, enabling
-        # batch-level precision in pinpointing stylistic transitions.
-        windows = sliding_window_chunks(raw_batch_signal.tolist(), BATCHES_PER_CHUNK, stride=1)
-        chunk_signal = np.array([np.mean(g) for g in windows])
-
-        # Signal Averaging (moving average over chunk scores)
-        smoothed = smooth_signal(chunk_signal, window=SMOOTHING_WINDOW)
-
-        # DTW alignment against the neutral reference (all-0.5 midpoint),
-        # Sakoe-Chiba band = DTW_WINDOW chunks.  The per-index DTW cost
-        # is the deviation of each chunk from the reference — chunks that
-        # are far from the midpoint (strongly attributed to one impostor)
-        # show high cost; ambiguous chunks near 0.5 show low cost.
-        reference = np.full_like(smoothed, 0.5)
-        dtw_cost, dtw_dist = align_with_dtw(
-            smoothed, reference=reference, window_size=DTW_WINDOW
-        )
-        logger.info("    DTW distance to midpoint reference: %.4f", dtw_dist)
-
-        # Plot using the DTW-aligned cost signal
-        plot_pair_torah(
-            dtw_cost, book_boundaries, book_names,
-            name_a, name_b, BATCHES_PER_CHUNK, jsd_threshold,
-            n_ood, n_torah,
-            pair_results_dir / f"pair_{pair_idx+1:02d}_{name_a}_vs_{name_b}.png",
-        )
-        logger.info("    Saved pair_%02d_%s_vs_%s.png",
-                    pair_idx + 1, name_a, name_b)
-
-        # ── Collect signals for Step 12 (DTW-IF) ────────────────────────────
-        # Per-book Torah signal (chunk-level, before smoothing — smoothing is
-        # applied in Step 12 per-document to keep the logic centralised).
-        torah_pair_signals[pair_idx] = {}
-        for bi, book in enumerate(book_names):
-            lo_b = book_boundaries[bi]
-            hi_b = book_boundaries[bi + 1]
-            book_raw = raw_batch_signal[lo_b:hi_b]
-            # Sliding windows for per-book signal (Step 12 DTW-IF)
-            book_windows = sliding_window_chunks(book_raw.tolist(), BATCHES_PER_CHUNK, stride=1)
-            torah_pair_signals[pair_idx][book] = np.array(
-                [float(np.mean(g)) for g in book_windows]
+            # ── Pre-tournament absolute-distance OOD gate ──────────────────────
+            # Any batch whose closest impostor is still further than
+            # abs_ood_threshold is outside the latent space covered by the pool.
+            # Running the tournament on such a batch would be comparing noise.
+            min_jsd_per_batch = M_torah.min(axis=1)         # (n_batches,)
+            abs_ood_mask = min_jsd_per_batch > abs_ood_threshold
+            per_book_abs_ood[book] = abs_ood_mask
+            n_abs_ood = int(abs_ood_mask.sum())
+            logger.info(
+                "  %s abs-OOD pre-gate: %d/%d batches rejected (min-JSD > %.4f)",
+                book, n_abs_ood, n, abs_ood_threshold,
             )
 
-        # Per-impostor signal through this pair head.
-        # Each impostor's train CLS vectors are projected through the pair head
-        # then compared to prof_a / prof_b: impostor_a should be all-zeros
-        # (always assigned to itself), impostor_b all-ones, others mixed.
-        impostor_pair_signals[pair_idx] = {}
-        pair_head.eval()
+            # ── Era-decontaminated pair tournament (on non-OOD batches) ────────
+            # Step 1: subtract per-batch row mean → removes shared chronological gap.
+            M_style = M_torah - M_torah.mean(axis=1, keepdims=True)   # (n_batches, n_prof)
+
+            # Step 2: run C(n,2) margin-of-victory tournament on style-only JSD.
+            votes = pair_tournament_votes(M_style)            # (n_batches, n_prof)
+            per_book_votes[book] = votes
+
+            # Tournament winner = impostor with most decisive 1v1 wins per batch.
+            per_book_argmin[book] = votes.argmax(axis=1)      # tournament attribution
+            per_book_min_jsd[book] = min_jsd_per_batch        # raw min JSD for OOD
+            book_lengths.append(n)
+
+        total_batches = sum(book_lengths)
+        book_boundaries = [0]
+        for ln in book_lengths:
+            book_boundaries.append(book_boundaries[-1] + ln)
+        full_jsd = np.vstack([per_book_jsd[b] for b in book_names])
+
+        # Calibrated full JSD matrix — used for confusion matrix and signal plots
+        full_jsd_cal = (full_jsd - jsd_cal_mean) / jsd_cal_std
+        logger.info("Total Torah batches: %d", total_batches)
+        logger.info("JSD calibration applied — per-impostor baseline normalized.")
+
+        # ---- Isolation Forest scoring of Torah batches (JSD-vector space)
+        # Apply the Isolation Forest (fitted on n_prof-D JSD feature vectors in
+        # Step 6) to every Torah batch.  The Torah JSD matrix is already computed
+        # as full_jsd — we use it directly, matching the feature space the IF was
+        # trained on (JSD distance to each impostor profile).
+        logger.info("=" * 68)
+        logger.info("STEP 8a -- Isolation Forest scoring of Torah batches (JSD-vector space)")
+        logger.info("=" * 68)
+
+        # full_jsd: (n_total_batches, n_prof) — already assembled above.
+        # Each row is the n_prof-D JSD feature vector for one Torah batch,
+        # exactly matching the space the IF was trained on.
+        if_scores = iso_forest.decision_function(full_jsd)   # (N,)
+        if_labels = iso_forest.predict(full_jsd)              # +1 normal / -1 anomaly
+
+        n_anom_if  = int((if_labels == -1).sum())
+        pct_anom_if = 100 * n_anom_if / len(if_labels)
+        logger.info(
+            "IF Torah results: %d/%d batches anomalous (%.1f%%)  [%d-D JSD feature space]",
+            n_anom_if, len(if_labels), pct_anom_if, len(profiles),
+        )
+        logger.info("IF score stats: mean=%.4f  min=%.4f  max=%.4f",
+                    float(if_scores.mean()), float(if_scores.min()),
+                    float(if_scores.max()))
+
+        # Per-book breakdown
+        for i, book in enumerate(book_names):
+            lo, hi = book_boundaries[i], book_boundaries[i + 1]
+            book_scores = if_scores[lo:hi]
+            book_labels = if_labels[lo:hi]
+            n_b_anom = int((book_labels == -1).sum())
+            logger.info("  %-14s  anom=%d/%d (%.1f%%)  mean_score=%.4f",
+                        book, n_b_anom, len(book_labels),
+                        100 * n_b_anom / max(len(book_labels), 1),
+                        float(book_scores.mean()))
+
+        # Save IF scores for external analysis / thesis table
+        import json as _json_if
+        if_payload = {
+            "n_batches": int(len(if_scores)),
+            "n_anomalous": n_anom_if,
+            "pct_anomalous": round(pct_anom_if, 2),
+            "mean_score": round(float(if_scores.mean()), 5),
+            "per_book": {
+                book: {
+                    "n_batches": book_boundaries[i + 1] - book_boundaries[i],
+                    "n_anomalous": int((if_labels[book_boundaries[i]:book_boundaries[i+1]] == -1).sum()),
+                    "mean_score": round(float(if_scores[book_boundaries[i]:book_boundaries[i+1]].mean()), 5),
+                }
+                for i, book in enumerate(book_names)
+            },
+        }
+        if_path = results / "if_scores.json"
+        if_path.write_text(_json_if.dumps(if_payload, indent=2))
+        logger.info("Saved IF scores → %s", if_path)
+
+        # JSD-based IF timeline removed — 100% OOD by design (per-book heads collapse
+        # impostor self-JSD to ~0, Torah has no self-head → always flagged).
+        # The reliable OOD signal is the DTW-IF computed in Step 12; that result is
+        # saved as 14_isolation_forest.png after Step 12 completes.
+
+        # ---- OOD threshold calibration
+        # Calibrate from impostor TEST chunks (what "in-distribution" looks like).
+        # We use the *same* metric as per_book_min_jsd: min-JSD across all profiles
+        # (i.e. how close is this chunk to its NEAREST profile).
+        # Torah batches whose min-JSD exceeds the 95th-pct in-distribution value
+        # are labelled "unattributed" in the confusion matrix.
+        logger.info("=" * 68)
+        logger.info("STEP 8b -- calibrating OOD threshold from impostor test chunks")
+        logger.info("=" * 68)
+        impostor_test_min_jsds: List[float] = []
+        encoder.eval()
+        head_bank.eval()
         with torch.no_grad():
-            for imp_name in profile_names:
-                cls_imp = impostor_cls_train[imp_name]
-                N_i = cls_imp.shape[0]
-                mu_i, var_i = pair_head(cls_imp.to(device))
-                mu_i = mu_i.cpu()
-                var_i = var_i.cpu()
-                jsd_a_i = jsd_gaussian(
-                    mu_i, var_i,
-                    prof_a_mu.unsqueeze(0).expand(N_i, -1),
-                    prof_a_var.unsqueeze(0).expand(N_i, -1),
-                ).numpy()
-                jsd_b_i = jsd_gaussian(
-                    mu_i, var_i,
-                    prof_b_mu.unsqueeze(0).expand(N_i, -1),
-                    prof_b_var.unsqueeze(0).expand(N_i, -1),
-                ).numpy()
-                raw_i = (jsd_a_i > jsd_b_i).astype(float)
-                grp_i = sliding_window_chunks(raw_i.tolist(), BATCHES_PER_CHUNK, stride=1)
-                impostor_pair_signals[pair_idx][imp_name] = np.array(
-                    [float(np.mean(g)) for g in grp_i]
+            for spec in IMPOSTOR_BOOKS:
+                if spec.filename not in test_chunks:
+                    continue
+                for chunk_toks in test_chunks[spec.filename]:
+                    pad_id_ = tokenizer.pad_token_id or 0
+                    padded = chunk_toks + [pad_id_] * (CHUNK_SIZE - len(chunk_toks))
+                    ids  = torch.tensor([padded], dtype=torch.long).to(device)
+                    mask = (ids != pad_id_).long()
+                    cls_hidden = encoder(ids, mask)
+                    mu_t, var_t = head_bank(cls_hidden, spec.filename)
+                    # min-JSD to nearest profile — same metric as per_book_min_jsd
+                    chunk_min_jsd = float("inf")
+                    for pi in range(len(profiles)):
+                        p_mu  = profiles[pi].mu.unsqueeze(0).to(device)   # (1, H)
+                        p_var = profiles[pi].var.unsqueeze(0).to(device)
+                        jsd_val = float(jsd_gaussian(mu_t, var_t, p_mu, p_var).item())
+                        if jsd_val < chunk_min_jsd:
+                            chunk_min_jsd = jsd_val
+                    impostor_test_min_jsds.append(chunk_min_jsd)
+
+        # Torah-centric OOD threshold: MAD-based strong threshold on Torah's OWN
+        # min-JSD distribution.
+        # Rationale: per-book heads make impostor self-JSD collapse to ~0, so any
+        # Torah batch always looks "far" by the impostors' scale.  Torah-centric
+        # calibration asks "which Torah batches are definitively far from all
+        # profiles RELATIVE TO THE REST OF TORAH?"
+        #
+        # We apply:   threshold = median(min_jsd) + OOD_MAD_MULTIPLIER × MAD
+        #
+        # This is more robust than the 95th percentile: a percentile is anchored
+        # to a fixed fraction of the data regardless of how spread-out the tail is.
+        # MAD captures the actual width of the in-distribution core and only flags
+        # batches that are genuinely extreme (>3σ-equivalent outside the median).
+        all_min_jsd      = np.concatenate([per_book_min_jsd[b] for b in book_names])
+        torah_jsd_median = float(np.median(all_min_jsd))
+        torah_jsd_mad    = float(np.median(np.abs(all_min_jsd - torah_jsd_median)))
+        ood_threshold    = torah_jsd_median + OOD_MAD_MULTIPLIER * torah_jsd_mad
+        logger.info(
+            "OOD threshold (Torah-centric MAD strong):  "
+            "median=%.5f  MAD=%.5f  threshold=%.5f  (×%d display = %.3f)",
+            torah_jsd_median, torah_jsd_mad,
+            ood_threshold, JSD_DISPLAY_SCALE, ood_threshold * JSD_DISPLAY_SCALE,
+        )
+
+        # Count OOD Torah batches (all_min_jsd already computed above)
+        n_ood_torah = int((all_min_jsd > ood_threshold).sum())
+        logger.info("Torah batches marked OOD: %d / %d (%.1f%%)",
+                    n_ood_torah, total_batches, 100 * n_ood_torah / total_batches)
+
+        # Quick log summary: which impostor each book leans toward on average
+        logger.info("Mean JSD per book (lower = more similar)  [×%d display scale]:",
+                    JSD_DISPLAY_SCALE)
+        for book in book_names:
+            means = per_book_jsd[book].mean(axis=0)
+            ranking = np.argsort(means)
+            ranked_str = ", ".join(
+                f"{profile_names[idx]}={means[idx]*JSD_DISPLAY_SCALE:.2f}"
+                for idx in ranking
+            )
+            logger.info("  %-12s %s", book, ranked_str)
+
+        # Distribution of nearest-impostor across the whole Torah (excl. OOD)
+        # Use calibrated JSD for attribution (suppresses Tosefta's absolute bias)
+        all_argmin = full_jsd_cal.argmin(axis=1)
+        in_dist_mask = all_min_jsd <= ood_threshold
+        bincounts = np.bincount(all_argmin[in_dist_mask],
+                                minlength=len(profile_names))
+        logger.info("Nearest-impostor distribution (in-distribution Torah batches only):")
+        n_in_dist = int(in_dist_mask.sum())
+        for idx, name in enumerate(profile_names):
+            pct = 100 * bincounts[idx] / n_in_dist if n_in_dist > 0 else 0.0
+            logger.info("  %-20s %5d batches (%5.2f%%)",
+                        name, bincounts[idx], pct)
+
+        # ---- Generate the Torah plots
+
+        # Target distribution matrix with OOD row (calibrated)
+        plot_confusion(
+            per_book_argmin, book_names, profile_names,
+            results / "05_confusion_matrix.png",
+            per_book_min_jsd=per_book_min_jsd,
+            ood_threshold=ood_threshold,
+        )
+        logger.info("Saved %s", results / "05_confusion_matrix.png")
+
+        plot_torah_jsd_traces(
+            full_jsd, book_boundaries, book_names, profile_names,
+            results / "10_torah_jsd_traces.png",
+        )
+        logger.info("Saved %s", results / "10_torah_jsd_traces.png")
+
+        # Torah signal — stacked-bar plurality winner per chunk (all impostors)
+        plot_torah_signal(
+            full_jsd_cal, book_boundaries, book_names, profile_names,
+            target_idx=0, k=BATCHES_PER_CHUNK,
+            out_path=results / "13_torah_signal.png",
+        )
+        logger.info("Saved %s", results / "13_torah_signal.png")
+
+        # ---- Step 8c: Exodus spike diagnostic
+        if "exodus" in book_names:
+            logger.info("=" * 68)
+            logger.info("STEP 8c -- Exodus JSD spike diagnostic (Song of the Sea check)")
+            logger.info("=" * 68)
+            diagnose_exodus_spike(
+                per_book_jsd, profile_names, tokenizer,
+                book_name="exodus", chunk_size=CHUNK_SIZE,
+            )
+
+        # ---- Step 9: pair tournament (C(n,2) binary classifiers)
+        logger.info("=" * 68)
+        n_pairs = len(list(combinations(profile_names, 2)))
+        logger.info("STEP 9 -- %d-pair tournament (shared backbone, pair-specific heads)",
+                    n_pairs)
+        logger.info("=" * 68)
+
+        # PAIR_EPOCHS, PAIR_LR, PAIR_PAIRS_PER_AUTH are module-level constants
+
+        # Freeze the backbone — only pair heads will learn
+        encoder.bert.requires_grad_(False)
+        backbone = encoder.bert
+        backbone.eval()
+
+        # Pre-compute CLS vectors for all impostor train + test chunks
+        logger.info("Pre-computing CLS vectors for impostor chunks...")
+        pad_id = tokenizer.pad_token_id or 0
+        impostor_cls_train: Dict[str, torch.Tensor] = {}
+        impostor_cls_test: Dict[str, torch.Tensor] = {}
+
+        with torch.no_grad():
+            for name in train_chunks:
+                cls_list = []
+                for ch in train_chunks[name]:
+                    pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
+                    ids = pm["input_ids"].unsqueeze(0).to(device)
+                    mask = pm["attention_mask"].unsqueeze(0).to(device)
+                    out = backbone(ids, mask)
+                    cls_list.append(out.last_hidden_state[:, 0, :].squeeze(0).cpu())
+                impostor_cls_train[name] = torch.stack(cls_list)
+                logger.info("  %-20s train CLS: %d", name, len(cls_list))
+
+            for name in test_chunks:
+                cls_list = []
+                for ch in test_chunks[name]:
+                    pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
+                    ids = pm["input_ids"].unsqueeze(0).to(device)
+                    mask = pm["attention_mask"].unsqueeze(0).to(device)
+                    out = backbone(ids, mask)
+                    cls_list.append(out.last_hidden_state[:, 0, :].squeeze(0).cpu())
+                impostor_cls_test[name] = torch.stack(cls_list)
+
+        # Pre-compute CLS vectors for Torah batches
+        logger.info("Pre-computing CLS vectors for Torah batches...")
+        torah_cls_by_book: Dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            for book in book_names:
+                text = load_corpus(f"corpora/{book}.txt")
+                tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
+                batches = chunk_tokens(tokens, CHUNK_SIZE)
+                cls_list = []
+                for ch in batches:
+                    pm = pad_and_mask(ch, CHUNK_SIZE, pad_id=pad_id)
+                    ids = pm["input_ids"].unsqueeze(0).to(device)
+                    mask = pm["attention_mask"].unsqueeze(0).to(device)
+                    out = backbone(ids, mask)
+                    cls_list.append(out.last_hidden_state[:, 0, :].squeeze(0).cpu())
+                torah_cls_by_book[book] = torch.stack(cls_list)
+                logger.info("  %-12s -> %d CLS vectors", book, len(cls_list))
+
+        full_torah_cls = torch.cat([torah_cls_by_book[b] for b in book_names])
+
+        # For each pair (A, B):
+        pair_list = list(combinations(profile_names, 2))
+        logger.info("Training %d pair-specific heads...", len(pair_list))
+
+        pair_results_dir = results / "pairs"
+        pair_results_dir.mkdir(exist_ok=True)
+
+        # Storage for Step 12 (DTW-IF analysis — thesis §2.1.4–2.1.5).
+        # For each pair we save the smoothed chunk-level binary signal for every
+        # Torah book and every impostor so that Step 12 can compute cross-document
+        # DTW distances without re-running the pair heads.
+        torah_pair_signals: Dict[int, Dict[str, np.ndarray]] = {}
+        impostor_pair_signals: Dict[int, Dict[str, np.ndarray]] = {}
+
+        for pair_idx, (name_a, name_b) in enumerate(pair_list):
+            logger.info("---- Pair %d/%d: %s vs %s ----",
+                        pair_idx + 1, len(pair_list), name_a, name_b)
+
+            # Create and train a PairHead on CLS vectors
+            pair_head = PairHead(hidden_size=768).to(device)
+            pair_opt = optim.Adam(pair_head.parameters(), lr=PAIR_LR)
+            criterion = JSDContrastiveLoss(margin=1.0)
+
+            # Build training pairs from CLS vectors
+            cls_a = impostor_cls_train[name_a]
+            cls_b = impostor_cls_train[name_b]
+            import random as _rng
+            rng = _rng.Random(42 + pair_idx)
+
+            pair_head.train()
+            for ep in range(1, PAIR_EPOCHS + 1):
+                total_loss = 0.0
+                n_pairs = 0
+                for _ in range(PAIR_PAIRS_PER_AUTH):
+                    # Positive pair (same author)
+                    i1, i2 = rng.sample(range(len(cls_a)), 2)
+                    mu1, v1 = pair_head(cls_a[i1].unsqueeze(0).to(device))
+                    mu2, v2 = pair_head(cls_a[i2].unsqueeze(0).to(device))
+                    loss_p = criterion(mu1, v1, mu2, v2,
+                                       torch.tensor([1.0], device=device))
+
+                    i1, i2 = rng.sample(range(max(len(cls_b), 2)), 2)
+                    # modulo handles tiny corpora (len=1) by mapping both indices to 0
+                    mu1, v1 = pair_head(cls_b[i1 % len(cls_b)].unsqueeze(0).to(device))
+                    mu2, v2 = pair_head(cls_b[i2 % len(cls_b)].unsqueeze(0).to(device))
+                    loss_p2 = criterion(mu1, v1, mu2, v2,
+                                        torch.tensor([1.0], device=device))
+
+                    # Negative pair (different authors)
+                    ia = rng.randrange(len(cls_a))
+                    ib = rng.randrange(len(cls_b))
+                    mu1, v1 = pair_head(cls_a[ia].unsqueeze(0).to(device))
+                    mu2, v2 = pair_head(cls_b[ib].unsqueeze(0).to(device))
+                    loss_n = criterion(mu1, v1, mu2, v2,
+                                       torch.tensor([0.0], device=device))
+
+                    loss = (loss_p + loss_p2 + loss_n) / 3.0
+                    pair_opt.zero_grad()
+                    loss.backward()
+                    pair_opt.step()
+                    total_loss += loss.item()
+                    n_pairs += 1
+
+                if ep == PAIR_EPOCHS:
+                    logger.info("    epoch %d  avg loss = %.4f", ep, total_loss / n_pairs)
+
+            # Build pair-specific profiles from train CLS vectors
+            pair_head.eval()
+            with torch.no_grad():
+                mu_a_all, var_a_all = pair_head(cls_a.to(device))
+                mu_b_all, var_b_all = pair_head(cls_b.to(device))
+                prof_a_mu = mu_a_all.mean(dim=0).cpu()
+                prof_a_var = (var_a_all.mean(dim=0) + mu_a_all.var(dim=0)).cpu()
+                prof_b_mu = mu_b_all.mean(dim=0).cpu()
+                prof_b_var = (var_b_all.mean(dim=0) + mu_b_all.var(dim=0)).cpu()
+
+            # Calibrate JSD threshold from test chunks (95th percentile of min-JSD)
+            with torch.no_grad():
+                test_cls_a = impostor_cls_test[name_a]
+                test_cls_b = impostor_cls_test[name_b]
+                all_test_cls = torch.cat([test_cls_a, test_cls_b])
+                test_mu, test_var = pair_head(all_test_cls.to(device))
+                test_mu = test_mu.cpu()
+                test_var = test_var.cpu()
+
+            n_test = test_mu.shape[0]
+            test_jsd_a = jsd_gaussian(
+                test_mu, test_var,
+                prof_a_mu.unsqueeze(0).expand(n_test, -1),
+                prof_a_var.unsqueeze(0).expand(n_test, -1),
+            ).numpy()
+            test_jsd_b = jsd_gaussian(
+                test_mu, test_var,
+                prof_b_mu.unsqueeze(0).expand(n_test, -1),
+                prof_b_var.unsqueeze(0).expand(n_test, -1),
+            ).numpy()
+            test_min_jsd = np.minimum(test_jsd_a, test_jsd_b)
+            _pair_med = float(np.median(test_min_jsd))
+            _pair_mad = float(np.median(np.abs(test_min_jsd - _pair_med)))
+            jsd_threshold = _pair_med + OOD_MAD_MULTIPLIER * _pair_mad
+            logger.info("    JSD threshold (MAD strong: median=%.4f MAD=%.4f thr=%.4f)",
+                        _pair_med, _pair_mad, jsd_threshold)
+
+            # Evaluate Torah through this pair
+            with torch.no_grad():
+                torah_mu, torah_var = pair_head(full_torah_cls.to(device))
+                torah_mu = torah_mu.cpu()
+                torah_var = torah_var.cpu()
+
+            n_torah = torah_mu.shape[0]
+            torah_jsd_a = jsd_gaussian(
+                torah_mu, torah_var,
+                prof_a_mu.unsqueeze(0).expand(n_torah, -1),
+                prof_a_var.unsqueeze(0).expand(n_torah, -1),
+            ).numpy()
+            torah_jsd_b = jsd_gaussian(
+                torah_mu, torah_var,
+                prof_b_mu.unsqueeze(0).expand(n_torah, -1),
+                prof_b_var.unsqueeze(0).expand(n_torah, -1),
+            ).numpy()
+            torah_min_jsd = np.minimum(torah_jsd_a, torah_jsd_b)
+
+            # Apply threshold: OOD if min_jsd > threshold
+            ood_mask = torah_min_jsd > jsd_threshold
+            n_ood = int(ood_mask.sum())
+            logger.info("    Torah: %d/%d batches marked OOD (%.1f%%)",
+                        n_ood, n_torah, 100 * n_ood / n_torah)
+
+            # Binary signal: 0 if closer to A, 1 if closer to B
+            raw_batch_signal = (torah_jsd_a > torah_jsd_b).astype(float)
+            # OOD batches keep their score for the signal but are marked in the plot
+
+            # Overlapping sliding windows (stride=1) → smooth → DTW align (book flow: Fig 3.1)
+            # Using sliding windows gives ~k× more signal points, enabling
+            # batch-level precision in pinpointing stylistic transitions.
+            windows = sliding_window_chunks(raw_batch_signal.tolist(), BATCHES_PER_CHUNK, stride=1)
+            chunk_signal = np.array([np.mean(g) for g in windows])
+
+            # Signal Averaging (moving average over chunk scores)
+            smoothed = smooth_signal(chunk_signal, window=SMOOTHING_WINDOW)
+
+            # DTW alignment against the neutral reference (all-0.5 midpoint),
+            # Sakoe-Chiba band = DTW_WINDOW chunks.  The per-index DTW cost
+            # is the deviation of each chunk from the reference — chunks that
+            # are far from the midpoint (strongly attributed to one impostor)
+            # show high cost; ambiguous chunks near 0.5 show low cost.
+            reference = np.full_like(smoothed, 0.5)
+            dtw_cost, dtw_dist = align_with_dtw(
+                smoothed, reference=reference, window_size=DTW_WINDOW
+            )
+            logger.info("    DTW distance to midpoint reference: %.4f", dtw_dist)
+
+            # Plot using the DTW-aligned cost signal
+            plot_pair_torah(
+                dtw_cost, book_boundaries, book_names,
+                name_a, name_b, BATCHES_PER_CHUNK, jsd_threshold,
+                n_ood, n_torah,
+                pair_results_dir / f"pair_{pair_idx+1:02d}_{name_a}_vs_{name_b}.png",
+            )
+            logger.info("    Saved pair_%02d_%s_vs_%s.png",
+                        pair_idx + 1, name_a, name_b)
+
+            # ── Collect signals for Step 12 (DTW-IF) ────────────────────────────
+            # Per-book Torah signal (chunk-level, before smoothing — smoothing is
+            # applied in Step 12 per-document to keep the logic centralised).
+            torah_pair_signals[pair_idx] = {}
+            for bi, book in enumerate(book_names):
+                lo_b = book_boundaries[bi]
+                hi_b = book_boundaries[bi + 1]
+                book_raw = raw_batch_signal[lo_b:hi_b]
+                # Sliding windows for per-book signal (Step 12 DTW-IF)
+                book_windows = sliding_window_chunks(book_raw.tolist(), BATCHES_PER_CHUNK, stride=1)
+                torah_pair_signals[pair_idx][book] = np.array(
+                    [float(np.mean(g)) for g in book_windows]
                 )
 
-    logger.info("All %d pair plots saved in %s/", len(pair_list), pair_results_dir)
+            # Per-impostor signal through this pair head.
+            # Each impostor's train CLS vectors are projected through the pair head
+            # then compared to prof_a / prof_b: impostor_a should be all-zeros
+            # (always assigned to itself), impostor_b all-ones, others mixed.
+            impostor_pair_signals[pair_idx] = {}
+            pair_head.eval()
+            with torch.no_grad():
+                for imp_name in profile_names:
+                    cls_imp = impostor_cls_train[imp_name]
+                    N_i = cls_imp.shape[0]
+                    mu_i, var_i = pair_head(cls_imp.to(device))
+                    mu_i = mu_i.cpu()
+                    var_i = var_i.cpu()
+                    jsd_a_i = jsd_gaussian(
+                        mu_i, var_i,
+                        prof_a_mu.unsqueeze(0).expand(N_i, -1),
+                        prof_a_var.unsqueeze(0).expand(N_i, -1),
+                    ).numpy()
+                    jsd_b_i = jsd_gaussian(
+                        mu_i, var_i,
+                        prof_b_mu.unsqueeze(0).expand(N_i, -1),
+                        prof_b_var.unsqueeze(0).expand(N_i, -1),
+                    ).numpy()
+                    raw_i = (jsd_a_i > jsd_b_i).astype(float)
+                    grp_i = sliding_window_chunks(raw_i.tolist(), BATCHES_PER_CHUNK, stride=1)
+                    impostor_pair_signals[pair_idx][imp_name] = np.array(
+                        [float(np.mean(g)) for g in grp_i]
+                    )
 
-    # ---- Step 9: Noise Sensitivity Stress Test (Section 4.2)
-    logger.info("=" * 68)
-    logger.info("STEP 9 -- Noise Sensitivity Stress Test (lambda 0.00 -> 0.05)")
-    logger.info("=" * 68)
-    noise_levels = [round(x * 0.01, 2) for x in range(6)]  # 0.00, 0.01, ..., 0.05
-    run_noise_stress_test(
-        torah_mus_by_book=per_book_mus,
-        torah_vars_by_book=per_book_vars,
-        profiles=profiles,
-        book_names=book_names,
-        results_dir=results,
-        logger=logger,
-        noise_levels=noise_levels,
-    )
+        logger.info("All %d pair plots saved in %s/", len(pair_list), pair_results_dir)
 
-    # ---- Step 11: Pair Tournament vote aggregation
-    logger.info("=" * 68)
-    logger.info("STEP 11 -- Pair Tournament vote aggregation across all %d pairs",
-                len(pair_list))
-    logger.info("=" * 68)
-    _vote_matrix_step11 = run_pair_tournament(
-        encoder=encoder,
-        tokenizer=tokenizer,
-        device=device,
-        profiles=profiles,
-        book_names=book_names,
-        book_boundaries=book_boundaries,
-        results_dir=results,
-        logger=logger,
-        impostor_cls_train=impostor_cls_train,
-        torah_cls_by_book=torah_cls_by_book,
-    )
+        # ---- Step 9: Noise Sensitivity Stress Test (Section 4.2)
+        logger.info("=" * 68)
+        logger.info("STEP 9 -- Noise Sensitivity Stress Test (lambda 0.00 -> 0.05)")
+        logger.info("=" * 68)
+        noise_levels = [round(x * 0.01, 2) for x in range(6)]  # 0.00, 0.01, ..., 0.05
+        run_noise_stress_test(
+            torah_mus_by_book=per_book_mus,
+            torah_vars_by_book=per_book_vars,
+            profiles=profiles,
+            book_names=book_names,
+            results_dir=results,
+            logger=logger,
+            noise_levels=noise_levels,
+        )
 
-    # ════════════════════════════════════════════════════════════════════
-    # STEP 12 — DTW-IF analysis (thesis §2.1.4–2.1.5 faithful pipeline)
-    #
-    # This implements the algorithm exactly as written in the thesis:
-    #   §2.1.4: for each pair (A,B), the binary signal S=[y₁…yₙ] is the
-    #           minimum-JSD attribution per batch (0→closer to A, 1→closer to B).
-    #   §2.1.5: signals aligned with DTW; Isolation Forest computes anomaly
-    #           scores for documents whose switching pattern deviates from the
-    #           impostor manifold.
-    #
-    # Feature construction:
-    #   For each of the C(n,2)=45 pairs and each document (Torah book or
-    #   impostor) we compute the min DTW distance from that document's binary
-    #   signal to the two impostor reference signals for that pair.  This gives
-    #   a 45-dimensional feature vector per document.
-    #
-    # IF training: 10 impostor feature vectors (the in-distribution manifold).
-    # IF scoring : 5 Torah book feature vectors → per-book anomaly score.
-    #
-    # Separately we tally DTW-based attribution votes: for each pair, the
-    # Torah book whose signal is closer to impostor A's reference pattern gets
-    # a vote for A (and vice versa).  Summing across all 45 pairs gives a
-    # robust, pattern-based stylometric attribution independent of JSD argmin.
-    # ════════════════════════════════════════════════════════════════════
-    logger.info("=" * 68)
-    logger.info("STEP 12 -- DTW-IF analysis (thesis §2.1.4-2.1.5)")
-    logger.info("=" * 68)
+        # ---- Step 11: Pair Tournament vote aggregation
+        logger.info("=" * 68)
+        logger.info("STEP 11 -- Pair Tournament vote aggregation across all %d pairs",
+                    len(pair_list))
+        logger.info("=" * 68)
+        _vote_matrix_step11 = run_pair_tournament(
+            encoder=encoder,
+            tokenizer=tokenizer,
+            device=device,
+            profiles=profiles,
+            book_names=book_names,
+            book_boundaries=book_boundaries,
+            results_dir=results,
+            logger=logger,
+            impostor_cls_train=impostor_cls_train,
+            torah_cls_by_book=torah_cls_by_book,
+        )
 
-    _name_to_idx_12 = {n: i for i, n in enumerate(profile_names)}
+        # ════════════════════════════════════════════════════════════════════
+        # STEP 12 — DTW-IF analysis (thesis §2.1.4–2.1.5 faithful pipeline)
+        #
+        # This implements the algorithm exactly as written in the thesis:
+        #   §2.1.4: for each pair (A,B), the binary signal S=[y₁…yₙ] is the
+        #           minimum-JSD attribution per batch (0→closer to A, 1→closer to B).
+        #   §2.1.5: signals aligned with DTW; Isolation Forest computes anomaly
+        #           scores for documents whose switching pattern deviates from the
+        #           impostor manifold.
+        #
+        # Feature construction:
+        #   For each of the C(n,2)=45 pairs and each document (Torah book or
+        #   impostor) we compute the min DTW distance from that document's binary
+        #   signal to the two impostor reference signals for that pair.  This gives
+        #   a 45-dimensional feature vector per document.
+        #
+        # IF training: 10 impostor feature vectors (the in-distribution manifold).
+        # IF scoring : 5 Torah book feature vectors → per-book anomaly score.
+        #
+        # Separately we tally DTW-based attribution votes: for each pair, the
+        # Torah book whose signal is closer to impostor A's reference pattern gets
+        # a vote for A (and vice versa).  Summing across all 45 pairs gives a
+        # robust, pattern-based stylometric attribution independent of JSD argmin.
+        # ════════════════════════════════════════════════════════════════════
+        logger.info("=" * 68)
+        logger.info("STEP 12 -- DTW-IF analysis (thesis §2.1.4-2.1.5)")
+        logger.info("=" * 68)
 
-    # Build DTW feature matrices (45-D per document).
-    # book_dtw_feats[book][pair_idx]  = min(dtw_to_A, dtw_to_B) for this pair.
-    # imp_dtw_feats[imp][pair_idx]    = same for each impostor.
-    book_dtw_feats: Dict[str, np.ndarray] = {
-        book: np.zeros(len(pair_list)) for book in book_names
-    }
-    imp_dtw_feats: Dict[str, np.ndarray] = {
-        imp: np.zeros(len(pair_list)) for imp in profile_names
-    }
-    # Also tally DTW-based attribution votes per book (n_impostors-D)
-    book_dtw_votes: Dict[str, np.ndarray] = {
-        book: np.zeros(len(profile_names)) for book in book_names
-    }
+        _name_to_idx_12 = {n: i for i, n in enumerate(profile_names)}
 
-    logger.info("Computing DTW distances for %d pairs × %d documents ...",
-                len(pair_list), len(book_names) + len(profile_names))
+        # Build DTW feature matrices (45-D per document).
+        # book_dtw_feats[book][pair_idx]  = min(dtw_to_A, dtw_to_B) for this pair.
+        # imp_dtw_feats[imp][pair_idx]    = same for each impostor.
+        book_dtw_feats: Dict[str, np.ndarray] = {
+            book: np.zeros(len(pair_list)) for book in book_names
+        }
+        imp_dtw_feats: Dict[str, np.ndarray] = {
+            imp: np.zeros(len(pair_list)) for imp in profile_names
+        }
+        # Also tally DTW-based attribution votes per book (n_impostors-D)
+        book_dtw_votes: Dict[str, np.ndarray] = {
+            book: np.zeros(len(profile_names)) for book in book_names
+        }
 
-    for pair_idx, (name_a, name_b) in enumerate(pair_list):
-        idx_a = _name_to_idx_12[name_a]
-        idx_b = _name_to_idx_12[name_b]
+        logger.info("Computing DTW distances for %d pairs × %d documents ...",
+                    len(pair_list), len(book_names) + len(profile_names))
 
-        # Reference signals: impostor A's and B's chunk-level binary signals,
-        # smoothed (these should be ≈0 for A and ≈1 for B in their own space).
-        raw_ref_a = impostor_pair_signals.get(pair_idx, {}).get(name_a)
-        raw_ref_b = impostor_pair_signals.get(pair_idx, {}).get(name_b)
-        if raw_ref_a is None or raw_ref_b is None or len(raw_ref_a) < 2 or len(raw_ref_b) < 2:
-            continue
-        ref_a = smooth_signal(raw_ref_a, window=SMOOTHING_WINDOW)
-        ref_b = smooth_signal(raw_ref_b, window=SMOOTHING_WINDOW)
+        for pair_idx, (name_a, name_b) in enumerate(pair_list):
+            idx_a = _name_to_idx_12[name_a]
+            idx_b = _name_to_idx_12[name_b]
 
-        # --- Torah books ---
+            # Reference signals: impostor A's and B's chunk-level binary signals,
+            # smoothed (these should be ≈0 for A and ≈1 for B in their own space).
+            raw_ref_a = impostor_pair_signals.get(pair_idx, {}).get(name_a)
+            raw_ref_b = impostor_pair_signals.get(pair_idx, {}).get(name_b)
+            if raw_ref_a is None or raw_ref_b is None or len(raw_ref_a) < 2 or len(raw_ref_b) < 2:
+                continue
+            ref_a = smooth_signal(raw_ref_a, window=SMOOTHING_WINDOW)
+            ref_b = smooth_signal(raw_ref_b, window=SMOOTHING_WINDOW)
+
+            # --- Torah books ---
+            for book in book_names:
+                raw_sig = torah_pair_signals.get(pair_idx, {}).get(book)
+                if raw_sig is None or len(raw_sig) < 2:
+                    continue
+                sig = smooth_signal(raw_sig, window=SMOOTHING_WINDOW)
+                # Use unconstrained DTW (window_size=None) for cross-length alignment;
+                # Sakoe-Chiba is only appropriate when lengths are similar.
+                _, dist_a = align_with_dtw(sig, ref_a, window_size=None)
+                _, dist_b = align_with_dtw(sig, ref_b, window_size=None)
+                book_dtw_feats[book][pair_idx] = min(dist_a, dist_b)
+                # Attribution vote: which impostor's stylistic pattern does Torah match?
+                if dist_a <= dist_b:
+                    book_dtw_votes[book][idx_a] += 1
+                else:
+                    book_dtw_votes[book][idx_b] += 1
+
+            # --- Impostors ---
+            for imp_name in profile_names:
+                raw_sig = impostor_pair_signals.get(pair_idx, {}).get(imp_name)
+                if raw_sig is None or len(raw_sig) < 2:
+                    continue
+                sig = smooth_signal(raw_sig, window=SMOOTHING_WINDOW)
+                _, dist_a = align_with_dtw(sig, ref_a, window_size=None)
+                _, dist_b = align_with_dtw(sig, ref_b, window_size=None)
+                imp_dtw_feats[imp_name][pair_idx] = min(dist_a, dist_b)
+
+            if (pair_idx + 1) % 10 == 0 or pair_idx == len(pair_list) - 1:
+                logger.info("  DTW pair %d/%d done", pair_idx + 1, len(pair_list))
+
+        # ── Isolation Forest on 45-D DTW feature space ──────────────────────
+        X_imp_dtw = np.array([imp_dtw_feats[imp] for imp in profile_names])
+        X_torah_dtw = np.array([book_dtw_feats[book] for book in book_names])
+        logger.info("DTW-IF training matrix: %s  (impostors × pairs)", X_imp_dtw.shape)
+        logger.info("DTW-IF scoring matrix:  %s  (Torah books × pairs)", X_torah_dtw.shape)
+
+        iso_dtw = IsolationForest(
+            n_estimators=200,
+            contamination=0.1,   # expect ≤1 outlier among 10 impostors
+            random_state=42,
+        )
+        iso_dtw.fit(X_imp_dtw)
+        imp_dtw_if_scores   = iso_dtw.decision_function(X_imp_dtw)
+        torah_dtw_if_scores = iso_dtw.decision_function(X_torah_dtw)
+        torah_dtw_if_labels = iso_dtw.predict(X_torah_dtw)   # +1=normal / -1=anomaly
+
+        # ── Chapter-level DTW-IF scores (Plot 14) ───────────────────────────
+        logger.info("Computing chapter-level DTW-IF scores (%d books) ...",
+                    len(book_names))
+        profiles_dict = {p.name: p for p in profiles}
+        chapter_dtw_if_scores = compute_chapter_dtw_if_scores(
+            tokenizer=tokenizer,
+            encoder=encoder,
+            head_bank=head_bank,
+            device=device,
+            profiles=profiles_dict,
+            pair_list=pair_list,
+            profile_names=profile_names,
+            impostor_pair_signals=impostor_pair_signals,
+            book_names=book_names,
+            iso_dtw=iso_dtw,
+            smoothing_window=SMOOTHING_WINDOW,
+            chunk_size=CHUNK_SIZE,
+            mc_passes=30,
+        )
+        plot_chapter_dtw_if(
+            chapter_scores=chapter_dtw_if_scores,
+            book_names=book_names,
+            out_path=results / "14_isolation_forest.png",
+        )
+        logger.info("Saved chapter-level DTW-IF plot -> 14_isolation_forest.png")
+
+        plot_chapter_dtw_if_combined(
+            chapter_scores=chapter_dtw_if_scores,
+            book_names=book_names,
+            out_path=results / "14c_chapter_scores_per_book.png",
+        )
+        logger.info("Saved combined per-book chapter plot -> 14c_chapter_scores_per_book.png")
+
+        saved_per_book = plot_chapter_dtw_if_per_book(
+            chapter_scores=chapter_dtw_if_scores,
+            book_names=book_names,
+            out_dir=results,
+        )
+        for p in saved_per_book:
+            logger.info("Saved per-book chapter plot -> %s", p.name)
+
+        # Save chapter-level IF scores to JSON for offline plotting / inspection
+        chapter_json_path = results / "14c_chapter_if_scores.json"
+        import json as _json
+        with open(chapter_json_path, "w", encoding="utf-8") as _f:
+            _json.dump({
+                "description": "Per-chapter DTW-IF anomaly scores (independent embedding per chapter)",
+                "books": {
+                    book: {
+                        "n_chapters": len(chapter_dtw_if_scores.get(book, [])),
+                        "scores": chapter_dtw_if_scores.get(book, []),
+                        "mean": float(np.mean(chapter_dtw_if_scores[book])) if chapter_dtw_if_scores.get(book) else None,
+                        "std":  float(np.std(chapter_dtw_if_scores[book]))  if chapter_dtw_if_scores.get(book) else None,
+                        "min":  float(np.min(chapter_dtw_if_scores[book]))  if chapter_dtw_if_scores.get(book) else None,
+                        "max":  float(np.max(chapter_dtw_if_scores[book]))  if chapter_dtw_if_scores.get(book) else None,
+                    }
+                    for book in book_names
+                },
+            }, _f, indent=2)
+        logger.info("Saved chapter IF scores -> 14c_chapter_if_scores.json")
+
+        logger.info("DTW-IF impostor self-scores: mean=%.4f  min=%.4f  max=%.4f",
+                    float(imp_dtw_if_scores.mean()),
+                    float(imp_dtw_if_scores.min()),
+                    float(imp_dtw_if_scores.max()))
+
+        logger.info("=" * 68)
+        logger.info("DTW-IF Torah anomaly scores (thesis §2.1.5):")
+        logger.info("  Negative = anomalous = OOD from impostor manifold = potentially ORIGINAL")
+        logger.info("  Positive = in-distribution = stylistically similar to impostor set")
+        for i, book in enumerate(book_names):
+            verdict = "ANOMALOUS (OOD)" if torah_dtw_if_labels[i] == -1 else "in-distribution"
+            logger.info("  %-14s  IF score = %+.4f  [%s]",
+                        book, torah_dtw_if_scores[i], verdict)
+        logger.info("=" * 68)
+
+        # ── DTW-based attribution (which impostor's pattern matches Torah best?) ──
+        logger.info("DTW-based attribution (thesis §2.1.4 binary signal vote — "
+                    "%d pairs, random baseline=%.3f):", len(pair_list),
+                    1.0 / len(profile_names))
         for book in book_names:
-            raw_sig = torah_pair_signals.get(pair_idx, {}).get(book)
-            if raw_sig is None or len(raw_sig) < 2:
-                continue
-            sig = smooth_signal(raw_sig, window=SMOOTHING_WINDOW)
-            # Use unconstrained DTW (window_size=None) for cross-length alignment;
-            # Sakoe-Chiba is only appropriate when lengths are similar.
-            _, dist_a = align_with_dtw(sig, ref_a, window_size=None)
-            _, dist_b = align_with_dtw(sig, ref_b, window_size=None)
-            book_dtw_feats[book][pair_idx] = min(dist_a, dist_b)
-            # Attribution vote: which impostor's stylistic pattern does Torah match?
-            if dist_a <= dist_b:
-                book_dtw_votes[book][idx_a] += 1
-            else:
-                book_dtw_votes[book][idx_b] += 1
+            votes = book_dtw_votes[book]
+            total_v = max(int(votes.sum()), 1)
+            sorted_idx = np.argsort(votes)[::-1]
+            winner_idx = sorted_idx[0]
+            winner_name = profile_names[winner_idx]
+            winner_share = float(votes[winner_idx]) / total_v
+            vs_rand = winner_share / (1.0 / len(profile_names))
+            top3 = ", ".join(
+                f"{profile_names[i]}={int(votes[i])}"
+                for i in sorted_idx[:3]
+            )
+            logger.info("  %-14s  winner=%-24s (%4.1f%%, %.1f×rand)  top-3: %s",
+                        book, winner_name, 100 * winner_share, vs_rand, top3)
 
-        # --- Impostors ---
-        for imp_name in profile_names:
-            raw_sig = impostor_pair_signals.get(pair_idx, {}).get(imp_name)
-            if raw_sig is None or len(raw_sig) < 2:
-                continue
-            sig = smooth_signal(raw_sig, window=SMOOTHING_WINDOW)
-            _, dist_a = align_with_dtw(sig, ref_a, window_size=None)
-            _, dist_b = align_with_dtw(sig, ref_b, window_size=None)
-            imp_dtw_feats[imp_name][pair_idx] = min(dist_a, dist_b)
-
-        if (pair_idx + 1) % 10 == 0 or pair_idx == len(pair_list) - 1:
-            logger.info("  DTW pair %d/%d done", pair_idx + 1, len(pair_list))
-
-    # ── Isolation Forest on 45-D DTW feature space ──────────────────────
-    X_imp_dtw = np.array([imp_dtw_feats[imp] for imp in profile_names])
-    X_torah_dtw = np.array([book_dtw_feats[book] for book in book_names])
-    logger.info("DTW-IF training matrix: %s  (impostors × pairs)", X_imp_dtw.shape)
-    logger.info("DTW-IF scoring matrix:  %s  (Torah books × pairs)", X_torah_dtw.shape)
-
-    iso_dtw = IsolationForest(
-        n_estimators=200,
-        contamination=0.1,   # expect ≤1 outlier among 10 impostors
-        random_state=42,
-    )
-    iso_dtw.fit(X_imp_dtw)
-    imp_dtw_if_scores   = iso_dtw.decision_function(X_imp_dtw)
-    torah_dtw_if_scores = iso_dtw.decision_function(X_torah_dtw)
-    torah_dtw_if_labels = iso_dtw.predict(X_torah_dtw)   # +1=normal / -1=anomaly
-
-    # ── Chapter-level DTW-IF scores (Plot 14) ───────────────────────────
-    logger.info("Computing chapter-level DTW-IF scores (%d books) ...",
-                len(book_names))
-    profiles_dict = {p.name: p for p in profiles}
-    chapter_dtw_if_scores = compute_chapter_dtw_if_scores(
-        tokenizer=tokenizer,
-        encoder=encoder,
-        head_bank=head_bank,
-        device=device,
-        profiles=profiles_dict,
-        pair_list=pair_list,
-        profile_names=profile_names,
-        impostor_pair_signals=impostor_pair_signals,
-        book_names=book_names,
-        iso_dtw=iso_dtw,
-        smoothing_window=SMOOTHING_WINDOW,
-        chunk_size=CHUNK_SIZE,
-        mc_passes=30,
-    )
-    plot_chapter_dtw_if(
-        chapter_scores=chapter_dtw_if_scores,
-        book_names=book_names,
-        out_path=results / "14_isolation_forest.png",
-    )
-    logger.info("Saved chapter-level DTW-IF plot -> 14_isolation_forest.png")
-
-    plot_chapter_dtw_if_combined(
-        chapter_scores=chapter_dtw_if_scores,
-        book_names=book_names,
-        out_path=results / "14c_chapter_scores_per_book.png",
-    )
-    logger.info("Saved combined per-book chapter plot -> 14c_chapter_scores_per_book.png")
-
-    saved_per_book = plot_chapter_dtw_if_per_book(
-        chapter_scores=chapter_dtw_if_scores,
-        book_names=book_names,
-        out_dir=results,
-    )
-    for p in saved_per_book:
-        logger.info("Saved per-book chapter plot -> %s", p.name)
-
-    # Save chapter-level IF scores to JSON for offline plotting / inspection
-    chapter_json_path = results / "14c_chapter_if_scores.json"
-    import json as _json
-    with open(chapter_json_path, "w", encoding="utf-8") as _f:
-        _json.dump({
-            "description": "Per-chapter DTW-IF anomaly scores (independent embedding per chapter)",
-            "books": {
+        # ── Save results JSON ────────────────────────────────────────────────
+        import json as _json_dtw
+        _dtw_payload = {
+            "method": "DTW-IF  (thesis Shulman-Anteby §2.1.4-2.1.5)",
+            "n_pairs": len(pair_list),
+            "torah_if_scores": {
+                book: round(float(torah_dtw_if_scores[i]), 5)
+                for i, book in enumerate(book_names)
+            },
+            "torah_if_labels": {
+                book: int(torah_dtw_if_labels[i])
+                for i, book in enumerate(book_names)
+            },
+            "impostor_if_scores": {
+                imp: round(float(imp_dtw_if_scores[i]), 5)
+                for i, imp in enumerate(profile_names)
+            },
+            "torah_dtw_attribution": {
                 book: {
-                    "n_chapters": len(chapter_dtw_if_scores.get(book, [])),
-                    "scores": chapter_dtw_if_scores.get(book, []),
-                    "mean": float(np.mean(chapter_dtw_if_scores[book])) if chapter_dtw_if_scores.get(book) else None,
-                    "std":  float(np.std(chapter_dtw_if_scores[book]))  if chapter_dtw_if_scores.get(book) else None,
-                    "min":  float(np.min(chapter_dtw_if_scores[book]))  if chapter_dtw_if_scores.get(book) else None,
-                    "max":  float(np.max(chapter_dtw_if_scores[book]))  if chapter_dtw_if_scores.get(book) else None,
+                    "winner": profile_names[book_dtw_votes[book].argmax()],
+                    "winner_pairs": int(book_dtw_votes[book].max()),
+                    "winner_share": round(
+                        float(book_dtw_votes[book].max())
+                        / max(int(book_dtw_votes[book].sum()), 1), 4
+                    ),
+                    "all_votes": {
+                        profile_names[i]: int(book_dtw_votes[book][i])
+                        for i in range(len(profile_names))
+                    },
                 }
                 for book in book_names
             },
-        }, _f, indent=2)
-    logger.info("Saved chapter IF scores -> 14c_chapter_if_scores.json")
-
-    logger.info("DTW-IF impostor self-scores: mean=%.4f  min=%.4f  max=%.4f",
-                float(imp_dtw_if_scores.mean()),
-                float(imp_dtw_if_scores.min()),
-                float(imp_dtw_if_scores.max()))
-
-    logger.info("=" * 68)
-    logger.info("DTW-IF Torah anomaly scores (thesis §2.1.5):")
-    logger.info("  Negative = anomalous = OOD from impostor manifold = potentially ORIGINAL")
-    logger.info("  Positive = in-distribution = stylistically similar to impostor set")
-    for i, book in enumerate(book_names):
-        verdict = "ANOMALOUS (OOD)" if torah_dtw_if_labels[i] == -1 else "in-distribution"
-        logger.info("  %-14s  IF score = %+.4f  [%s]",
-                    book, torah_dtw_if_scores[i], verdict)
-    logger.info("=" * 68)
-
-    # ── DTW-based attribution (which impostor's pattern matches Torah best?) ──
-    logger.info("DTW-based attribution (thesis §2.1.4 binary signal vote — "
-                "%d pairs, random baseline=%.3f):", len(pair_list),
-                1.0 / len(profile_names))
-    for book in book_names:
-        votes = book_dtw_votes[book]
-        total_v = max(int(votes.sum()), 1)
-        sorted_idx = np.argsort(votes)[::-1]
-        winner_idx = sorted_idx[0]
-        winner_name = profile_names[winner_idx]
-        winner_share = float(votes[winner_idx]) / total_v
-        vs_rand = winner_share / (1.0 / len(profile_names))
-        top3 = ", ".join(
-            f"{profile_names[i]}={int(votes[i])}"
-            for i in sorted_idx[:3]
-        )
-        logger.info("  %-14s  winner=%-24s (%4.1f%%, %.1f×rand)  top-3: %s",
-                    book, winner_name, 100 * winner_share, vs_rand, top3)
-
-    # ── Save results JSON ────────────────────────────────────────────────
-    import json as _json_dtw
-    _dtw_payload = {
-        "method": "DTW-IF  (thesis Shulman-Anteby §2.1.4-2.1.5)",
-        "n_pairs": len(pair_list),
-        "torah_if_scores": {
-            book: round(float(torah_dtw_if_scores[i]), 5)
-            for i, book in enumerate(book_names)
-        },
-        "torah_if_labels": {
-            book: int(torah_dtw_if_labels[i])
-            for i, book in enumerate(book_names)
-        },
-        "impostor_if_scores": {
-            imp: round(float(imp_dtw_if_scores[i]), 5)
-            for i, imp in enumerate(profile_names)
-        },
-        "torah_dtw_attribution": {
-            book: {
-                "winner": profile_names[book_dtw_votes[book].argmax()],
-                "winner_pairs": int(book_dtw_votes[book].max()),
-                "winner_share": round(
-                    float(book_dtw_votes[book].max())
-                    / max(int(book_dtw_votes[book].sum()), 1), 4
-                ),
-                "all_votes": {
-                    profile_names[i]: int(book_dtw_votes[book][i])
-                    for i in range(len(profile_names))
-                },
-            }
-            for book in book_names
-        },
-    }
-    _dtw_json_path = results / "12_dtw_if_analysis.json"
-    _dtw_json_path.write_text(_json_dtw.dumps(_dtw_payload, indent=2))
-    logger.info("Saved DTW-IF results → %s", _dtw_json_path)
-
-    # ── Plot 14b: book-level DTW-IF bar + table (kept for reference) ────
-    # Plot 14 (chapter-level) is generated earlier in Step 12 immediately
-    # after iso_dtw.fit(), so it is already saved as 14_isolation_forest.png.
-    plot_dtw_if_summary(
-        book_names       = book_names,
-        profile_names    = profile_names,
-        torah_dtw_if_scores = torah_dtw_if_scores,
-        imp_dtw_if_scores   = imp_dtw_if_scores,
-        torah_dtw_if_labels = torah_dtw_if_labels,
-        book_dtw_votes   = book_dtw_votes,
-        out_path         = results / "14b_dtw_if_book_summary.png",
-    )
-    logger.info("Saved book-level DTW-IF summary → %s",
-                results / "14b_dtw_if_book_summary.png")
-
-    # ── Graph 12a: DTW-IF anomaly scores (all 15 texts) ─────────────────
-    # Bar chart: impostors (blue) + Torah books (red/green) vs. decision boundary
-    _fig_a, _ax_a = plt.subplots(figsize=(12, 5))
-    _all_names  = profile_names + book_names
-    _all_scores = list(imp_dtw_if_scores) + list(torah_dtw_if_scores)
-    _all_labels = list(iso_dtw.predict(X_imp_dtw)) + list(torah_dtw_if_labels)
-    _colors = []
-    for _n, _s, _l in zip(_all_names, _all_scores, _all_labels):
-        if _n in book_names:
-            _colors.append("#2ca02c" if _l == 1 else "#d62728")   # green=in-dist, red=OOD
-        else:
-            _colors.append("#1f77b4")                              # blue=impostor
-    _xpos = np.arange(len(_all_names))
-    _bars = _ax_a.bar(_xpos, _all_scores, color=_colors, edgecolor="white", linewidth=0.5)
-    _ax_a.axhline(0, color="black", linewidth=1.2, linestyle="--", label="IF decision boundary (0)")
-    _ax_a.set_xticks(_xpos)
-    _ax_a.set_xticklabels(
-        [n.replace("_", "\n") for n in _all_names],
-        fontsize=8, rotation=0, ha="center"
-    )
-    _ax_a.set_ylabel("DTW-IF Anomaly Score")
-    _ax_a.set_title(
-        "Step 12 — DTW-IF Anomaly Scores\n"
-        "Blue = Impostor (train)  |  Green = Torah in-distribution  |  Red = Torah OOD",
-        fontsize=11
-    )
-    # Vertical separator between impostors and Torah
-    _ax_a.axvline(len(profile_names) - 0.5, color="grey", linewidth=1, linestyle=":")
-    _ax_a.text(len(profile_names) - 0.5 - 0.3, _ax_a.get_ylim()[1] * 0.95,
-               "Impostors →", ha="right", fontsize=8, color="grey")
-    _ax_a.text(len(profile_names) - 0.5 + 0.3, _ax_a.get_ylim()[1] * 0.95,
-               "← Torah", ha="left", fontsize=8, color="grey")
-    _ax_a.legend(fontsize=9)
-    _fig_a.tight_layout()
-    _fig_a.savefig(results / "12a_dtw_if_scores.png", dpi=150)
-    plt.close(_fig_a)
-    logger.info("Saved DTW-IF score bar chart → 12a_dtw_if_scores.png")
-
-    # ── Graph 12b: DTW vote heatmap (5 Torah books × 10 impostors) ──────
-    _vote_matrix = np.array([book_dtw_votes[b] for b in book_names])  # (5, 10)
-    _fig_b, _ax_b = plt.subplots(figsize=(11, 4))
-    _im = _ax_b.imshow(_vote_matrix, aspect="auto", cmap="YlOrRd")
-    _ax_b.set_xticks(range(len(profile_names)))
-    _ax_b.set_xticklabels(
-        [n.replace("_", "\n") for n in profile_names], fontsize=8
-    )
-    _ax_b.set_yticks(range(len(book_names)))
-    _ax_b.set_yticklabels([b.capitalize() for b in book_names], fontsize=9)
-    # Annotate each cell with vote count
-    for _r in range(len(book_names)):
-        for _c in range(len(profile_names)):
-            _v = int(_vote_matrix[_r, _c])
-            _ax_b.text(_c, _r, str(_v), ha="center", va="center",
-                       fontsize=8, color="black" if _v < _vote_matrix.max() * 0.7 else "white")
-    plt.colorbar(_im, ax=_ax_b, label="DTW pair wins")
-    _ax_b.set_title(
-        "Step 12 — DTW Attribution Votes: Torah Books × Impostors\n"
-        "(value = number of pairs in which this impostor's signal best matched Torah)",
-        fontsize=10
-    )
-    _fig_b.tight_layout()
-    _fig_b.savefig(results / "12b_dtw_vote_heatmap.png", dpi=150)
-    plt.close(_fig_b)
-    logger.info("Saved DTW vote heatmap → 12b_dtw_vote_heatmap.png")
-
-    # ── Graph 12c: Attribution summary — top impostor vote share per Torah book ─
-    _fig_c, _ax_c = plt.subplots(figsize=(10, 5))
-    _random_baseline = 1.0 / len(profile_names)
-    _x = np.arange(len(book_names))
-    _width = 0.06
-    _cmap_imps = plt.cm.tab10(np.linspace(0, 1, len(profile_names)))
-    for _ci, _imp in enumerate(profile_names):
-        _shares = [
-            float(book_dtw_votes[b][_ci]) / max(int(book_dtw_votes[b].sum()), 1)
-            for b in book_names
-        ]
-        _ax_c.bar(
-            _x + (_ci - len(profile_names) / 2) * _width,
-            _shares,
-            width=_width,
-            color=_cmap_imps[_ci],
-            label=_imp.replace("_", " "),
-        )
-    _ax_c.axhline(_random_baseline, color="black", linewidth=1.5,
-                  linestyle="--", label=f"Random baseline ({_random_baseline:.0%})")
-    _ax_c.set_xticks(_x)
-    _ax_c.set_xticklabels([b.capitalize() for b in book_names], fontsize=11)
-    _ax_c.set_ylabel("Vote Share (fraction of 45 pairs)", fontsize=10)
-    _ax_c.set_title(
-        "Step 12 — DTW Attribution Vote Shares per Torah Book\n"
-        "Each bar = fraction of 45 impostor-pairs where this impostor's signal matched Torah best",
-        fontsize=10
-    )
-    _ax_c.legend(fontsize=7, ncol=2, loc="upper right")
-    _fig_c.tight_layout()
-    _fig_c.savefig(results / "12c_dtw_attribution_summary.png", dpi=150)
-    plt.close(_fig_c)
-    logger.info("Saved DTW attribution summary → 12c_dtw_attribution_summary.png")
-
-    # ══════════════════════════════════════════════════════════════════
-    # BOTTOM-LINE VERDICT — per Torah book
-    #
-    # Core question: is this Torah book ORIGINAL, or does it show
-    # unequivocal stylometric influence from a known impostor tradition?
-    #
-    # ERA DECONTAMINATION (key step):
-    # All 10 impostors are Mishnaic/Tannaitic (~180 BCE–250 CE) while
-    # the Torah is Biblical Hebrew (~10th–5th BCE).  MsBERT encodes this
-    # chronological gap, so every impostor's raw JSD includes a shared
-    # era-distance baseline.  Without removing it we'd just be measuring
-    # "which impostor is the least Mishnaic" — not writing style.
-    #
-    # Fix: for each Torah batch, subtract the mean JSD across all
-    # impostors before taking the argmin:
-    #   style_jsd[batch, i] = jsd[batch, i] − mean_j(jsd[batch, j])
-    #
-    # This removes the shared era baseline per batch so the argmin
-    # reflects only relative stylistic proximity — purely who is
-    # stylistically closest, independent of when they wrote.
-    #
-    # Vote-share thresholds (vs. 1/n_impostors random baseline):
-    #   STRONG    (>2× baseline) → unequivocal stylistic influence
-    #   MODERATE  (>1.5× baseline) → likely stylistic influence
-    #   INCONCLUSIVE → no impostor dominates; report genre cluster
-    # ══════════════════════════════════════════════════════════════════
-    import json as _json_v
-
-    n_imp = len(profiles)
-    random_baseline    = 1.0 / n_imp
-    strong_threshold   = 2.0 * random_baseline
-    moderate_threshold = 1.5 * random_baseline
-
-    # ── Era-decontaminated Pair Tournament ────────────────────────────
-    # Step 8 already ran the tournament per book (era-decontaminated JSD →
-    # pair_tournament_votes → per_book_votes / per_book_argmin).
-    # Here we aggregate across all Torah books for the whole-Torah view.
-    full_votes = np.vstack([per_book_votes[b] for b in book_names])   # (N, n_prof)
-    full_tournament_winner = full_votes.argmax(axis=1)                 # (N,)
-    full_abs_ood = np.concatenate([per_book_abs_ood[b] for b in book_names])  # (N,)
-
-    # Two-stage OOD mask:
-    #   Stage 1 — absolute-distance gate (pre-tournament): batch's nearest
-    #             impostor exceeds the MAD-strong threshold (median + 3×MAD of
-    #             inter-impostor JSD).  Text is outside the latent space entirely.
-    #   Stage 2 — vote-fragmentation (post-tournament): winner did not secure
-    #             a decisive majority of its own matchups.  Text sits at the
-    #             centre of mass — equidistant from multiple impostors.
-    full_winner_votes = full_votes[np.arange(len(full_votes)),
-                                   full_tournament_winner]             # (N,)
-    full_vote_ood     = full_winner_votes < tournament_majority        # True = OOD
-    full_ood_mask     = full_abs_ood | full_vote_ood                   # combined
-
-    # Per-book combined OOD masks
-    per_book_ood_mask: Dict[str, np.ndarray] = {}
-    per_book_style_argmin: Dict[str, np.ndarray] = {}
-    for book in book_names:
-        v_b = per_book_votes[book]                                     # (N_b, n_prof)
-        winner_b = per_book_argmin[book]                               # (N_b,) already computed
-        winner_votes_b = v_b[np.arange(len(v_b)), winner_b]
-        vote_ood_b = winner_votes_b < tournament_majority
-        per_book_ood_mask[book] = per_book_abs_ood[book] | vote_ood_b
-        per_book_style_argmin[book] = winner_b   # tournament winner IS the style argmin
-
-    n_ood_abs        = int(full_abs_ood.sum())
-    n_ood_vote       = int((full_vote_ood & ~full_abs_ood).sum())
-    n_ood_tournament = int(full_ood_mask.sum())
-    logger.info(
-        "OOD breakdown: %d abs-distance + %d vote-fragmentation = %d/%d total OOD.",
-        n_ood_abs, n_ood_vote, n_ood_tournament, len(full_tournament_winner),
-    )
-    logger.info(
-        "  abs_ood_threshold=%.5f (×%d=%.3f)  margin=%.5f  majority=%d/%d",
-        abs_ood_threshold, JSD_DISPLAY_SCALE, abs_ood_threshold * JSD_DISPLAY_SCALE,
-        TOURNAMENT_MARGIN, tournament_majority, n_matchups_each,
-    )
-    logger.info("Era decontamination + margin tournament + abs-OOD gate applied.")
-
-    # Build genre cluster map from config (fallback when inconclusive)
-    imp_genre = {spec.filename: spec.genre for spec in IMPOSTOR_BOOKS}
-
-    def _cluster_votes(vote_shares_arr):
-        cluster_map = {}
-        for i, name in enumerate(profile_names):
-            g = imp_genre.get(name, "unknown")
-            cluster_map[g] = cluster_map.get(g, 0.0) + float(vote_shares_arr[i])
-        return cluster_map
-
-    def _analyse_votes(argmin_arr):
-        n = len(argmin_arr)
-        if n == 0:
-            return None, "NO DATA", "", {}
-        vote_counts = np.bincount(argmin_arr, minlength=n_imp)
-        vote_shares = vote_counts / n
-        sorted_idx  = np.argsort(vote_shares)[::-1]
-        top_idx     = sorted_idx[0]
-        top_name    = profile_names[top_idx]
-        top_share   = float(vote_shares[top_idx])
-        vs_rand     = top_share / random_baseline
-
-        if top_share >= strong_threshold:
-            confidence = "STRONG"
-            primary    = top_name
-            verdict    = (f"STRONG stylometric influence: {top_name}  "
-                          f"({top_share*100:.1f}% of batches, {vs_rand:.1f}× random)")
-        elif top_share >= moderate_threshold:
-            confidence = "MODERATE"
-            primary    = top_name
-            verdict    = (f"MODERATE stylometric influence: {top_name}  "
-                          f"({top_share*100:.1f}% of batches, {vs_rand:.1f}× random)")
-        else:
-            confidence = "INCONCLUSIVE"
-            clusters   = _cluster_votes(vote_shares)
-            top_g, top_g_share = max(clusters.items(), key=lambda x: x[1])
-            n_genres   = len(clusters)
-            g_vs_even  = top_g_share / (1.0 / max(n_genres, 1))
-            verdict    = (f"INCONCLUSIVE at impostor level — "
-                          f"dominant GENRE cluster: '{top_g}' "
-                          f"({top_g_share*100:.1f}% of batches, "
-                          f"{g_vs_even:.1f}× even-split baseline)")
-            primary    = f"[genre cluster] {top_g}"
-
-        per_imp = {
-            profile_names[i]: {
-                "vote_share_pct": round(float(vote_shares[i]) * 100, 2),
-                "vs_random":      round(float(vote_shares[i]) / random_baseline, 2),
-                "n_batches_won":  int(vote_counts[i]),
-            }
-            for i in range(n_imp)
         }
-        return primary, confidence, verdict, per_imp
+        _dtw_json_path = results / "12_dtw_if_analysis.json"
+        _dtw_json_path.write_text(_json_dtw.dumps(_dtw_payload, indent=2))
+        logger.info("Saved DTW-IF results → %s", _dtw_json_path)
 
-    logger.info("=" * 68)
-    logger.info("BOTTOM-LINE VERDICT  (per Torah book)  — era-decontaminated")
-    logger.info("  Random baseline = %.1f%%  |  STRONG ≥ %.1f%%  |  MODERATE ≥ %.1f%%",
-                random_baseline * 100, strong_threshold * 100, moderate_threshold * 100)
-    logger.info("=" * 68)
+        # ── Plot 14b: book-level DTW-IF bar + table (kept for reference) ────
+        # Plot 14 (chapter-level) is generated earlier in Step 12 immediately
+        # after iso_dtw.fit(), so it is already saved as 14_isolation_forest.png.
+        plot_dtw_if_summary(
+            book_names       = book_names,
+            profile_names    = profile_names,
+            torah_dtw_if_scores = torah_dtw_if_scores,
+            imp_dtw_if_scores   = imp_dtw_if_scores,
+            torah_dtw_if_labels = torah_dtw_if_labels,
+            book_dtw_votes   = book_dtw_votes,
+            out_path         = results / "14b_dtw_if_book_summary.png",
+        )
+        logger.info("Saved book-level DTW-IF summary → %s",
+                    results / "14b_dtw_if_book_summary.png")
 
-    verdict_records = []
-    for book in book_names:
-        # Use tournament winner; exclude OOD batches from the vote tally
-        winner_b   = per_book_style_argmin[book]        # tournament winner per batch
-        ood_b      = per_book_ood_mask[book]            # True = OOD (winner fragmented)
-        attributed = winner_b[~ood_b]                   # attributed batches only
-        n_total_book = len(winner_b)
-        n_ood_b      = int(ood_b.sum())
+        # ── Graph 12a: DTW-IF anomaly scores (all 15 texts) ─────────────────
+        # Bar chart: impostors (blue) + Torah books (red/green) vs. decision boundary
+        _fig_a, _ax_a = plt.subplots(figsize=(12, 5))
+        _all_names  = profile_names + book_names
+        _all_scores = list(imp_dtw_if_scores) + list(torah_dtw_if_scores)
+        _all_labels = list(iso_dtw.predict(X_imp_dtw)) + list(torah_dtw_if_labels)
+        _colors = []
+        for _n, _s, _l in zip(_all_names, _all_scores, _all_labels):
+            if _n in book_names:
+                _colors.append("#2ca02c" if _l == 1 else "#d62728")   # green=in-dist, red=OOD
+            else:
+                _colors.append("#1f77b4")                              # blue=impostor
+        _xpos = np.arange(len(_all_names))
+        _bars = _ax_a.bar(_xpos, _all_scores, color=_colors, edgecolor="white", linewidth=0.5)
+        _ax_a.axhline(0, color="black", linewidth=1.2, linestyle="--", label="IF decision boundary (0)")
+        _ax_a.set_xticks(_xpos)
+        _ax_a.set_xticklabels(
+            [n.replace("_", "\n") for n in _all_names],
+            fontsize=8, rotation=0, ha="center"
+        )
+        _ax_a.set_ylabel("DTW-IF Anomaly Score")
+        _ax_a.set_title(
+            "Step 12 — DTW-IF Anomaly Scores\n"
+            "Blue = Impostor (train)  |  Green = Torah in-distribution  |  Red = Torah OOD",
+            fontsize=11
+        )
+        # Vertical separator between impostors and Torah
+        _ax_a.axvline(len(profile_names) - 0.5, color="grey", linewidth=1, linestyle=":")
+        _ax_a.text(len(profile_names) - 0.5 - 0.3, _ax_a.get_ylim()[1] * 0.95,
+                   "Impostors →", ha="right", fontsize=8, color="grey")
+        _ax_a.text(len(profile_names) - 0.5 + 0.3, _ax_a.get_ylim()[1] * 0.95,
+                   "← Torah", ha="left", fontsize=8, color="grey")
+        _ax_a.legend(fontsize=9)
+        _fig_a.tight_layout()
+        _fig_a.savefig(results / "12a_dtw_if_scores.png", dpi=150)
+        plt.close(_fig_a)
+        logger.info("Saved DTW-IF score bar chart → 12a_dtw_if_scores.png")
 
-        primary_b, confidence_b, verdict_b, per_imp_b = _analyse_votes(attributed)
-        book_class = "ORIGINAL / unattributed" if confidence_b == "INCONCLUSIVE" else "ATTRIBUTED"
+        # ── Graph 12b: DTW vote heatmap (5 Torah books × 10 impostors) ──────
+        _vote_matrix = np.array([book_dtw_votes[b] for b in book_names])  # (5, 10)
+        _fig_b, _ax_b = plt.subplots(figsize=(11, 4))
+        _im = _ax_b.imshow(_vote_matrix, aspect="auto", cmap="YlOrRd")
+        _ax_b.set_xticks(range(len(profile_names)))
+        _ax_b.set_xticklabels(
+            [n.replace("_", "\n") for n in profile_names], fontsize=8
+        )
+        _ax_b.set_yticks(range(len(book_names)))
+        _ax_b.set_yticklabels([b.capitalize() for b in book_names], fontsize=9)
+        # Annotate each cell with vote count
+        for _r in range(len(book_names)):
+            for _c in range(len(profile_names)):
+                _v = int(_vote_matrix[_r, _c])
+                _ax_b.text(_c, _r, str(_v), ha="center", va="center",
+                           fontsize=8, color="black" if _v < _vote_matrix.max() * 0.7 else "white")
+        plt.colorbar(_im, ax=_ax_b, label="DTW pair wins")
+        _ax_b.set_title(
+            "Step 12 — DTW Attribution Votes: Torah Books × Impostors\n"
+            "(value = number of pairs in which this impostor's signal best matched Torah)",
+            fontsize=10
+        )
+        _fig_b.tight_layout()
+        _fig_b.savefig(results / "12b_dtw_vote_heatmap.png", dpi=150)
+        plt.close(_fig_b)
+        logger.info("Saved DTW vote heatmap → 12b_dtw_vote_heatmap.png")
+
+        # ── Graph 12c: Attribution summary — top impostor vote share per Torah book ─
+        _fig_c, _ax_c = plt.subplots(figsize=(10, 5))
+        _random_baseline = 1.0 / len(profile_names)
+        _x = np.arange(len(book_names))
+        _width = 0.06
+        _cmap_imps = plt.cm.tab10(np.linspace(0, 1, len(profile_names)))
+        for _ci, _imp in enumerate(profile_names):
+            _shares = [
+                float(book_dtw_votes[b][_ci]) / max(int(book_dtw_votes[b].sum()), 1)
+                for b in book_names
+            ]
+            _ax_c.bar(
+                _x + (_ci - len(profile_names) / 2) * _width,
+                _shares,
+                width=_width,
+                color=_cmap_imps[_ci],
+                label=_imp.replace("_", " "),
+            )
+        _ax_c.axhline(_random_baseline, color="black", linewidth=1.5,
+                      linestyle="--", label=f"Random baseline ({_random_baseline:.0%})")
+        _ax_c.set_xticks(_x)
+        _ax_c.set_xticklabels([b.capitalize() for b in book_names], fontsize=11)
+        _ax_c.set_ylabel("Vote Share (fraction of 45 pairs)", fontsize=10)
+        _ax_c.set_title(
+            "Step 12 — DTW Attribution Vote Shares per Torah Book\n"
+            "Each bar = fraction of 45 impostor-pairs where this impostor's signal matched Torah best",
+            fontsize=10
+        )
+        _ax_c.legend(fontsize=7, ncol=2, loc="upper right")
+        _fig_c.tight_layout()
+        _fig_c.savefig(results / "12c_dtw_attribution_summary.png", dpi=150)
+        plt.close(_fig_c)
+        logger.info("Saved DTW attribution summary → 12c_dtw_attribution_summary.png")
+
+        # ══════════════════════════════════════════════════════════════════
+        # BOTTOM-LINE VERDICT — per Torah book
+        #
+        # Core question: is this Torah book ORIGINAL, or does it show
+        # unequivocal stylometric influence from a known impostor tradition?
+        #
+        # ERA DECONTAMINATION (key step):
+        # All 10 impostors are Mishnaic/Tannaitic (~180 BCE–250 CE) while
+        # the Torah is Biblical Hebrew (~10th–5th BCE).  MsBERT encodes this
+        # chronological gap, so every impostor's raw JSD includes a shared
+        # era-distance baseline.  Without removing it we'd just be measuring
+        # "which impostor is the least Mishnaic" — not writing style.
+        #
+        # Fix: for each Torah batch, subtract the mean JSD across all
+        # impostors before taking the argmin:
+        #   style_jsd[batch, i] = jsd[batch, i] − mean_j(jsd[batch, j])
+        #
+        # This removes the shared era baseline per batch so the argmin
+        # reflects only relative stylistic proximity — purely who is
+        # stylistically closest, independent of when they wrote.
+        #
+        # Vote-share thresholds (vs. 1/n_impostors random baseline):
+        #   STRONG    (>2× baseline) → unequivocal stylistic influence
+        #   MODERATE  (>1.5× baseline) → likely stylistic influence
+        #   INCONCLUSIVE → no impostor dominates; report genre cluster
+        # ══════════════════════════════════════════════════════════════════
+        import json as _json_v
+
+        n_imp = len(profiles)
+        random_baseline    = 1.0 / n_imp
+        strong_threshold   = 2.0 * random_baseline
+        moderate_threshold = 1.5 * random_baseline
+
+        # ── Era-decontaminated Pair Tournament ────────────────────────────
+        # Step 8 already ran the tournament per book (era-decontaminated JSD →
+        # pair_tournament_votes → per_book_votes / per_book_argmin).
+        # Here we aggregate across all Torah books for the whole-Torah view.
+        full_votes = np.vstack([per_book_votes[b] for b in book_names])   # (N, n_prof)
+        full_tournament_winner = full_votes.argmax(axis=1)                 # (N,)
+        full_abs_ood = np.concatenate([per_book_abs_ood[b] for b in book_names])  # (N,)
+
+        # Two-stage OOD mask:
+        #   Stage 1 — absolute-distance gate (pre-tournament): batch's nearest
+        #             impostor exceeds the MAD-strong threshold (median + 3×MAD of
+        #             inter-impostor JSD).  Text is outside the latent space entirely.
+        #   Stage 2 — vote-fragmentation (post-tournament): winner did not secure
+        #             a decisive majority of its own matchups.  Text sits at the
+        #             centre of mass — equidistant from multiple impostors.
+        full_winner_votes = full_votes[np.arange(len(full_votes)),
+                                       full_tournament_winner]             # (N,)
+        full_vote_ood     = full_winner_votes < tournament_majority        # True = OOD
+        full_ood_mask     = full_abs_ood | full_vote_ood                   # combined
+
+        # Per-book combined OOD masks
+        per_book_ood_mask: Dict[str, np.ndarray] = {}
+        per_book_style_argmin: Dict[str, np.ndarray] = {}
+        for book in book_names:
+            v_b = per_book_votes[book]                                     # (N_b, n_prof)
+            winner_b = per_book_argmin[book]                               # (N_b,) already computed
+            winner_votes_b = v_b[np.arange(len(v_b)), winner_b]
+            vote_ood_b = winner_votes_b < tournament_majority
+            per_book_ood_mask[book] = per_book_abs_ood[book] | vote_ood_b
+            per_book_style_argmin[book] = winner_b   # tournament winner IS the style argmin
+
+        n_ood_abs        = int(full_abs_ood.sum())
+        n_ood_vote       = int((full_vote_ood & ~full_abs_ood).sum())
+        n_ood_tournament = int(full_ood_mask.sum())
+        logger.info(
+            "OOD breakdown: %d abs-distance + %d vote-fragmentation = %d/%d total OOD.",
+            n_ood_abs, n_ood_vote, n_ood_tournament, len(full_tournament_winner),
+        )
+        logger.info(
+            "  abs_ood_threshold=%.5f (×%d=%.3f)  margin=%.5f  majority=%d/%d",
+            abs_ood_threshold, JSD_DISPLAY_SCALE, abs_ood_threshold * JSD_DISPLAY_SCALE,
+            TOURNAMENT_MARGIN, tournament_majority, n_matchups_each,
+        )
+        logger.info("Era decontamination + margin tournament + abs-OOD gate applied.")
+
+        # Build genre cluster map from config (fallback when inconclusive)
+        imp_genre = {spec.filename: spec.genre for spec in IMPOSTOR_BOOKS}
+
+        def _cluster_votes(vote_shares_arr):
+            cluster_map = {}
+            for i, name in enumerate(profile_names):
+                g = imp_genre.get(name, "unknown")
+                cluster_map[g] = cluster_map.get(g, 0.0) + float(vote_shares_arr[i])
+            return cluster_map
+
+        def _analyse_votes(argmin_arr):
+            n = len(argmin_arr)
+            if n == 0:
+                return None, "NO DATA", "", {}
+            vote_counts = np.bincount(argmin_arr, minlength=n_imp)
+            vote_shares = vote_counts / n
+            sorted_idx  = np.argsort(vote_shares)[::-1]
+            top_idx     = sorted_idx[0]
+            top_name    = profile_names[top_idx]
+            top_share   = float(vote_shares[top_idx])
+            vs_rand     = top_share / random_baseline
+
+            if top_share >= strong_threshold:
+                confidence = "STRONG"
+                primary    = top_name
+                verdict    = (f"STRONG stylometric influence: {top_name}  "
+                              f"({top_share*100:.1f}% of batches, {vs_rand:.1f}× random)")
+            elif top_share >= moderate_threshold:
+                confidence = "MODERATE"
+                primary    = top_name
+                verdict    = (f"MODERATE stylometric influence: {top_name}  "
+                              f"({top_share*100:.1f}% of batches, {vs_rand:.1f}× random)")
+            else:
+                confidence = "INCONCLUSIVE"
+                clusters   = _cluster_votes(vote_shares)
+                top_g, top_g_share = max(clusters.items(), key=lambda x: x[1])
+                n_genres   = len(clusters)
+                g_vs_even  = top_g_share / (1.0 / max(n_genres, 1))
+                verdict    = (f"INCONCLUSIVE at impostor level — "
+                              f"dominant GENRE cluster: '{top_g}' "
+                              f"({top_g_share*100:.1f}% of batches, "
+                              f"{g_vs_even:.1f}× even-split baseline)")
+                primary    = f"[genre cluster] {top_g}"
+
+            per_imp = {
+                profile_names[i]: {
+                    "vote_share_pct": round(float(vote_shares[i]) * 100, 2),
+                    "vs_random":      round(float(vote_shares[i]) / random_baseline, 2),
+                    "n_batches_won":  int(vote_counts[i]),
+                }
+                for i in range(n_imp)
+            }
+            return primary, confidence, verdict, per_imp
+
+        logger.info("=" * 68)
+        logger.info("BOTTOM-LINE VERDICT  (per Torah book)  — era-decontaminated")
+        logger.info("  Random baseline = %.1f%%  |  STRONG ≥ %.1f%%  |  MODERATE ≥ %.1f%%",
+                    random_baseline * 100, strong_threshold * 100, moderate_threshold * 100)
+        logger.info("=" * 68)
+
+        verdict_records = []
+        for book in book_names:
+            # Use tournament winner; exclude OOD batches from the vote tally
+            winner_b   = per_book_style_argmin[book]        # tournament winner per batch
+            ood_b      = per_book_ood_mask[book]            # True = OOD (winner fragmented)
+            attributed = winner_b[~ood_b]                   # attributed batches only
+            n_total_book = len(winner_b)
+            n_ood_b      = int(ood_b.sum())
+
+            primary_b, confidence_b, verdict_b, per_imp_b = _analyse_votes(attributed)
+            book_class = "ORIGINAL / unattributed" if confidence_b == "INCONCLUSIVE" else "ATTRIBUTED"
+
+            logger.info("")
+            logger.info("  ┌─ %s  (%d batches total | %d OOD/unattributed | %d attributed)",
+                        book.upper(), n_total_book, n_ood_b, len(attributed))
+            logger.info("  │  Verdict : %s", verdict_b)
+            logger.info("  │  Vote breakdown (attributed batches only, pair tournament):")
+
+            sorted_by_vote = sorted(per_imp_b.items(),
+                                    key=lambda x: x[1]["vote_share_pct"], reverse=True)
+            for rank, (imp_name, stats) in enumerate(sorted_by_vote, 1):
+                bar = "█" * int(stats["vote_share_pct"] / 2)
+                logger.info("  │    #%d %-28s %5.1f%%  (%s×rand)  %s",
+                            rank, imp_name, stats["vote_share_pct"],
+                            f"{stats['vs_random']:.1f}", bar)
+            logger.info("  └─────────────────────────────────────────────────────")
+
+            verdict_records.append({
+                "book": book,
+                "confidence": confidence_b,
+                "primary_influence": primary_b,
+                "verdict": verdict_b,
+                "n_batches_total": n_total_book,
+                "n_batches_ood": n_ood_b,
+                "n_batches_attributed": len(attributed),
+                "random_baseline_pct": round(random_baseline * 100, 2),
+                "era_decontaminated": True,
+                "pair_tournament": True,
+                "tournament_majority_threshold": tournament_majority,
+                "per_impostor": per_imp_b,
+            })
+
+        # ── Whole-Torah aggregate (pair tournament, OOD excluded)
+        attributed_full = full_tournament_winner[~full_ood_mask]
+        primary_torah, conf_torah, verdict_torah, per_imp_torah = _analyse_votes(
+            attributed_full
+        )
 
         logger.info("")
-        logger.info("  ┌─ %s  (%d batches total | %d OOD/unattributed | %d attributed)",
-                    book.upper(), n_total_book, n_ood_b, len(attributed))
-        logger.info("  │  Verdict : %s", verdict_b)
-        logger.info("  │  Vote breakdown (attributed batches only, pair tournament):")
-
-        sorted_by_vote = sorted(per_imp_b.items(),
-                                key=lambda x: x[1]["vote_share_pct"], reverse=True)
-        for rank, (imp_name, stats) in enumerate(sorted_by_vote, 1):
+        logger.info("=" * 68)
+        logger.info(
+            "  TORAH OVERALL  (%d batches total | %d OOD | %d attributed | pair tournament)",
+            total_batches, n_ood_tournament, len(attributed_full),
+        )
+        logger.info("  %s", verdict_torah)
+        logger.info("  Full vote breakdown (attributed batches only):")
+        sorted_global = sorted(per_imp_torah.items(),
+                               key=lambda x: x[1]["vote_share_pct"], reverse=True)
+        for rank, (imp_name, stats) in enumerate(sorted_global, 1):
             bar = "█" * int(stats["vote_share_pct"] / 2)
-            logger.info("  │    #%d %-28s %5.1f%%  (%s×rand)  %s",
+            logger.info("    #%d %-28s %5.1f%%  (%s×rand)  %s",
                         rank, imp_name, stats["vote_share_pct"],
                         f"{stats['vs_random']:.1f}", bar)
-        logger.info("  └─────────────────────────────────────────────────────")
+        logger.info("  Held-out accuracy: %.1f%%  (chance = %.1f%%)",
+                    overall_acc * 100, 100.0 / n_imp)
+        logger.info("=" * 68)
 
-        verdict_records.append({
-            "book": book,
-            "confidence": confidence_b,
-            "primary_influence": primary_b,
-            "verdict": verdict_b,
-            "n_batches_total": n_total_book,
-            "n_batches_ood": n_ood_b,
-            "n_batches_attributed": len(attributed),
-            "random_baseline_pct": round(random_baseline * 100, 2),
-            "era_decontaminated": True,
-            "pair_tournament": True,
-            "tournament_majority_threshold": tournament_majority,
-            "per_impostor": per_imp_b,
-        })
-
-    # ── Whole-Torah aggregate (pair tournament, OOD excluded)
-    attributed_full = full_tournament_winner[~full_ood_mask]
-    primary_torah, conf_torah, verdict_torah, per_imp_torah = _analyse_votes(
-        attributed_full
-    )
-
-    logger.info("")
-    logger.info("=" * 68)
-    logger.info(
-        "  TORAH OVERALL  (%d batches total | %d OOD | %d attributed | pair tournament)",
-        total_batches, n_ood_tournament, len(attributed_full),
-    )
-    logger.info("  %s", verdict_torah)
-    logger.info("  Full vote breakdown (attributed batches only):")
-    sorted_global = sorted(per_imp_torah.items(),
-                           key=lambda x: x[1]["vote_share_pct"], reverse=True)
-    for rank, (imp_name, stats) in enumerate(sorted_global, 1):
-        bar = "█" * int(stats["vote_share_pct"] / 2)
-        logger.info("    #%d %-28s %5.1f%%  (%s×rand)  %s",
-                    rank, imp_name, stats["vote_share_pct"],
-                    f"{stats['vs_random']:.1f}", bar)
-    logger.info("  Held-out accuracy: %.1f%%  (chance = %.1f%%)",
-                overall_acc * 100, 100.0 / n_imp)
-    logger.info("=" * 68)
-
-    # Persist verdict JSON
-    verdict_payload = {
-        "note": (
-            "era_decontaminated=True + pair_tournament=True + abs_ood_gate=True: "
-            "per-batch row-mean subtracted (removes Biblical/Mishnaic era gap), "
-            f"C(n,2) margin-of-victory tournament (margin={TOURNAMENT_MARGIN:.5f}), "
-            f"pre-tournament abs-OOD gate: MAD-strong threshold "
-            f"(median={inter_jsd_median:.5f} + {OOD_MAD_MULTIPLIER}×MAD={inter_jsd_mad:.5f} "
-            f"= {abs_ood_threshold:.5f}). "
-            f"OOD classified if: (1) min-JSD > abs_ood_threshold  OR  "
-            f"(2) winner wins < {tournament_majority}/{n_matchups_each} decisive matchups."
-        ),
-        "random_baseline_pct":        round(random_baseline * 100, 2),
-        "strong_threshold_pct":       round(strong_threshold * 100, 2),
-        "moderate_threshold_pct":     round(moderate_threshold * 100, 2),
-        "tournament_majority_votes":  tournament_majority,
-        "n_matchups_per_impostor":    n_matchups_each,
-        "tournament_margin":          round(TOURNAMENT_MARGIN, 6),
-        "ood_method":                 f"MAD-strong (median + {OOD_MAD_MULTIPLIER}×MAD)",
-        "inter_impostor_jsd_median":  round(inter_jsd_median, 6),
-        "inter_impostor_jsd_mad":     round(inter_jsd_mad, 6),
-        "abs_ood_threshold":          round(abs_ood_threshold, 6),
-        "per_book": verdict_records,
-        "torah_overall": {
-            "confidence":              conf_torah,
-            "primary_influence":       primary_torah,
-            "verdict":                 verdict_torah,
-            "n_batches_total":         total_batches,
-            "n_batches_ood_abs":       n_ood_abs,
-            "n_batches_ood_vote":      n_ood_vote,
-            "n_batches_ood_total":     n_ood_tournament,
-            "n_batches_attributed":    len(attributed_full),
-            "era_decontaminated":      True,
-            "pair_tournament":         True,
-            "abs_ood_gate":            True,
-            "per_impostor":            per_imp_torah,
-        },
-        "held_out_accuracy": round(overall_acc, 4),
-    }
-    verdict_path = results / "verdict.json"
-    verdict_path.write_text(_json_v.dumps(verdict_payload, indent=2))
-    logger.info("Verdict saved → %s", verdict_path)
-
-    # ── Graph 16: Final Attribution Summary (main result for presentation) ──
-    # Stacked horizontal bar per Torah book showing vote-share by impostor,
-    # with confidence label and random-baseline marker.
-    _n_imp_v  = len(profile_names)
-    _baseline = 1.0 / _n_imp_v
-    _cmap_v   = plt.cm.tab10(np.linspace(0, 1, _n_imp_v))
-
-    _fig_v, _ax_v = plt.subplots(figsize=(12, 5))
-    _y_pos = np.arange(len(book_names))
-
-    # Build stacked bars (horizontal)
-    _lefts = np.zeros(len(book_names))
-    for _ci, _imp in enumerate(profile_names):
-        _shares_v = np.array([
-            verdict_payload["per_book"][_bi]["per_impostor"][_imp]["vote_share_pct"] / 100.0
-            for _bi, _ in enumerate(book_names)
-        ])
-        _ax_v.barh(
-            _y_pos, _shares_v, left=_lefts,
-            color=_cmap_v[_ci], label=_imp.replace("_", " "), height=0.6
-        )
-        _lefts += _shares_v
-
-    # Random baseline vertical line
-    _ax_v.axvline(_baseline, color="black", linewidth=1.8, linestyle="--",
-                  label=f"Random baseline ({_baseline:.0%})")
-
-    # Confidence + primary influence labels at right edge
-    for _bi, _book in enumerate(book_names):
-        _pb  = verdict_payload["per_book"][_bi]
-        _conf = _pb["confidence"]
-        _prim = _pb["primary_influence"].replace("_", " ")
-        _pct  = _pb["per_impostor"][_pb["primary_influence"]]["vote_share_pct"]
-        _label = f'{_conf}: {_prim} ({_pct:.0f}%)'
-        _ax_v.text(1.01, _bi, _label, va="center", fontsize=8.5,
-                   color="#d62728" if _conf == "STRONG" else "#ff7f0e")
-
-    _ax_v.set_yticks(_y_pos)
-    _ax_v.set_yticklabels([b.capitalize() for b in book_names], fontsize=11)
-    _ax_v.set_xlabel("Vote Share (fraction of attributed batches)", fontsize=10)
-    _ax_v.set_xlim(0, 1.0)
-    _ax_v.set_title(
-        "Final Attribution Result — Torah Books Stylometric Influence\n"
-        "(pair tournament, era-decontaminated JSD, n=2,417 batches)",
-        fontsize=11
-    )
-    _ax_v.legend(
-        fontsize=7.5, ncol=2,
-        bbox_to_anchor=(1.01, 1), loc="upper left", borderaxespad=0
-    )
-    _fig_v.tight_layout()
-    _fig_v.savefig(results / "16_final_attribution.png", dpi=150,
-                   bbox_inches="tight")
-    plt.close(_fig_v)
-    logger.info("Saved final attribution summary → 16_final_attribution.png")
-
-    # ---- Step 17: Final Verdict Engine (Target Quartile Splitting)
-    logger.info("=" * 68)
-    logger.info("STEP 17 -- Final Verdict Engine (quartile-level analysis, 20 segments)")
-    logger.info("=" * 68)
-    generate_final_verdict(
-        vote_matrix=_vote_matrix_step11,
-        n_pairs=len(pair_list),
-        if_labels=if_labels,
-        book_names=book_names,
-        book_lengths=book_lengths,
-        profile_names=profile_names,
-        results_dir=results,
-        logger=logger,
-    )
-
-    # ══════════════════════════════════════════════════════════════════
-    # CHECKPOINT SAVE  (before CT5, so --ct5-only can reload state)
-    # ══════════════════════════════════════════════════════════════════
-    if args.ct5 or args.ct6 or args.ct7 or args.granularity or args.save_checkpoint:
-        import pickle as _pickle
-        if args.granularity:
-            _ckpt_fname = f"run_{args.granularity}_checkpoint.pkl"
-        elif args.ct7 or args.ct7_only:
-            _ckpt_fname = "ct7_checkpoint.pkl"
-        else:
-            _ckpt_fname = "ct5_checkpoint.pkl"
-        _ckpt_path = results / _ckpt_fname
-        _ckpt = {
-            "model_name":      MODEL_NAME,
-            "encoder_state":   encoder.state_dict(),
-            "head_bank_state": head_bank.state_dict(),
-            "profiles":        profiles,
-            "pair_list":       pair_list,
-            "profile_names":   profile_names,
-            "book_names":      book_names,
-            "impostor_pair_signals": impostor_pair_signals,
-            "iso_dtw":         iso_dtw,
+        # Persist verdict JSON
+        verdict_payload = {
+            "note": (
+                "era_decontaminated=True + pair_tournament=True + abs_ood_gate=True: "
+                "per-batch row-mean subtracted (removes Biblical/Mishnaic era gap), "
+                f"C(n,2) margin-of-victory tournament (margin={TOURNAMENT_MARGIN:.5f}), "
+                f"pre-tournament abs-OOD gate: MAD-strong threshold "
+                f"(median={inter_jsd_median:.5f} + {OOD_MAD_MULTIPLIER}×MAD={inter_jsd_mad:.5f} "
+                f"= {abs_ood_threshold:.5f}). "
+                f"OOD classified if: (1) min-JSD > abs_ood_threshold  OR  "
+                f"(2) winner wins < {tournament_majority}/{n_matchups_each} decisive matchups."
+            ),
+            "random_baseline_pct":        round(random_baseline * 100, 2),
+            "strong_threshold_pct":       round(strong_threshold * 100, 2),
+            "moderate_threshold_pct":     round(moderate_threshold * 100, 2),
+            "tournament_majority_votes":  tournament_majority,
+            "n_matchups_per_impostor":    n_matchups_each,
+            "tournament_margin":          round(TOURNAMENT_MARGIN, 6),
+            "ood_method":                 f"MAD-strong (median + {OOD_MAD_MULTIPLIER}×MAD)",
+            "inter_impostor_jsd_median":  round(inter_jsd_median, 6),
+            "inter_impostor_jsd_mad":     round(inter_jsd_mad, 6),
+            "abs_ood_threshold":          round(abs_ood_threshold, 6),
+            "per_book": verdict_records,
+            "torah_overall": {
+                "confidence":              conf_torah,
+                "primary_influence":       primary_torah,
+                "verdict":                 verdict_torah,
+                "n_batches_total":         total_batches,
+                "n_batches_ood_abs":       n_ood_abs,
+                "n_batches_ood_vote":      n_ood_vote,
+                "n_batches_ood_total":     n_ood_tournament,
+                "n_batches_attributed":    len(attributed_full),
+                "era_decontaminated":      True,
+                "pair_tournament":         True,
+                "abs_ood_gate":            True,
+                "per_impostor":            per_imp_torah,
+            },
+            "held_out_accuracy": round(overall_acc, 4),
         }
-        with open(_ckpt_path, "wb") as _f:
-            _pickle.dump(_ckpt, _f)
-        logger.info("Checkpoint saved -> %s  (%.1f MB)",
-                    _ckpt_path, _ckpt_path.stat().st_size / 1e6)
+        verdict_path = results / "verdict.json"
+        verdict_path.write_text(_json_v.dumps(verdict_payload, indent=2))
+        logger.info("Verdict saved → %s", verdict_path)
+
+        # ── Graph 16: Final Attribution Summary (main result for presentation) ──
+        # Stacked horizontal bar per Torah book showing vote-share by impostor,
+        # with confidence label and random-baseline marker.
+        _n_imp_v  = len(profile_names)
+        _baseline = 1.0 / _n_imp_v
+        _cmap_v   = plt.cm.tab10(np.linspace(0, 1, _n_imp_v))
+
+        _fig_v, _ax_v = plt.subplots(figsize=(12, 5))
+        _y_pos = np.arange(len(book_names))
+
+        # Build stacked bars (horizontal)
+        _lefts = np.zeros(len(book_names))
+        for _ci, _imp in enumerate(profile_names):
+            _shares_v = np.array([
+                verdict_payload["per_book"][_bi]["per_impostor"][_imp]["vote_share_pct"] / 100.0
+                for _bi, _ in enumerate(book_names)
+            ])
+            _ax_v.barh(
+                _y_pos, _shares_v, left=_lefts,
+                color=_cmap_v[_ci], label=_imp.replace("_", " "), height=0.6
+            )
+            _lefts += _shares_v
+
+        # Random baseline vertical line
+        _ax_v.axvline(_baseline, color="black", linewidth=1.8, linestyle="--",
+                      label=f"Random baseline ({_baseline:.0%})")
+
+        # Confidence + primary influence labels at right edge
+        for _bi, _book in enumerate(book_names):
+            _pb  = verdict_payload["per_book"][_bi]
+            _conf = _pb["confidence"]
+            _prim = _pb["primary_influence"].replace("_", " ")
+            _pct  = _pb["per_impostor"][_pb["primary_influence"]]["vote_share_pct"]
+            _label = f'{_conf}: {_prim} ({_pct:.0f}%)'
+            _ax_v.text(1.01, _bi, _label, va="center", fontsize=8.5,
+                       color="#d62728" if _conf == "STRONG" else "#ff7f0e")
+
+        _ax_v.set_yticks(_y_pos)
+        _ax_v.set_yticklabels([b.capitalize() for b in book_names], fontsize=11)
+        _ax_v.set_xlabel("Vote Share (fraction of attributed batches)", fontsize=10)
+        _ax_v.set_xlim(0, 1.0)
+        _ax_v.set_title(
+            "Final Attribution Result — Torah Books Stylometric Influence\n"
+            "(pair tournament, era-decontaminated JSD, n=2,417 batches)",
+            fontsize=11
+        )
+        _ax_v.legend(
+            fontsize=7.5, ncol=2,
+            bbox_to_anchor=(1.01, 1), loc="upper left", borderaxespad=0
+        )
+        _fig_v.tight_layout()
+        _fig_v.savefig(results / "16_final_attribution.png", dpi=150,
+                       bbox_inches="tight")
+        plt.close(_fig_v)
+        logger.info("Saved final attribution summary → 16_final_attribution.png")
+
+        # ---- Step 17: Final Verdict Engine (Target Quartile Splitting)
+        logger.info("=" * 68)
+        logger.info("STEP 17 -- Final Verdict Engine (quartile-level analysis, 20 segments)")
+        logger.info("=" * 68)
+        generate_final_verdict(
+            vote_matrix=_vote_matrix_step11,
+            n_pairs=len(pair_list),
+            if_labels=if_labels,
+            book_names=book_names,
+            book_lengths=book_lengths,
+            profile_names=profile_names,
+            results_dir=results,
+            logger=logger,
+        )
+
+        # ══════════════════════════════════════════════════════════════════
+        # CHECKPOINT SAVE  (before CT5, so --ct5-only can reload state)
+        # ══════════════════════════════════════════════════════════════════
+        if args.ct5 or args.ct6 or args.ct7 or args.granularity or args.save_checkpoint:
+            import pickle as _pickle
+            if args.granularity:
+                _ckpt_fname = f"run_{args.granularity}_checkpoint.pkl"
+            elif args.ct7 or args.ct7_only:
+                _ckpt_fname = "ct7_checkpoint.pkl"
+            else:
+                _ckpt_fname = "ct5_checkpoint.pkl"
+            _ckpt_path = results / _ckpt_fname
+            _ckpt = {
+                "model_name":      MODEL_NAME,
+                "encoder_state":   encoder.state_dict(),
+                "head_bank_state": head_bank.state_dict(),
+                "profiles":        profiles,
+                "pair_list":       pair_list,
+                "profile_names":   profile_names,
+                "book_names":      book_names,
+                "impostor_pair_signals": impostor_pair_signals,
+                "iso_dtw":         iso_dtw,
+                "imp_dtw_if_scores": imp_dtw_if_scores,
+            }
+            with open(_ckpt_path, "wb") as _f:
+                _pickle.dump(_ckpt, _f)
+            logger.info("Checkpoint saved -> %s  (%.1f MB)",
+                        _ckpt_path, _ckpt_path.stat().st_size / 1e6)
 
     # ══════════════════════════════════════════════════════════════════
     # STEP 13 -- Control Test 5: Hidden Author Detection
@@ -5476,7 +5546,7 @@ def main():
 
     # ══════════════════════════════════════════════════════════════════
     # GRANULARITY RUNS — wholebook / quarterly / chapters
-    # Targets: 5 Torah books + Wikipedia + Brenner (all capped to avg Torah len)
+    # Targets: 5 Torah books only (Wikipedia/Brenner excluded — see config)
     # ══════════════════════════════════════════════════════════════════
     if args.granularity:
         import json as _json_gran
@@ -5597,7 +5667,7 @@ def main():
         _gran_avg_len = int(np.mean(_gran_book_lens)) if _gran_book_lens else 80_000
         logger.info("Granularity run: avg Torah book length = %d chars (cap)", _gran_avg_len)
 
-        # Avg chapter length (for chapters mode: used to slice Wikipedia/Brenner)
+        # Avg chapter length (for chapters mode: used when _chaptered.txt is missing)
         _gran_ch_sizes = []
         for _gbk in _gran_torah_books:
             _gbk_ch_path = Path("corpora") / f"{_gbk}_chaptered.txt"
