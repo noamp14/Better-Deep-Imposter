@@ -1,0 +1,117 @@
+{
+  "method": "DTW-IF  (thesis Shulman-Anteby \u00a72.1.4-2.1.5)",
+  "n_pairs": 45,
+  "torah_if_scores": {
+    "genesis": 0.03329,
+    "exodus": 0.03727,
+    "leviticus": 0.04705,
+    "numbers": 0.01494,
+    "deuteronomy": 0.00191
+  },
+  "torah_if_labels": {
+    "genesis": 1,
+    "exodus": 1,
+    "leviticus": 1,
+    "numbers": 1,
+    "deuteronomy": 1
+  },
+  "impostor_if_scores": {
+    "jeremiah": -0.00831,
+    "ezekiel": 0.0119,
+    "amos": 0.02644,
+    "psalms": 0.03321,
+    "proverbs": 0.06931,
+    "job": 0.02815,
+    "samuel": 0.00092,
+    "kings": 0.03929,
+    "chronicles": 0.03137,
+    "ben_sira": 0.03599
+  },
+  "torah_dtw_attribution": {
+    "genesis": {
+      "winner": "kings",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "jeremiah": 5,
+        "ezekiel": 7,
+        "amos": 3,
+        "psalms": 2,
+        "proverbs": 1,
+        "job": 5,
+        "samuel": 8,
+        "kings": 9,
+        "chronicles": 5,
+        "ben_sira": 0
+      }
+    },
+    "exodus": {
+      "winner": "kings",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "jeremiah": 6,
+        "ezekiel": 5,
+        "amos": 3,
+        "psalms": 1,
+        "proverbs": 2,
+        "job": 4,
+        "samuel": 7,
+        "kings": 9,
+        "chronicles": 8,
+        "ben_sira": 0
+      }
+    },
+    "leviticus": {
+      "winner": "ezekiel",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "jeremiah": 5,
+        "ezekiel": 9,
+        "amos": 4,
+        "psalms": 1,
+        "proverbs": 2,
+        "job": 5,
+        "samuel": 5,
+        "kings": 8,
+        "chronicles": 6,
+        "ben_sira": 0
+      }
+    },
+    "numbers": {
+      "winner": "kings",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "jeremiah": 5,
+        "ezekiel": 6,
+        "amos": 3,
+        "psalms": 2,
+        "proverbs": 1,
+        "job": 4,
+        "samuel": 7,
+        "kings": 9,
+        "chronicles": 8,
+        "ben_sira": 0
+      }
+    },
+    "deuteronomy": {
+      "winner": "jeremiah",
+      "winner_pairs": 9,
+      "winner_share": 0.2,
+      "all_votes": {
+        "jeremiah": 9,
+        "ezekiel": 7,
+        "amos": 4,
+        "psalms": 1,
+        "proverbs": 2,
+        "job": 3,
+        "samuel": 7,
+        "kings": 6,
+        "chronicles": 6,
+        "ben_sira": 0
+      }
+    }
+  }
+}

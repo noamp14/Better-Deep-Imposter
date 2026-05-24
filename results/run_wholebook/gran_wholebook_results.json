@@ -1,0 +1,100 @@
+{
+  "description": "Granularity run: wholebook  —  backbone=dicta-il/BEREL  CHUNK_SIZE=50  BATCHES_PER_CHUNK=5",
+  "granularity": "wholebook",
+  "backbone": "dicta-il/BEREL",
+  "chunk_size": 50,
+  "batches_per_chunk": 5,
+  "avg_torah_book_len": 81538,
+  "results": {
+    "genesis": {
+      "label": "Genesis",
+      "expected": "torah",
+      "granularity": "wholebook",
+      "n_segments": 1,
+      "scores": [
+        0.023
+      ],
+      "seg_labels": [
+        "Genesis"
+      ],
+      "n_positive": 1,
+      "n_negative": 0,
+      "mean_score": 0.023
+    },
+    "exodus": {
+      "label": "Exodus",
+      "expected": "torah",
+      "granularity": "wholebook",
+      "n_segments": 1,
+      "scores": [
+        0.01069
+      ],
+      "seg_labels": [
+        "Exodus"
+      ],
+      "n_positive": 1,
+      "n_negative": 0,
+      "mean_score": 0.01069
+    },
+    "leviticus": {
+      "label": "Leviticus",
+      "expected": "torah",
+      "granularity": "wholebook",
+      "n_segments": 1,
+      "scores": [
+        0.02627
+      ],
+      "seg_labels": [
+        "Leviticus"
+      ],
+      "n_positive": 1,
+      "n_negative": 0,
+      "mean_score": 0.02627
+    },
+    "numbers": {
+      "label": "Numbers",
+      "expected": "torah",
+      "granularity": "wholebook",
+      "n_segments": 1,
+      "scores": [
+        0.02446
+      ],
+      "seg_labels": [
+        "Numbers"
+      ],
+      "n_positive": 1,
+      "n_negative": 0,
+      "mean_score": 0.02446
+    },
+    "deuteronomy": {
+      "label": "Deuteronomy",
+      "expected": "torah",
+      "granularity": "wholebook",
+      "n_segments": 1,
+      "scores": [
+        0.02446
+      ],
+      "seg_labels": [
+        "Deuteronomy"
+      ],
+      "n_positive": 1,
+      "n_negative": 0,
+      "mean_score": 0.02446
+    },
+    "isaiah": {
+      "label": "Isaiah",
+      "expected": "ood",
+      "granularity": "wholebook",
+      "n_segments": 1,
+      "scores": [
+        0.02446
+      ],
+      "seg_labels": [
+        "Isaiah"
+      ],
+      "n_positive": 1,
+      "n_negative": 0,
+      "mean_score": 0.02446
+    }
+  }
+}
