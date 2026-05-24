@@ -426,8 +426,9 @@ def plot_pair_torah(
     ax.set_ylabel(f"DTW cost per window\n(deviation from midpoint — {name_a} vs {name_b})")
     ax.set_xlim(0, n_c)
     ax.set_xlabel(f"Rolling batch index (sliding window start, size={k}, stride=1)")
+    _thr_str = f"{jsd_threshold:.4f}" if jsd_threshold is not None else "N/A"
     ax.set_title(f"Separator: {name_a} vs {name_b}  |  "
-                 f"JSD threshold = {jsd_threshold:.4f}  |  "
+                 f"JSD threshold = {_thr_str}  |  "
                  f"{n_ood}/{n_total} batches OOD  |  DTW-aligned  |  "
                  f"{n_c} windows ({n_c / max(1, n_c // k):.1f}× vs non-overlapping)")
     ax.grid(True, alpha=0.3, ls="--")
@@ -2344,6 +2345,19 @@ def main():
             "Run C (chapters) uses CHUNK_SIZE=20 and must train separately."
         ),
     )
+    ap.add_argument(
+        "--nn-jsd", action="store_true",
+        help=(
+            "Run D — Nearest-Neighbour JSD tournament (Volkovich-Avros 2025 §3.1). "
+            "Replaces the whole-book Gaussian profile comparison with a batch-level "
+            "nearest-neighbour rule: for each target batch, find the minimum JSD to "
+            "any batch in impostor A (avg_min_jsd_A) and impostor B (avg_min_jsd_B), "
+            "average over k batches per chunk, then assign 0/1 label by which impostor "
+            "is closer. Everything downstream (DTW, Isolation Forest, 45-pair tournament) "
+            "stays identical. Results saved to results/run_d/. "
+            "Requires a prior training run (uses encoder + head_bank from Steps 1-8)."
+        ),
+    )
     args = ap.parse_args()
 
     # ── Dynamic config import ─────────────────────────────────────────────
@@ -2514,7 +2528,17 @@ def main():
     # checkpoint via --gran-checkpoint results/run_wholebook/run_wholebook_checkpoint.pkl
     # Run C (chapters, CHUNK_SIZE=20) requires its own training run.
     _gran_ckpt_loaded = False
-    if args.granularity and args.gran_checkpoint:
+    overall_acc = 0.0          # default — overwritten by main pipeline if it runs
+    impostor_cls_train = None  # overwritten by Step 7; recomputed in Run D if needed
+    torah_cls_by_book  = None  # overwritten by Step 8; recomputed in Run D if needed
+    # Auto-detect checkpoint for Run D if not explicitly provided
+    if args.nn_jsd and not args.gran_checkpoint:
+        _auto_ckpt = Path("results/run_wholebook/run_wholebook_checkpoint.pkl")
+        if _auto_ckpt.exists():
+            args.gran_checkpoint = str(_auto_ckpt)
+            logger.info("--nn-jsd: auto-detected checkpoint at %s", _auto_ckpt)
+
+    if (args.granularity or args.nn_jsd) and args.gran_checkpoint:
         import pickle as _pickle_gran
         _gran_ckpt_path = Path(args.gran_checkpoint)
         if not _gran_ckpt_path.exists():
@@ -2559,9 +2583,10 @@ def main():
         iso_dtw               = _ckpt_gc["iso_dtw"]
         imp_dtw_if_scores     = _ckpt_gc.get("imp_dtw_if_scores", [])
         _gran_ckpt_loaded = True
+        _next_step = args.granularity.upper() if args.granularity else "RUN D (NN-JSD)"
         logger.info(
-            "Granularity checkpoint loaded — skipping Steps 1-12, "
-            "jumping straight to %s scoring.", args.granularity.upper()
+            "Checkpoint loaded — skipping Steps 1-12, "
+            "jumping straight to %s scoring.", _next_step
         )
 
     if not _gran_ckpt_loaded:
@@ -6021,6 +6046,351 @@ def main():
                 _tr["n_negative"], _tr["n_segments"],
                 _tr["expected"], _pf,
             )
+        logger.info("=" * 68)
+
+    # ════════════════════════════════════════════════════════════════════
+    # RUN D — Nearest-Neighbour JSD Tournament (--nn-jsd)
+    #
+    # Implements the batch-level comparison from Volkovich-Avros 2025 §3.1:
+    #   "Divide all texts (targets AND impostors) into sequential batches of
+    #    equal word size L."  The separator decision is replaced by a distance
+    #    rule: avg_min_jsd_A vs avg_min_jsd_B decides each chunk's 0/1 label.
+    #
+    # Algorithm (per impostor pair A, B):
+    #   1. Project all impostor-A CLS batches through head_bank → (mu_A, var_A)
+    #   2. Project all impostor-B CLS batches through head_bank → (mu_B, var_B)
+    #   3. Project target CLS batches through A's head → (mu_t_A, var_t_A)
+    #      Project target CLS batches through B's head → (mu_t_B, var_t_B)
+    #   4. For each target batch i:
+    #        min_jsd_A[i] = min_j JSD( (mu_t_A[i], var_t_A[i]), (mu_A[j], var_A[j]) )
+    #        min_jsd_B[i] = min_j JSD( (mu_t_B[i], var_t_B[i]), (mu_B[j], var_B[j]) )
+    #   5. Group into chunks of k=BATCHES_PER_CHUNK:
+    #        avg_min_jsd_A(chunk) = mean( min_jsd_A[batch] for batch in chunk )
+    #        avg_min_jsd_B(chunk) = mean( min_jsd_B[batch] for batch in chunk )
+    #        signal(chunk) = 0 if avg_min_jsd_A < avg_min_jsd_B else 1
+    #   6. DTW + Isolation Forest — identical to Step 12.
+    #
+    # Addresses the professor's asymmetry concern: both target and impostor
+    # are compared at the same 50-token batch granularity.
+    # ════════════════════════════════════════════════════════════════════
+    if args.nn_jsd:
+        logger.info("=" * 68)
+        logger.info("RUN D — Nearest-Neighbour JSD Tournament (--nn-jsd)")
+        logger.info("=" * 68)
+
+        _rund_dir = Path("results/run_d")
+        _rund_dir.mkdir(parents=True, exist_ok=True)
+        _rund_pairs_dir = _rund_dir / "pairs"
+        _rund_pairs_dir.mkdir(exist_ok=True)
+
+        # ── Step D0: Ensure CLS vectors exist (may be missing if --gran-checkpoint) ──
+        # impostor_cls_train and torah_cls_by_book are only built inside
+        # `if not _gran_ckpt_loaded:`. When --gran-checkpoint is used, we
+        # must recompute them here from the restored encoder.
+        from preprocessing import clean_hebrew as _clean_heb_rund
+        if "impostor_cls_train" not in dir() or impostor_cls_train is None:
+            logger.info("RUN D Step 0 — Recomputing impostor CLS vectors (checkpoint path)")
+            impostor_cls_train = {}
+            encoder.eval()
+            with torch.no_grad():
+                for _spec in IMPOSTOR_BOOKS:
+                    _cp = Path(f"corpora/{_spec.filename}.txt")
+                    if not _cp.exists():
+                        continue
+                    _txt = _clean_heb_rund(load_corpus(str(_cp)))
+                    _toks = tokenizer(_txt, add_special_tokens=False)["input_ids"]
+                    _btks = chunk_tokens(_toks, CHUNK_SIZE)
+                    _pad_id = tokenizer.pad_token_id or 0
+                    _cls_list = []
+                    for _bch in _btks:
+                        _pm  = pad_and_mask(_bch, CHUNK_SIZE, pad_id=_pad_id)
+                        _ids = _pm["input_ids"].unsqueeze(0).to(device)
+                        _msk = _pm["attention_mask"].unsqueeze(0).to(device)
+                        _cls_list.append(encoder(_ids, _msk).squeeze(0).cpu())
+                    if _cls_list:
+                        impostor_cls_train[_spec.filename] = torch.stack(_cls_list)
+                        logger.info("  %-12s: %d CLS vectors", _spec.filename, len(_cls_list))
+
+        if "torah_cls_by_book" not in dir() or torah_cls_by_book is None:
+            logger.info("RUN D Step 0 — Recomputing Torah CLS vectors (checkpoint path)")
+            torah_cls_by_book = {}
+            encoder.eval()
+            with torch.no_grad():
+                for _bk in book_names:
+                    _cp = Path(f"corpora/{_bk}.txt")
+                    if not _cp.exists():
+                        continue
+                    _txt = _clean_heb_rund(load_corpus(str(_cp)))
+                    _toks = tokenizer(_txt, add_special_tokens=False)["input_ids"]
+                    _btks = chunk_tokens(_toks, CHUNK_SIZE)
+                    _pad_id = tokenizer.pad_token_id or 0
+                    _cls_list = []
+                    for _bch in _btks:
+                        _pm  = pad_and_mask(_bch, CHUNK_SIZE, pad_id=_pad_id)
+                        _ids = _pm["input_ids"].unsqueeze(0).to(device)
+                        _msk = _pm["attention_mask"].unsqueeze(0).to(device)
+                        _cls_list.append(encoder(_ids, _msk).squeeze(0).cpu())
+                    if _cls_list:
+                        torah_cls_by_book[_bk] = torch.stack(_cls_list)
+                        logger.info("  %-12s: %d CLS vectors", _bk, len(_cls_list))
+
+        # ── Step D1: Project all impostor CLS batches → (mu, var) per head ──
+        # For pair (A, B) we need impostor-A in A's head space,
+        # and impostor-B in B's head space.
+        # We precompute all (name → mu_matrix, var_matrix) once.
+        logger.info("RUN D Step 1 — Projecting impostor CLS batches through heads")
+        _rund_imp_mu:  Dict[str, torch.Tensor] = {}   # shape (N_imp, hidden)
+        _rund_imp_var: Dict[str, torch.Tensor] = {}
+        encoder.eval()
+        head_bank.eval()
+        with torch.no_grad():
+            for _imp_name in profile_names:
+                _cls = impostor_cls_train[_imp_name].to(device)  # (N, hidden)
+                _mu, _var = head_bank(_cls, _imp_name)
+                _rund_imp_mu[_imp_name]  = _mu.cpu()
+                _rund_imp_var[_imp_name] = _var.cpu()
+                logger.info("  %-12s: %d reference batches", _imp_name, _mu.shape[0])
+
+        # ── Step D2: Project Torah CLS batches through every impostor head ──
+        # torah_cls_by_book[book]: (N_book, hidden) CLS vectors (already on CPU)
+        # We need projections per head for each Torah book.
+        logger.info("RUN D Step 2 — Projecting Torah CLS batches through all heads")
+        # _rund_torah_mu[book][head_name] → (N_book, hidden)
+        _rund_torah_mu:  Dict[str, Dict[str, torch.Tensor]] = {b: {} for b in book_names}
+        _rund_torah_var: Dict[str, Dict[str, torch.Tensor]] = {b: {} for b in book_names}
+        with torch.no_grad():
+            for _book in book_names:
+                _tcls = torah_cls_by_book[_book].to(device)
+                for _hname in profile_names:
+                    _tmu, _tvar = head_bank(_tcls, _hname)
+                    _rund_torah_mu[_book][_hname]  = _tmu.cpu()
+                    _rund_torah_var[_book][_hname] = _tvar.cpu()
+
+        # ── Helper: compute per-batch min-JSD of target batches to reference ──
+        def _nn_min_jsd(
+            mu_target: torch.Tensor,   # (N_t, H)
+            var_target: torch.Tensor,  # (N_t, H)
+            mu_ref: torch.Tensor,      # (N_r, H)
+            var_ref: torch.Tensor,     # (N_r, H)
+            batch_size: int = 128,
+        ) -> np.ndarray:
+            """For each of the N_t target batches, compute min JSD over N_r reference batches.
+
+            Processes target batches in mini-batches of `batch_size` to avoid
+            building an (N_t × N_r × H) tensor in memory.
+
+            Returns np.ndarray shape (N_t,).
+            """
+            N_t = mu_target.shape[0]
+            N_r = mu_ref.shape[0]
+            min_jsds = np.empty(N_t, dtype=np.float32)
+            for _start in range(0, N_t, batch_size):
+                _end = min(_start + batch_size, N_t)
+                _B = _end - _start
+                # Expand target: (_B, 1, H) → (_B, N_r, H)
+                _mu_t = mu_target[_start:_end].unsqueeze(1).expand(_B, N_r, -1)  # (_B, N_r, H)
+                _var_t = var_target[_start:_end].unsqueeze(1).expand(_B, N_r, -1)
+                # Expand ref: (1, N_r, H) → (_B, N_r, H)
+                _mu_r  = mu_ref.unsqueeze(0).expand(_B, N_r, -1)
+                _var_r = var_ref.unsqueeze(0).expand(_B, N_r, -1)
+                # Reshape to (B*N_r, H) for jsd_gaussian which expects 2D
+                _jsds = jsd_gaussian(
+                    _mu_t.reshape(_B * N_r, -1),
+                    _var_t.reshape(_B * N_r, -1),
+                    _mu_r.reshape(_B * N_r, -1),
+                    _var_r.reshape(_B * N_r, -1),
+                ).reshape(_B, N_r)                    # (_B, N_r)
+                min_jsds[_start:_end] = _jsds.min(dim=1).values.numpy()
+            return min_jsds
+
+        # ── Step D3: Per-pair NN-JSD signal computation ───────────────────
+        logger.info("RUN D Step 3 — Computing NN-JSD signals for all %d pairs", len(pair_list))
+
+        # Concatenate Torah CLS boundaries (same layout as main pipeline)
+        _rund_boundaries: List[int] = [0]
+        for _b in book_names:
+            _rund_boundaries.append(_rund_boundaries[-1] + torah_cls_by_book[_b].shape[0])
+        _rund_full_n = _rund_boundaries[-1]
+
+        # Build full-Torah mu/var projection per head (concatenated across books)
+        _rund_full_mu:  Dict[str, torch.Tensor] = {}   # head → (N_total, H)
+        _rund_full_var: Dict[str, torch.Tensor] = {}
+        for _hname in profile_names:
+            _rund_full_mu[_hname]  = torch.cat([_rund_torah_mu[_b][_hname]  for _b in book_names])
+            _rund_full_var[_hname] = torch.cat([_rund_torah_var[_b][_hname] for _b in book_names])
+
+        _rund_torah_pair_signals: Dict[int, Dict[str, np.ndarray]] = {}
+        _rund_imp_pair_signals:   Dict[int, Dict[str, np.ndarray]] = {}
+
+        for _pidx, (_na, _nb) in enumerate(pair_list):
+            logger.info("  Pair %02d/%02d: %s vs %s", _pidx + 1, len(pair_list), _na, _nb)
+
+            # Reference batches (impostor A in A's head, impostor B in B's head)
+            _mu_A,  _var_A  = _rund_imp_mu[_na],  _rund_imp_var[_na]
+            _mu_B,  _var_B  = _rund_imp_mu[_nb],  _rund_imp_var[_nb]
+
+            # Torah batches in A's head space and B's head space
+            _mu_tA, _var_tA = _rund_full_mu[_na], _rund_full_var[_na]
+            _mu_tB, _var_tB = _rund_full_mu[_nb], _rund_full_var[_nb]
+
+            # Per-batch min-JSD to each impostor's reference pool
+            _min_jsd_A = _nn_min_jsd(_mu_tA, _var_tA, _mu_A, _var_A)  # (N_total,)
+            _min_jsd_B = _nn_min_jsd(_mu_tB, _var_tB, _mu_B, _var_B)  # (N_total,)
+
+            # Chunk-level avg_min_jsd and binary signal
+            # Sliding windows (stride=1) — same as main pipeline
+            _min_jsd_A_list = _min_jsd_A.tolist()
+            _min_jsd_B_list = _min_jsd_B.tolist()
+
+            _wins_A = sliding_window_chunks(_min_jsd_A_list, BATCHES_PER_CHUNK, stride=1)
+            _wins_B = sliding_window_chunks(_min_jsd_B_list, BATCHES_PER_CHUNK, stride=1)
+
+            # avg_min_jsd per chunk
+            _avg_A = np.array([float(np.mean(w)) for w in _wins_A])
+            _avg_B = np.array([float(np.mean(w)) for w in _wins_B])
+
+            # Binary signal: 0 if avg_min_jsd_A < avg_min_jsd_B (closer to A), else 1
+            _raw_chunk_signal = (_avg_A >= _avg_B).astype(float)  # 0 → A wins, 1 → B wins
+
+            # Smooth + DTW (same as main pipeline)
+            _smoothed = smooth_signal(_raw_chunk_signal, window=SMOOTHING_WINDOW)
+            _reference_mid = np.full_like(_smoothed, 0.5)
+            _dtw_cost, _dtw_dist = align_with_dtw(
+                _smoothed, reference=_reference_mid, window_size=DTW_WINDOW
+            )
+            logger.info("    DTW distance to midpoint: %.4f", _dtw_dist)
+
+            # Plot
+            plot_pair_torah(
+                _dtw_cost, _rund_boundaries, book_names,
+                _na, _nb, BATCHES_PER_CHUNK, jsd_threshold=None,
+                n_ood=0, n_total=_rund_full_n,
+                out_path=_rund_pairs_dir / f"pair_{_pidx+1:02d}_{_na}_vs_{_nb}.png",
+            )
+
+            # Per-book Torah signals for DTW-IF
+            _rund_torah_pair_signals[_pidx] = {}
+            for _bi, _book in enumerate(book_names):
+                _lo = _rund_boundaries[_bi]
+                _hi = _rund_boundaries[_bi + 1]
+                _book_min_A = _min_jsd_A[_lo:_hi].tolist()
+                _book_min_B = _min_jsd_B[_lo:_hi].tolist()
+                _bwA = sliding_window_chunks(_book_min_A, BATCHES_PER_CHUNK, stride=1)
+                _bwB = sliding_window_chunks(_book_min_B, BATCHES_PER_CHUNK, stride=1)
+                _bA  = np.array([float(np.mean(w)) for w in _bwA])
+                _bB  = np.array([float(np.mean(w)) for w in _bwB])
+                _rund_torah_pair_signals[_pidx][_book] = (_bA >= _bB).astype(float)
+
+            # Impostor reference signals for DTW-IF
+            _rund_imp_pair_signals[_pidx] = {}
+            for _iname in profile_names:
+                # Project impostor X through A's head and B's head
+                # (must be in the correct head space to compare with A/B reference pools)
+                with torch.no_grad():
+                    _cls_x = impostor_cls_train[_iname].to(device)
+                    _mu_xA, _var_xA = head_bank(_cls_x, _na)
+                    _mu_xA = _mu_xA.cpu(); _var_xA = _var_xA.cpu()
+                    _mu_xB, _var_xB = head_bank(_cls_x, _nb)
+                    _mu_xB = _mu_xB.cpu(); _var_xB = _var_xB.cpu()
+                _xmin_A = _nn_min_jsd(_mu_xA, _var_xA, _mu_A, _var_A)
+                _xmin_B = _nn_min_jsd(_mu_xB, _var_xB, _mu_B, _var_B)
+                _xwA = sliding_window_chunks(_xmin_A.tolist(), BATCHES_PER_CHUNK, stride=1)
+                _xwB = sliding_window_chunks(_xmin_B.tolist(), BATCHES_PER_CHUNK, stride=1)
+                _xaA = np.array([float(np.mean(w)) for w in _xwA])
+                _xaB = np.array([float(np.mean(w)) for w in _xwB])
+                _rund_imp_pair_signals[_pidx][_iname] = (_xaA >= _xaB).astype(float)
+
+        # ── Step D4: DTW-IF on NN-JSD signals ─────────────────────────────
+        logger.info("RUN D Step 4 — DTW-IF on NN-JSD signals")
+
+        # Build 45-D feature vectors for each impostor and Torah book
+        # Feature[pidx] = min(DTW(signal, ref_A), DTW(signal, ref_B))
+        _rund_n_pairs = len(pair_list)
+
+        def _rund_feature(signals_by_pair: Dict[int, np.ndarray]) -> np.ndarray:
+            """Build 45-D DTW feature vector from per-pair signal dict."""
+            _feat = np.zeros(_rund_n_pairs, dtype=np.float64)
+            for _pi, (_na, _nb) in enumerate(pair_list):
+                _sig = signals_by_pair.get(_pi)
+                _ref_a = _rund_imp_pair_signals[_pi].get(_na)
+                _ref_b = _rund_imp_pair_signals[_pi].get(_nb)
+                if _sig is None or _ref_a is None or _ref_b is None or len(_sig) < 2:
+                    _feat[_pi] = 0.5  # neutral fallback
+                    continue
+                _sig_sm  = smooth_signal(_sig, min(SMOOTHING_WINDOW, len(_sig)))
+                _ref_a_sm = smooth_signal(_ref_a, min(SMOOTHING_WINDOW, len(_ref_a)))
+                _ref_b_sm = smooth_signal(_ref_b, min(SMOOTHING_WINDOW, len(_ref_b)))
+                _, _da = align_with_dtw(_sig_sm, _ref_a_sm, window_size=DTW_WINDOW)
+                _, _db = align_with_dtw(_sig_sm, _ref_b_sm, window_size=DTW_WINDOW)
+                _feat[_pi] = min(float(_da), float(_db))
+            return _feat
+
+        # Impostor features (training set for IF)
+        _rund_imp_features = []
+        for _iname in profile_names:
+            _imp_sigs = {_pi: _rund_imp_pair_signals[_pi].get(_iname, np.array([0.5]))
+                         for _pi in range(_rund_n_pairs)}
+            _rund_imp_features.append(_rund_feature(_imp_sigs))
+        _rund_X_imp = np.stack(_rund_imp_features)  # (n_impostors, 45)
+
+        # Fit Isolation Forest on impostor features
+        _rund_iso = IsolationForest(n_estimators=200, contamination=0.05, random_state=42)
+        _rund_iso.fit(_rund_X_imp)
+        logger.info("  IF fitted on %d impostor feature vectors", len(_rund_imp_features))
+
+        # Torah book features and IF scores
+        _rund_torah_scores: Dict[str, float] = {}
+        for _book in book_names:
+            _torah_sigs = {_pi: _rund_torah_pair_signals[_pi].get(_book, np.array([0.5]))
+                           for _pi in range(_rund_n_pairs)}
+            _feat = _rund_feature(_torah_sigs)
+            _sigma = float(_rund_iso.decision_function(_feat.reshape(1, -1))[0])
+            _rund_torah_scores[_book] = _sigma
+            _verdict = "IN-DIST (σ>0)" if _sigma > 0 else "OOD (σ<0)"
+            logger.info("  %-14s  σ = %+.5f  %s", _book, _sigma, _verdict)
+
+        # ── Step D5: Summary bar plot ──────────────────────────────────────
+        import matplotlib.patches as _mpatches_rund
+        _rund_labels  = [b.capitalize() for b in book_names]
+        _rund_scores_list = [_rund_torah_scores[b] for b in book_names]
+        _rund_colors  = ["#ff9900" if s > 0 else "#cc0000" for s in _rund_scores_list]
+        _fig_rund, _ax_rund = plt.subplots(figsize=(10, 5))
+        _ax_rund.bar(range(len(book_names)), _rund_scores_list,
+                     color=_rund_colors, edgecolor="black", linewidth=0.5)
+        _ax_rund.axhline(0, color="red", linestyle="--", linewidth=1.5)
+        _mean_rund = float(np.mean(_rund_scores_list))
+        _ax_rund.axhline(_mean_rund, color="black", linewidth=1.5,
+                         label=f"Mean σ = {_mean_rund:.5f}")
+        _ax_rund.set_xticks(range(len(book_names)))
+        _ax_rund.set_xticklabels(_rund_labels, fontsize=11)
+        _ax_rund.set_ylabel("DTW-IF Score  σ")
+        _ax_rund.set_title(
+            "Run D — Nearest-Neighbour JSD Tournament\n"
+            "Torah books vs Biblical Hebrew impostor bank (batch-level comparison)"
+        )
+        _n_pos_rund = sum(1 for s in _rund_scores_list if s > 0)
+        _n_neg_rund = sum(1 for s in _rund_scores_list if s <= 0)
+        _ax_rund.legend(handles=[
+            _mpatches_rund.Patch(color="#ff9900", label=f"σ>0 — in-dist ({_n_pos_rund}/{len(book_names)})"),
+            _mpatches_rund.Patch(color="#cc0000", label=f"σ<0 — OOD ({_n_neg_rund}/{len(book_names)})"),
+            matplotlib.lines.Line2D([0], [0], color="black", linewidth=1.5,
+                                    label=f"Mean σ = {_mean_rund:.5f}"),
+            matplotlib.lines.Line2D([0], [0], color="red", linestyle="--",
+                                    linewidth=1.5, label="IF boundary (σ=0)"),
+        ])
+        _fig_rund.tight_layout()
+        _fig_rund.savefig(_rund_dir / "rund_torah_if_scores.png", dpi=150)
+        plt.close(_fig_rund)
+        logger.info("Saved → results/run_d/rund_torah_if_scores.png")
+
+        # Save scores JSON
+        import json as _json_rund
+        with open(_rund_dir / "rund_scores.json", "w", encoding="utf-8") as _jf:
+            _json_rund.dump(_rund_torah_scores, _jf, indent=2)
+        logger.info("Saved → results/run_d/rund_scores.json")
+
+        logger.info("=" * 68)
+        logger.info("RUN D COMPLETE — results in results/run_d/")
         logger.info("=" * 68)
 
     # ---- Summary
