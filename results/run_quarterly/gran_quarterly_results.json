@@ -1,0 +1,136 @@
+{
+  "description": "Granularity run: quarterly  —  backbone=dicta-il/BEREL  CHUNK_SIZE=50  BATCHES_PER_CHUNK=5",
+  "granularity": "quarterly",
+  "backbone": "dicta-il/BEREL",
+  "chunk_size": 50,
+  "batches_per_chunk": 5,
+  "avg_torah_book_len": 81538,
+  "results": {
+    "genesis": {
+      "label": "Genesis",
+      "expected": "torah",
+      "granularity": "quarterly",
+      "n_segments": 4,
+      "scores": [
+        0.02654,
+        0.02699,
+        0.02842,
+        0.02788
+      ],
+      "seg_labels": [
+        "Q1",
+        "Q2",
+        "Q3",
+        "Q4"
+      ],
+      "n_positive": 4,
+      "n_negative": 0,
+      "mean_score": 0.02746
+    },
+    "exodus": {
+      "label": "Exodus",
+      "expected": "torah",
+      "granularity": "quarterly",
+      "n_segments": 4,
+      "scores": [
+        0.02887,
+        0.02931,
+        0.02546,
+        0.02931
+      ],
+      "seg_labels": [
+        "Q1",
+        "Q2",
+        "Q3",
+        "Q4"
+      ],
+      "n_positive": 4,
+      "n_negative": 0,
+      "mean_score": 0.02824
+    },
+    "leviticus": {
+      "label": "Leviticus",
+      "expected": "torah",
+      "granularity": "quarterly",
+      "n_segments": 4,
+      "scores": [
+        0.02931,
+        0.02887,
+        0.02842,
+        0.02887
+      ],
+      "seg_labels": [
+        "Q1",
+        "Q2",
+        "Q3",
+        "Q4"
+      ],
+      "n_positive": 4,
+      "n_negative": 0,
+      "mean_score": 0.02887
+    },
+    "numbers": {
+      "label": "Numbers",
+      "expected": "torah",
+      "granularity": "quarterly",
+      "n_segments": 4,
+      "scores": [
+        0.02931,
+        0.02887,
+        0.02842,
+        0.02887
+      ],
+      "seg_labels": [
+        "Q1",
+        "Q2",
+        "Q3",
+        "Q4"
+      ],
+      "n_positive": 4,
+      "n_negative": 0,
+      "mean_score": 0.02887
+    },
+    "deuteronomy": {
+      "label": "Deuteronomy",
+      "expected": "torah",
+      "granularity": "quarterly",
+      "n_segments": 4,
+      "scores": [
+        0.026,
+        0.02878,
+        0.02833,
+        0.02878
+      ],
+      "seg_labels": [
+        "Q1",
+        "Q2",
+        "Q3",
+        "Q4"
+      ],
+      "n_positive": 4,
+      "n_negative": 0,
+      "mean_score": 0.02797
+    },
+    "isaiah": {
+      "label": "Isaiah",
+      "expected": "ood",
+      "granularity": "quarterly",
+      "n_segments": 4,
+      "scores": [
+        0.02744,
+        0.02788,
+        0.02931,
+        0.02744
+      ],
+      "seg_labels": [
+        "Q1",
+        "Q2",
+        "Q3",
+        "Q4"
+      ],
+      "n_positive": 4,
+      "n_negative": 0,
+      "mean_score": 0.02802
+    }
+  }
+}
