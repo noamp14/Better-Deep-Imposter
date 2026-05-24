@@ -41,9 +41,11 @@ logger = logging.getLogger("deep_impostor.model")
 VAR_FLOOR: float = 1e-6
 
 
-class MsBERTEncoder(nn.Module):
-    """Shared MsBERT backbone — outputs raw [CLS] hidden states only.
+class HebrewBERTEncoder(nn.Module):
+    """Shared Hebrew BERT backbone — outputs raw [CLS] hidden states only.
 
+    Model-agnostic: loads any HuggingFace BERT-compatible checkpoint via
+    model_name (currently dicta-il/BEREL for classical Hebrew).
     Separated from the projection heads so per-book heads can be swapped
     or extended without touching the encoder.
     """
@@ -135,7 +137,7 @@ class BookHeadBank(nn.Module):
 class GaussianMsBERT(nn.Module):
     """Legacy single-head model kept for backward compatibility / ablations.
 
-    New code should use MsBERTEncoder + BookHeadBank instead.
+    New code should use HebrewBERTEncoder + BookHeadBank instead.
     """
 
     def __init__(self, model_name: str = MODEL_NAME):
@@ -237,7 +239,7 @@ def mc_embed(
 def mc_forward(
     ids: "torch.Tensor",
     mask: "torch.Tensor",
-    encoder: "MsBERTEncoder",
+    encoder: "HebrewBERTEncoder",
     head_bank: "BookHeadBank",
     book_name: str,
     n_passes: int = 30,
@@ -263,7 +265,7 @@ def mc_forward(
     Parameters
     ----------
     ids, mask : (1, chunk_size) tensors already on the correct device.
-    encoder   : MsBERTEncoder in eval() — dropout reactivated here temporarily.
+    encoder   : HebrewBERTEncoder in eval() — dropout reactivated here temporarily.
     head_bank : BookHeadBank in eval() — dropout reactivated here temporarily.
     book_name : key for the per-book head to use.
     n_passes  : number of stochastic forward passes (default 30).

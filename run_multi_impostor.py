@@ -54,7 +54,7 @@ from data import load_corpus, load_book_chapters, CHAPTER_SEP
 from distances import jsd_gaussian
 from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
-from model import MsBERTEncoder, BookHeadBank, PairHead, inject_noise
+from model import HebrewBERTEncoder, BookHeadBank, PairHead, inject_noise
 from preprocessing import chunk_tokens, sliding_window_chunks, pad_and_mask
 from profiles import AuthorProfile, build_profile
 from utils import (
@@ -2443,7 +2443,7 @@ def main():
 
         # Rebuild encoder + head_bank from saved weights
         tokenizer   = AutoTokenizer.from_pretrained(MODEL_NAME)
-        encoder     = MsBERTEncoder(model_name=MODEL_NAME).to(device)
+        encoder     = HebrewBERTEncoder(model_name=MODEL_NAME).to(device)
         _present    = list(_ckpt["head_bank_state"].keys())
         # Extract unique book prefixes from state-dict keys
         _hb_books   = sorted({k.split(".")[1] for k in _present
@@ -2489,7 +2489,7 @@ def main():
             return
 
         tokenizer   = AutoTokenizer.from_pretrained(MODEL_NAME)
-        encoder     = MsBERTEncoder(model_name=MODEL_NAME).to(device)
+        encoder     = HebrewBERTEncoder(model_name=MODEL_NAME).to(device)
         _present_ct7 = list(_ckpt_ct7["head_bank_state"].keys())
         _hb_books_ct7 = sorted({k.split(".")[1] for k in _present_ct7
                                  if k.startswith("mean_heads.")})
@@ -2544,7 +2544,7 @@ def main():
         # Restore tokenizer + encoder + head_bank from checkpoint
         tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
         _ckpt_gc_books = _ckpt_gc["book_names"]
-        encoder   = MsBERTEncoder(MODEL_NAME).to(device)
+        encoder   = HebrewBERTEncoder(MODEL_NAME).to(device)
         head_bank = BookHeadBank(encoder.hidden_size, _ckpt_gc_books).to(device)
         encoder.load_state_dict(_ckpt_gc["encoder_state"])
         head_bank.load_state_dict(_ckpt_gc["head_bank_state"])
@@ -2604,7 +2604,7 @@ def main():
         logger.info("STEP 2 -- load %s encoder + per-book BookHeadBank", MODEL_NAME)
         logger.info("=" * 68)
         present_books = list(train_chunks.keys())
-        encoder = MsBERTEncoder(model_name=MODEL_NAME).to(device)
+        encoder = HebrewBERTEncoder(model_name=MODEL_NAME).to(device)
         head_bank = BookHeadBank(present_books, hidden=encoder.hidden_size).to(device)
 
         n_enc   = sum(p.numel() for p in encoder.parameters())

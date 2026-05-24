@@ -53,7 +53,7 @@ from data import fetch_sefaria_book_safe, save_corpus, load_corpus
 from distances import jsd_gaussian
 from dtw_signal import align_with_dtw, smooth_signal
 from losses import ChunkPairDataset, JSDContrastiveLoss
-from model import MsBERTEncoder, BookHeadBank, mc_forward
+from model import HebrewBERTEncoder, BookHeadBank, mc_forward
 from preprocessing import clean_hebrew, chunk_tokens, pad_and_mask
 from profiles import AuthorProfile, build_profile
 import logging as _logging
@@ -370,7 +370,7 @@ def main():
 
     # ── Step 3: Build model ──────────────────────────────────────────────
     logger.info("STEP 3 -- Initialise MsBERT + BookHeadBank")
-    encoder  = MsBERTEncoder(MODEL_NAME).to(device)
+    encoder  = HebrewBERTEncoder(MODEL_NAME).to(device)
     head_bank = BookHeadBank(impostor_names, hidden=encoder.hidden_size).to(device)
 
     optimizer = optim.AdamW([
