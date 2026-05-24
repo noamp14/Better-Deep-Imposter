@@ -2543,7 +2543,6 @@ def main():
 
         # Restore tokenizer + encoder + head_bank from checkpoint
         tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-        from model import MsBERTEncoder, BookHeadBank
         _ckpt_gc_books = _ckpt_gc["book_names"]
         encoder   = MsBERTEncoder(MODEL_NAME).to(device)
         head_bank = BookHeadBank(encoder.hidden_size, _ckpt_gc_books).to(device)
