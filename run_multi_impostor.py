@@ -2323,12 +2323,12 @@ def main():
     ap.add_argument(
         "--granularity", choices=["wholebook", "quarterly", "chapters"], default=None,
         help=(
-            "Run the 3-granularity scoring pipeline. "
-            "wholebook: score each Torah book + Wikipedia + Brenner as one unit. "
+            "Run the 3-granularity scoring pipeline on the 5 Torah books. "
+            "wholebook: score each Torah book as one unit. "
             "quarterly: split each book into 4 equal parts and score each. "
-            "chapters: split each Torah book by chapter (uses *_chaptered.txt); "
-            "Wikipedia and Brenner are split into chapter-sized chunks. "
-            "All targets are capped to the average Torah book length. "
+            "chapters: split each Torah book by chapter (uses *_chaptered.txt). "
+            "Wikipedia and Brenner are NOT included — BEREL cannot separate them "
+            "from classical Hebrew impostors in this embedding space. "
             "CHUNK_SIZE and BATCHES_PER_CHUNK are auto-set per granularity. "
             "Results are saved to results/run_{granularity}/."
         ),
@@ -5640,8 +5640,17 @@ def main():
                 pos = end
             return segs
 
-        # ── Build target list: 5 Torah + Wikipedia + Brenner ─────────
-        _gran_targets = {}   # name → {"raw": str, "label": str, "expected": "torah"|"ood"}
+        # ── Build target list: 5 Torah books only ────────────────────
+        # NOTE: Wikipedia / Brenner are intentionally excluded from BEREL
+        # granularity runs.  BEREL is trained exclusively on classical/ancient
+        # Hebrew (Bible, Talmud, Midrash).  Both ancient-Hebrew impostors and
+        # modern-Hebrew controls (Wikipedia, Brenner) project into overlapping
+        # latent regions under BEREL — the DTW-IF boundary cannot separate them.
+        # MsBERT (trained on modern Hebrew) does achieve clean OOD separation,
+        # but is not used here.  Keeping only Torah targets keeps the results
+        # honest: the granularity runs answer "which Torah book is most similar
+        # to each impostor?" not "is Wikipedia OOD?".
+        _gran_targets = {}   # name → {"raw": str, "label": str, "expected": "torah"}
 
         for _gbk in _gran_torah_books:
             _gp = Path("corpora") / f"{_gbk}.txt"
@@ -5652,18 +5661,6 @@ def main():
                     "expected": "torah",
                     "chaptered_path": Path("corpora") / f"{_gbk}_chaptered.txt",
                 }
-
-        for _extra_name, _extra_label in [("brenner", "Brenner"), ("wikipedia_he", "Wikipedia")]:
-            _ep = Path("corpora") / f"{_extra_name}.txt"
-            if _ep.exists():
-                _gran_targets[_extra_name] = {
-                    "raw":      _load_and_cap(_ep, _gran_avg_len),
-                    "label":    _extra_label,
-                    "expected": "ood",
-                    "chaptered_path": None,
-                }
-            else:
-                logger.warning("Granularity run: %s.txt not found — skipped.", _extra_name)
 
         # ── Score each target at the chosen granularity ───────────────
         _gran_results = {}
