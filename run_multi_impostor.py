@@ -2358,6 +2358,18 @@ def main():
             "Requires a prior training run (uses encoder + head_bank from Steps 1-8)."
         ),
     )
+    ap.add_argument(
+        "--mean-chunk-jsd", action="store_true",
+        help=(
+            "Run E — Mean-Chunk JSD tournament. "
+            "Same full pipeline as the standard run (Steps 1-17, all graphs), but "
+            "replaces the profile-level JSD in each pair tournament with the mean JSD "
+            "over all individual training chunks of each impostor. For each Torah batch, "
+            "d_A = mean JSD(batch, every chunk of A), d_B = mean JSD(batch, every chunk of B). "
+            "More robust than nearest-neighbour (Run D) and more informative than the "
+            "aggregated profile (Run A). Results saved to results/run_e/."
+        ),
+    )
     args = ap.parse_args()
 
     # ── Dynamic config import ─────────────────────────────────────────────
@@ -2420,6 +2432,8 @@ def main():
         out_subdir = args.results_dir or f"results/run_{args.granularity}"
     elif args.ct7 or args.ct7_only:
         out_subdir = args.results_dir or "results/ct7"
+    elif getattr(args, "mean_chunk_jsd", False):
+        out_subdir = args.results_dir or "results/run_e"
     else:
         out_subdir = args.results_dir or _default_dir
     results = Path(out_subdir)
@@ -3257,6 +3271,43 @@ def main():
         pair_results_dir = results / "pairs"
         pair_results_dir.mkdir(exist_ok=True)
 
+        # ── Run E helper: mean-chunk JSD (replaces profile JSD) ─────────────
+        _use_mean_chunk_jsd = getattr(args, "mean_chunk_jsd", False)
+
+        def _mean_chunk_jsd_np(
+            mu_q: torch.Tensor,   # (N_q, H) CPU — query vectors
+            var_q: torch.Tensor,  # (N_q, H) CPU
+            mu_ref: torch.Tensor, # (N_r, H) CPU — reference chunk pool
+            var_ref: torch.Tensor,# (N_r, H) CPU
+            chunk_size: int = 256,# mini-batch over N_r to avoid OOM
+        ) -> np.ndarray:
+            """Mean JSD from each query to all reference chunks.
+
+            Returns numpy array shape (N_q,).  Computed entirely on CPU so it
+            never conflicts with GPU memory used by the pair_head training.
+            """
+            N_q = mu_q.shape[0]
+            N_r = mu_ref.shape[0]
+            result = torch.zeros(N_q)
+            for _s in range(0, N_r, chunk_size):
+                _e   = min(_s + chunk_size, N_r)
+                _mr  = mu_ref[_s:_e]   # (B, H)
+                _vr  = var_ref[_s:_e]
+                _B   = _e - _s
+                # Expand: (N_q, B, H)
+                _mq  = mu_q.unsqueeze(1).expand(N_q, _B, -1)
+                _vq  = var_q.unsqueeze(1).expand(N_q, _B, -1)
+                _mr2 = _mr.unsqueeze(0).expand(N_q, _B, -1)
+                _vr2 = _vr.unsqueeze(0).expand(N_q, _B, -1)
+                _jsds = jsd_gaussian(
+                    _mq.reshape(N_q * _B, -1),
+                    _vq.reshape(N_q * _B, -1),
+                    _mr2.reshape(N_q * _B, -1),
+                    _vr2.reshape(N_q * _B, -1),
+                ).reshape(N_q, _B)           # (N_q, B)
+                result += _jsds.sum(dim=1)   # accumulate
+            return (result / N_r).numpy()    # (N_q,)
+
         # Storage for Step 12 (DTW-IF analysis — thesis §2.1.4–2.1.5).
         # For each pair we save the smoothed chunk-level binary signal for every
         # Torah book and every impostor so that Step 12 can compute cross-document
@@ -3336,16 +3387,23 @@ def main():
                 test_var = test_var.cpu()
 
             n_test = test_mu.shape[0]
-            test_jsd_a = jsd_gaussian(
-                test_mu, test_var,
-                prof_a_mu.unsqueeze(0).expand(n_test, -1),
-                prof_a_var.unsqueeze(0).expand(n_test, -1),
-            ).numpy()
-            test_jsd_b = jsd_gaussian(
-                test_mu, test_var,
-                prof_b_mu.unsqueeze(0).expand(n_test, -1),
-                prof_b_var.unsqueeze(0).expand(n_test, -1),
-            ).numpy()
+            if _use_mean_chunk_jsd:
+                # Run E: mean JSD over all training chunks of each impostor
+                mu_a_all_cpu  = mu_a_all.cpu();  var_a_all_cpu  = var_a_all.cpu()
+                mu_b_all_cpu  = mu_b_all.cpu();  var_b_all_cpu  = var_b_all.cpu()
+                test_jsd_a = _mean_chunk_jsd_np(test_mu, test_var, mu_a_all_cpu, var_a_all_cpu)
+                test_jsd_b = _mean_chunk_jsd_np(test_mu, test_var, mu_b_all_cpu, var_b_all_cpu)
+            else:
+                test_jsd_a = jsd_gaussian(
+                    test_mu, test_var,
+                    prof_a_mu.unsqueeze(0).expand(n_test, -1),
+                    prof_a_var.unsqueeze(0).expand(n_test, -1),
+                ).numpy()
+                test_jsd_b = jsd_gaussian(
+                    test_mu, test_var,
+                    prof_b_mu.unsqueeze(0).expand(n_test, -1),
+                    prof_b_var.unsqueeze(0).expand(n_test, -1),
+                ).numpy()
             test_min_jsd = np.minimum(test_jsd_a, test_jsd_b)
             _pair_med = float(np.median(test_min_jsd))
             _pair_mad = float(np.median(np.abs(test_min_jsd - _pair_med)))
@@ -3360,16 +3418,20 @@ def main():
                 torah_var = torah_var.cpu()
 
             n_torah = torah_mu.shape[0]
-            torah_jsd_a = jsd_gaussian(
-                torah_mu, torah_var,
-                prof_a_mu.unsqueeze(0).expand(n_torah, -1),
-                prof_a_var.unsqueeze(0).expand(n_torah, -1),
-            ).numpy()
-            torah_jsd_b = jsd_gaussian(
-                torah_mu, torah_var,
-                prof_b_mu.unsqueeze(0).expand(n_torah, -1),
-                prof_b_var.unsqueeze(0).expand(n_torah, -1),
-            ).numpy()
+            if _use_mean_chunk_jsd:
+                torah_jsd_a = _mean_chunk_jsd_np(torah_mu, torah_var, mu_a_all_cpu, var_a_all_cpu)
+                torah_jsd_b = _mean_chunk_jsd_np(torah_mu, torah_var, mu_b_all_cpu, var_b_all_cpu)
+            else:
+                torah_jsd_a = jsd_gaussian(
+                    torah_mu, torah_var,
+                    prof_a_mu.unsqueeze(0).expand(n_torah, -1),
+                    prof_a_var.unsqueeze(0).expand(n_torah, -1),
+                ).numpy()
+                torah_jsd_b = jsd_gaussian(
+                    torah_mu, torah_var,
+                    prof_b_mu.unsqueeze(0).expand(n_torah, -1),
+                    prof_b_var.unsqueeze(0).expand(n_torah, -1),
+                ).numpy()
             torah_min_jsd = np.minimum(torah_jsd_a, torah_jsd_b)
 
             # Apply threshold: OOD if min_jsd > threshold
@@ -3439,16 +3501,20 @@ def main():
                     mu_i, var_i = pair_head(cls_imp.to(device))
                     mu_i = mu_i.cpu()
                     var_i = var_i.cpu()
-                    jsd_a_i = jsd_gaussian(
-                        mu_i, var_i,
-                        prof_a_mu.unsqueeze(0).expand(N_i, -1),
-                        prof_a_var.unsqueeze(0).expand(N_i, -1),
-                    ).numpy()
-                    jsd_b_i = jsd_gaussian(
-                        mu_i, var_i,
-                        prof_b_mu.unsqueeze(0).expand(N_i, -1),
-                        prof_b_var.unsqueeze(0).expand(N_i, -1),
-                    ).numpy()
+                    if _use_mean_chunk_jsd:
+                        jsd_a_i = _mean_chunk_jsd_np(mu_i, var_i, mu_a_all_cpu, var_a_all_cpu)
+                        jsd_b_i = _mean_chunk_jsd_np(mu_i, var_i, mu_b_all_cpu, var_b_all_cpu)
+                    else:
+                        jsd_a_i = jsd_gaussian(
+                            mu_i, var_i,
+                            prof_a_mu.unsqueeze(0).expand(N_i, -1),
+                            prof_a_var.unsqueeze(0).expand(N_i, -1),
+                        ).numpy()
+                        jsd_b_i = jsd_gaussian(
+                            mu_i, var_i,
+                            prof_b_mu.unsqueeze(0).expand(N_i, -1),
+                            prof_b_var.unsqueeze(0).expand(N_i, -1),
+                        ).numpy()
                     raw_i = (jsd_a_i > jsd_b_i).astype(float)
                     grp_i = sliding_window_chunks(raw_i.tolist(), BATCHES_PER_CHUNK, stride=1)
                     impostor_pair_signals[pair_idx][imp_name] = np.array(
