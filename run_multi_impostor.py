@@ -6223,24 +6223,50 @@ def main():
                 ).reshape(N_t, N_r)
                 return _jsds.min(dim=1).values          # GPU tensor (N_t,)
             except torch.cuda.OutOfMemoryError:
-                # Fallback: mini-batch loop (safe on any GPU size)
+                # Fallback 1: GPU mini-batch loop
                 torch.cuda.empty_cache()
-                _min_jsds = torch.empty(N_t, device=mu_target.device)
-                for _start in range(0, N_t, batch_size):
-                    _end = min(_start + batch_size, N_t)
-                    _B   = _end - _start
-                    _mu_t  = mu_target[_start:_end].unsqueeze(1).expand(_B, N_r, -1)
-                    _var_t = var_target[_start:_end].unsqueeze(1).expand(_B, N_r, -1)
-                    _mu_r  = mu_ref.unsqueeze(0).expand(_B, N_r, -1)
-                    _var_r = var_ref.unsqueeze(0).expand(_B, N_r, -1)
-                    _jsds  = jsd_gaussian(
-                        _mu_t.reshape(_B * N_r, -1),
-                        _var_t.reshape(_B * N_r, -1),
-                        _mu_r.reshape(_B * N_r, -1),
-                        _var_r.reshape(_B * N_r, -1),
-                    ).reshape(_B, N_r)
-                    _min_jsds[_start:_end] = _jsds.min(dim=1).values
-                return _min_jsds                        # GPU tensor (N_t,)
+                try:
+                    _min_jsds = torch.empty(N_t, device=mu_target.device)
+                    for _start in range(0, N_t, batch_size):
+                        _end = min(_start + batch_size, N_t)
+                        _B   = _end - _start
+                        _mu_t  = mu_target[_start:_end].unsqueeze(1).expand(_B, N_r, -1)
+                        _var_t = var_target[_start:_end].unsqueeze(1).expand(_B, N_r, -1)
+                        _mu_r  = mu_ref.unsqueeze(0).expand(_B, N_r, -1)
+                        _var_r = var_ref.unsqueeze(0).expand(_B, N_r, -1)
+                        _jsds  = jsd_gaussian(
+                            _mu_t.reshape(_B * N_r, -1),
+                            _var_t.reshape(_B * N_r, -1),
+                            _mu_r.reshape(_B * N_r, -1),
+                            _var_r.reshape(_B * N_r, -1),
+                        ).reshape(_B, N_r)
+                        _min_jsds[_start:_end] = _jsds.min(dim=1).values
+                    return _min_jsds                    # GPU tensor (N_t,)
+                except torch.cuda.OutOfMemoryError:
+                    # Fallback 2: CPU — always fits, just slower
+                    torch.cuda.empty_cache()
+                    _cpu_mt  = mu_target.cpu()
+                    _cpu_vt  = var_target.cpu()
+                    _cpu_mr  = mu_ref.cpu()
+                    _cpu_vr  = var_ref.cpu()
+                    _min_cpu = torch.empty(N_t)
+                    _cpu_bs  = 16   # tiny CPU mini-batch
+                    for _start in range(0, N_t, _cpu_bs):
+                        _end = min(_start + _cpu_bs, N_t)
+                        _B   = _end - _start
+                        _mu_t  = _cpu_mt[_start:_end].unsqueeze(1).expand(_B, N_r, -1)
+                        _var_t = _cpu_vt[_start:_end].unsqueeze(1).expand(_B, N_r, -1)
+                        _mu_r  = _cpu_mr.unsqueeze(0).expand(_B, N_r, -1)
+                        _var_r = _cpu_vr.unsqueeze(0).expand(_B, N_r, -1)
+                        _jsds  = jsd_gaussian(
+                            _mu_t.reshape(_B * N_r, -1),
+                            _var_t.reshape(_B * N_r, -1),
+                            _mu_r.reshape(_B * N_r, -1),
+                            _var_r.reshape(_B * N_r, -1),
+                        ).reshape(_B, N_r)
+                        _min_cpu[_start:_end] = _jsds.min(dim=1).values
+                    # Return on original device
+                    return _min_cpu.to(mu_target.device)
 
         # ── Step D3: Per-pair NN-JSD signal computation ───────────────────
         logger.info("RUN D Step 3 — Computing NN-JSD signals for all %d pairs", len(pair_list))
