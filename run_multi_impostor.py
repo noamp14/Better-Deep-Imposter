@@ -6078,6 +6078,15 @@ def main():
         logger.info("RUN D — Nearest-Neighbour JSD Tournament (--nn-jsd)")
         logger.info("=" * 68)
 
+        # Free GPU memory held by the main pipeline before Run D's
+        # matrix computations — avoids OOM on GPUs with <8 GB free.
+        torch.cuda.empty_cache()
+        import gc as _gc_rund; _gc_rund.collect()
+        if torch.cuda.is_available():
+            _free_gb = (torch.cuda.get_device_properties(0).total_memory
+                        - torch.cuda.memory_allocated()) / 1e9
+            logger.info("RUN D GPU memory free after cache clear: %.1f GB", _free_gb)
+
         _rund_dir = Path("results/run_d")
         _rund_dir.mkdir(parents=True, exist_ok=True)
         _rund_pairs_dir = _rund_dir / "pairs"
@@ -6190,7 +6199,7 @@ def main():
             var_target: torch.Tensor,  # (N_t, H) — GPU tensor
             mu_ref: torch.Tensor,      # (N_r, H) — GPU tensor
             var_ref: torch.Tensor,     # (N_r, H) — GPU tensor
-            batch_size: int = 4096,    # A100 40GB: 2386×860×768 fits in one shot
+            batch_size: int = 128,     # T4 16GB: conservative default to avoid OOM
         ) -> torch.Tensor:
             """Per target batch: min JSD over all reference batches.
 
