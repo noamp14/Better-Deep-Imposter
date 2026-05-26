@@ -2386,6 +2386,18 @@ def main():
         ),
     )
     ap.add_argument(
+        "--run-h", action="store_true",
+        help=(
+            "Run H — Chapter-level Attribution with main-pipeline IF. "
+            "Same chapter segmentation as Run G (binary-signal 45D → DTW → closest impostor), "
+            "but replaces the broken 10-sample IF with the main pipeline Isolation Forest "
+            "trained on ~5000 impostor chunk JSD vectors. Each chapter is scored by averaging "
+            "its batch-level JSD vectors (from full_jsd) and applying iso_forest.decision_function(). "
+            "Produces IF scores in the same range as Step 12 (mixed green/red chapters). "
+            "Results saved to results/run_h/."
+        ),
+    )
+    ap.add_argument(
         "--mean-chunk-jsd", action="store_true",
         help=(
             "Run E — Mean-Chunk JSD tournament. "
@@ -2574,7 +2586,8 @@ def main():
     torah_cls_by_book  = None  # overwritten by Step 8; recomputed in Run D if needed
     # Auto-detect checkpoint for Run D / Run F if not explicitly provided
     _wants_ckpt = (args.nn_jsd or getattr(args, "run_f", False)
-                   or getattr(args, "run_g", False) or getattr(args, "mean_chunk_jsd", False))
+                   or getattr(args, "run_g", False) or getattr(args, "run_h", False)
+                   or getattr(args, "mean_chunk_jsd", False))
     if _wants_ckpt and not args.gran_checkpoint:
         _auto_ckpt = Path("results/run_wholebook/run_wholebook_checkpoint.pkl")
         if _auto_ckpt.exists():
@@ -2582,7 +2595,7 @@ def main():
             logger.info("Auto-detected checkpoint at %s", _auto_ckpt)
 
     if (args.granularity or args.nn_jsd or getattr(args, "run_f", False)
-            or getattr(args, "run_g", False)
+            or getattr(args, "run_g", False) or getattr(args, "run_h", False)
             or getattr(args, "mean_chunk_jsd", False)) and args.gran_checkpoint:
         import pickle as _pickle_gran
         _gran_ckpt_path = Path(args.gran_checkpoint)
@@ -7401,6 +7414,324 @@ def main():
         )
         logger.info("Run G COMPLETE — results in %s", _rung_dir)
         logger.info("  %d anomalous chapters detected (IF = -1)", _n_anom_rg)
+        logger.info("=" * 68)
+
+    # ══════════════════════════════════════════════════════════════════════
+    # RUN H — Chapter Attribution with main-pipeline Isolation Forest
+    # Same chapter segmentation as Run G (binary-signal 45D → DTW →
+    # closest impostor) but scores each chapter with the MAIN PIPELINE IF
+    # (iso_forest) fitted on ~5000 impostor chunk JSD vectors.
+    # Each chapter IF score = iso_forest.decision_function(mean(full_jsd[lo:hi]))
+    # Produces mixed green/red chapters in the same range as Step 12.
+    # ══════════════════════════════════════════════════════════════════════
+    if getattr(args, "run_h", False):
+        import json as _jh
+        from matplotlib.patches import Patch as _PatchH
+
+        logger.info("=" * 68)
+        logger.info("RUN H — Chapter Attribution + main-pipeline IF")
+        logger.info("Algorithm: Run G chapter segmentation + Step-6 iso_forest scoring")
+        logger.info("=" * 68)
+
+        _runh_dir = Path("results/run_h")
+        _runh_dir.mkdir(parents=True, exist_ok=True)
+
+        _RH_MIN_BATCHES = 3
+        _RH_N_IMP   = len(profile_names)
+        _RH_N_PAIRS = len(pair_list)
+
+        # ── RH0: Ensure CLS vectors available (same as RG0) ─────────────────
+        if torah_cls_by_book is None:
+            logger.info("RUN H: torah_cls_by_book missing — recomputing from encoder")
+            torah_cls_by_book = {}
+            encoder.eval()
+            with torch.no_grad():
+                for _bk_rh in book_names:
+                    from preprocessing import clean_hebrew as _clean_heb_rh0  # noqa
+                    _txt_rh = _clean_heb_rh0(load_corpus(f"corpora/{_bk_rh}.txt"))
+                    _cls_rh_list = []
+                    _toks_rh = tokenizer(
+                        list(chunk_tokens(
+                            tokenizer(_txt_rh, add_special_tokens=False)["input_ids"],
+                            CHUNK_SIZE,
+                        )),
+                        return_tensors="pt", padding=True, truncation=True,
+                        max_length=CHUNK_SIZE + 2,
+                    )
+                    for _si in range(0, _toks_rh["input_ids"].shape[0], 32):
+                        _se = min(_si + 32, _toks_rh["input_ids"].shape[0])
+                        _out = encoder(
+                            input_ids=_toks_rh["input_ids"][_si:_se].to(device),
+                            attention_mask=_toks_rh["attention_mask"][_si:_se].to(device),
+                        )
+                        _cls_rh_list.append(_out.detach().cpu())
+                    torah_cls_by_book[_bk_rh] = torch.cat(_cls_rh_list)
+
+        # ── RH1: Build JSD lookup table (reuse Run G approach) ───────────────
+        logger.info("RUN H: Projecting CLS vectors through all %d heads (GPU)...", _RH_N_IMP)
+        _rh_imp_proj_mu:  dict = {}
+        _rh_imp_proj_var: dict = {}
+        encoder.eval(); head_bank.eval()
+        with torch.no_grad():
+            for _nm_rh in profile_names:
+                _cls_rh = impostor_cls_train[_nm_rh].to(device)
+                _mu_rh, _var_rh = head_bank(_cls_rh, _nm_rh)
+                _rh_imp_proj_mu[_nm_rh]  = _mu_rh
+                _rh_imp_proj_var[_nm_rh] = _var_rh
+
+        _jsd_lut_h: dict = {}   # [text][head] → (N,) numpy mean-JSD array
+        logger.info("RUN H: Building mean-JSD lookup table...")
+        with torch.no_grad():
+            for _src_rh in list(profile_names) + list(book_names):
+                _jsd_lut_h[_src_rh] = {}
+                if _src_rh in book_names:
+                    _cls_src = torah_cls_by_book[_src_rh].to(device)
+                else:
+                    _cls_src = impostor_cls_train[_src_rh].to(device)
+                _N_src = _cls_src.shape[0]
+                for _hd_rh in profile_names:
+                    _mu_src, _var_src = head_bank(_cls_src, _hd_rh)
+                    _mu_ref = _rh_imp_proj_mu[_hd_rh]
+                    _var_ref = _rh_imp_proj_var[_hd_rh]
+                    _N_ref = _mu_ref.shape[0]
+                    try:
+                        _mu_e = _mu_src.unsqueeze(1).expand(_N_src, _N_ref, -1)
+                        _va_e = _var_src.unsqueeze(1).expand(_N_src, _N_ref, -1)
+                        _mr_e = _mu_ref.unsqueeze(0).expand(_N_src, _N_ref, -1)
+                        _vr_e = _var_ref.unsqueeze(0).expand(_N_src, _N_ref, -1)
+                        _jsds = jsd_gaussian(
+                            _mu_e.reshape(_N_src * _N_ref, -1),
+                            _va_e.reshape(_N_src * _N_ref, -1),
+                            _mr_e.reshape(_N_src * _N_ref, -1),
+                            _vr_e.reshape(_N_src * _N_ref, -1),
+                        ).reshape(_N_src, _N_ref)
+                        _jsd_lut_h[_src_rh][_hd_rh] = _jsds.mean(dim=1).cpu().numpy()
+                    except torch.cuda.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                        _acc = torch.zeros(_N_src, device=device)
+                        for _bs in range(0, _N_ref, 256):
+                            _be = min(_bs + 256, _N_ref)
+                            _B = _be - _bs
+                            _jsds_b = jsd_gaussian(
+                                _mu_src.unsqueeze(1).expand(_N_src, _B, -1).reshape(_N_src * _B, -1),
+                                _var_src.unsqueeze(1).expand(_N_src, _B, -1).reshape(_N_src * _B, -1),
+                                _mu_ref[_bs:_be].unsqueeze(0).expand(_N_src, _B, -1).reshape(_N_src * _B, -1),
+                                _var_ref[_bs:_be].unsqueeze(0).expand(_N_src, _B, -1).reshape(_N_src * _B, -1),
+                            ).reshape(_N_src, _B)
+                            _acc += _jsds_b.sum(dim=1)
+                        _jsd_lut_h[_src_rh][_hd_rh] = (_acc / _N_ref).cpu().numpy()
+        torch.cuda.empty_cache()
+        logger.info("RUN H: JSD lookup table built. GPU tensors freed.")
+
+        # ── RH2: Chapter boundary computation (same as RG2/RG3) ─────────────
+        logger.info("RUN H: Computing chapter boundaries...")
+        _rhh: list = []   # [(book, chapter_num, lo_abs, hi_abs)]
+        _rh_skipped: list = []
+        _rh_book_offsets = {bk: book_boundaries[i] for i, bk in enumerate(book_names)}
+
+        for _bk_rh in book_names:
+            from preprocessing import clean_hebrew as _clean_heb_rh  # noqa
+            _chaptered_path = Path(f"corpora/{_bk_rh}_chaptered.txt")
+            if not _chaptered_path.exists():
+                logger.warning("RUN H: %s not found — falling back to equal quarters", _chaptered_path)
+                _n_tot = torah_cls_by_book[_bk_rh].shape[0]
+                _q = _n_tot // 4
+                _off = _rh_book_offsets[_bk_rh]
+                for _qi in range(4):
+                    _lo = _off + _qi * _q
+                    _hi = _off + (_qi + 1) * _q if _qi < 3 else _off + _n_tot
+                    _rhh.append((_bk_rh, _qi + 1, _lo, _hi))
+                continue
+            _chapters_rh = _chaptered_path.read_text(encoding="utf-8").split("===CHAPTER===")
+            _chapters_rh = [c.strip() for c in _chapters_rh if c.strip()]
+            _cum = _rh_book_offsets[_bk_rh]
+            for _ci_rh, _ch_txt_rh in enumerate(_chapters_rh, 1):
+                _n_rh = len(tokenizer(
+                    _clean_heb_rh(_ch_txt_rh), add_special_tokens=False
+                )["input_ids"]) // CHUNK_SIZE
+                if _n_rh < _RH_MIN_BATCHES:
+                    _rh_skipped.append((_bk_rh, _ci_rh, _n_rh))
+                    _cum += _n_rh
+                    continue
+                _rhh.append((_bk_rh, _ci_rh, _cum, _cum + _n_rh))
+                _cum += _n_rh
+
+        _RH_N_SEG = len(_rhh)
+        logger.info("RUN H: %d chapter segments (skipped %d)", _RH_N_SEG, len(_rh_skipped))
+
+        # ── RH3: Torah 45D binary-signal matrix (same as RG4) ────────────────
+        _rh_torah_45d = np.zeros((_RH_N_SEG, _RH_N_PAIRS), dtype=np.float32)
+        for _qi_rh, (_bk_rh, _cn_rh, _lo_rh, _hi_rh) in enumerate(_rhh):
+            for _pi_rh, (_na_rh, _nb_rh) in enumerate(pair_list):
+                _dA = _jsd_lut_h[_bk_rh][_na_rh][_lo_rh - _rh_book_offsets[_bk_rh]:
+                                                    _hi_rh - _rh_book_offsets[_bk_rh]]
+                _dB = _jsd_lut_h[_bk_rh][_nb_rh][_lo_rh - _rh_book_offsets[_bk_rh]:
+                                                    _hi_rh - _rh_book_offsets[_bk_rh]]
+                _rh_torah_45d[_qi_rh, _pi_rh] = float((_dA >= _dB).mean())
+
+        # ── RH4: Impostor 45D matrix + DTW (for closest-impostor label) ──────
+        _rh_imp_45d = np.zeros((_RH_N_IMP, _RH_N_PAIRS), dtype=np.float32)
+        for _ii_rh, _nm_rh in enumerate(profile_names):
+            for _pi_rh, (_na_rh, _nb_rh) in enumerate(pair_list):
+                _dA = _jsd_lut_h[_nm_rh][_na_rh]
+                _dB = _jsd_lut_h[_nm_rh][_nb_rh]
+                _rh_imp_45d[_ii_rh, _pi_rh] = float((_dA >= _dB).mean())
+
+        def _rh_dtw(a, b):
+            try:
+                _, d = align_with_dtw(a, b, window_size=DTW_WINDOW)
+                return float(d)
+            except Exception:
+                try:
+                    _, d = align_with_dtw(a, b, window_size=None)
+                    return float(d)
+                except Exception:
+                    return float(np.abs(a - b).mean())
+
+        _rh_torah_dtw = np.array([
+            [_rh_dtw(_rh_torah_45d[_qi], _rh_imp_45d[_ii])
+             for _ii in range(_RH_N_IMP)]
+            for _qi in range(_RH_N_SEG)
+        ])
+
+        # ── RH5: Score chapters with MAIN PIPELINE iso_forest ────────────────
+        # Each chapter → average its batch-level JSD vectors from full_jsd
+        # full_jsd shape: (N_total_torah_batches, n_prof)  — already computed in Step 8
+        logger.info("RUN H: Scoring %d chapters with main-pipeline iso_forest...", _RH_N_SEG)
+        _rh_chapter_jsd = np.array([
+            full_jsd[_lo_rh:_hi_rh].mean(axis=0)   # (n_prof,) per chapter
+            for (_bk_rh, _cn_rh, _lo_rh, _hi_rh) in _rhh
+        ])  # shape: (N_SEG, n_prof)
+
+        _rh_scores = iso_forest.decision_function(_rh_chapter_jsd)   # (N_SEG,)
+        _rh_labels = iso_forest.predict(_rh_chapter_jsd)              # +1 / -1
+        _n_anom_rh = int((_rh_labels == -1).sum())
+        logger.info("RUN H IF: %d/%d chapters anomalous (%.1f%%)",
+                    _n_anom_rh, _RH_N_SEG, 100 * _n_anom_rh / _RH_N_SEG)
+        logger.info("RUN H IF scores: min=%.4f  max=%.4f  mean=%.4f",
+                    _rh_scores.min(), _rh_scores.max(), _rh_scores.mean())
+
+        # ── RH6: Plot A — IF score bar chart (Step-12 style) ─────────────────
+        # Impostor bars (blue) on the left, Torah chapter bars (green/red) on right
+        # Per-impostor mean IF score: slice impostor_jsd_features by corpus size
+        _imp_jsd_by_name = {}
+        _cum_imp = 0
+        for _nm_rh in profile_names:
+            _n_imp_chunks = len(impostor_cls_train[_nm_rh])
+            _imp_jsd_by_name[_nm_rh] = impostor_jsd_features[_cum_imp:_cum_imp + _n_imp_chunks]
+            _cum_imp += _n_imp_chunks
+        _imp_if_mean = {
+            nm: float(iso_forest.decision_function(_imp_jsd_by_name[nm]).mean())
+            for nm in profile_names
+        }
+
+        _fig_h, _ax_h = plt.subplots(figsize=(max(16, (_RH_N_IMP + _RH_N_SEG) * 0.25), 6))
+
+        # Impostor bars
+        _x_imp = np.arange(_RH_N_IMP)
+        _imp_vals = [_imp_if_mean[nm] for nm in profile_names]
+        _ax_h.bar(_x_imp, _imp_vals, color="#1f77b4", label="Impostor (train)")
+
+        # Torah chapter bars — colored by book, green if >0 else red
+        _book_colors_rh = {
+            "genesis": "#2ca02c", "exodus": "#17becf",
+            "leviticus": "#9467bd", "numbers": "#ff7f0e", "deuteronomy": "#d62728"
+        }
+        _x_torah = np.arange(_RH_N_SEG) + _RH_N_IMP + 1
+        for _qi_rh, ((_bk_rh, _cn_rh, _lo_rh, _hi_rh), _sc_rh, _lb_rh) in enumerate(
+                zip(_rhh, _rh_scores, _rh_labels)):
+            _col = _book_colors_rh.get(_bk_rh, "green") if _lb_rh == 1 else "#d62728"
+            _ax_h.bar(_x_torah[_qi_rh], _sc_rh, color=_col, alpha=0.8)
+
+        _ax_h.axhline(0, color="black", linestyle="--", linewidth=1.2,
+                      label="IF decision boundary (0)")
+        _ax_h.axvline(_RH_N_IMP + 0.5, color="gray", linestyle=":", linewidth=1)
+
+        # X-tick labels: impostor names + chapter labels every 10
+        _all_xticks   = list(_x_imp) + list(_x_torah[::10])
+        _all_xlabels  = list(profile_names) + [
+            f"{_rhh[i][0][:3].title()}\nCh{_rhh[i][1]}" for i in range(0, _RH_N_SEG, 10)
+        ]
+        _ax_h.set_xticks(_all_xticks)
+        _ax_h.set_xticklabels(_all_xlabels, rotation=45, ha="right", fontsize=7)
+        _ax_h.set_ylabel("DTW-IF Anomaly Score")
+        _ax_h.set_title(
+            "Run H — Chapter IF Scores (main-pipeline iso_forest)\n"
+            "Blue = Impostor  |  Colored = Torah chapter in-distribution  |  Red = OOD"
+        )
+        _ax_h.legend(handles=[
+            _PatchH(color="#1f77b4", label="Impostor (train)"),
+            _PatchH(color="#2ca02c", label="Torah chapter (in-dist)"),
+            _PatchH(color="#d62728", label="Torah chapter (OOD)"),
+            plt.Line2D([0], [0], color="black", linestyle="--", label="IF boundary (0)"),
+        ], fontsize=8, loc="upper right")
+        plt.tight_layout()
+        _fig_h.savefig(_runh_dir / "runh_if_scores.png", dpi=150, bbox_inches="tight")
+        plt.close(_fig_h)
+        logger.info("Saved runh_if_scores.png")
+
+        # ── RH7: Plot B — per-book IF trend ──────────────────────────────────
+        _fig_ht, _ax_ht = plt.subplots(figsize=(14, 5))
+        for _bk_rh in book_names:
+            _idxs = [i for i, (b, _, _, _) in enumerate(_rhh) if b == _bk_rh]
+            if not _idxs:
+                continue
+            _chs  = [_rhh[i][1] for i in _idxs]
+            _scs  = [_rh_scores[i] for i in _idxs]
+            _ax_ht.plot(_chs, _scs, marker="o", markersize=3,
+                        label=_bk_rh.title(), color=_book_colors_rh.get(_bk_rh))
+        _ax_ht.axhline(0, color="black", linestyle="--", linewidth=1)
+        _ax_ht.set_xlabel("Chapter number")
+        _ax_ht.set_ylabel("IF anomaly score")
+        _ax_ht.set_title("Run H — per-book chapter IF score trend (main-pipeline IF)")
+        _ax_ht.legend(fontsize=9)
+        plt.tight_layout()
+        _fig_ht.savefig(_runh_dir / "runh_per_book_trend.png", dpi=150, bbox_inches="tight")
+        plt.close(_fig_ht)
+        logger.info("Saved runh_per_book_trend.png")
+
+        # ── RH8: JSON results ────────────────────────────────────────────────
+        _rh_json = {
+            "method": (
+                "Run H: chapter-level binary-signal 45D → DTW closest-impostor, "
+                "IF scored via main-pipeline iso_forest (JSD-vector space, ~5000 impostor chunks)"
+            ),
+            "n_chapters": _RH_N_SEG,
+            "n_chapters_skipped": len(_rh_skipped),
+            "min_batches_threshold": _RH_MIN_BATCHES,
+            "n_impostors": _RH_N_IMP,
+            "n_pairs": _RH_N_PAIRS,
+            "if_training": "main pipeline iso_forest — ~5000 impostor chunk JSD vectors (10D)",
+            "profile_names": profile_names,
+            "book_names": book_names,
+            "skipped_chapters": [
+                {"book": bk, "chapter": ci, "n_batches": nb}
+                for bk, ci, nb in _rh_skipped
+            ],
+            "impostor_if_scores": _imp_if_mean,
+            "chapters": [
+                {
+                    "label": f"{_bk_rh}_Ch{_cn_rh}",
+                    "book": _bk_rh,
+                    "chapter": _cn_rh,
+                    "n_batches": int(_hi_rh - _lo_rh),
+                    "dtw_to_impostors": {
+                        profile_names[_ii_rh]: round(float(_rh_torah_dtw[_qi_rh, _ii_rh]), 6)
+                        for _ii_rh in range(_RH_N_IMP)
+                    },
+                    "closest_impostor": profile_names[int(np.argmin(_rh_torah_dtw[_qi_rh]))],
+                    "if_score": round(float(_rh_scores[_qi_rh]), 6),
+                    "if_label": int(_rh_labels[_qi_rh]),
+                    "anomalous": bool(_rh_labels[_qi_rh] == -1),
+                }
+                for _qi_rh, (_bk_rh, _cn_rh, _lo_rh, _hi_rh) in enumerate(_rhh)
+            ],
+        }
+        (_runh_dir / "runh_results.json").write_text(
+            _jh.dumps(_rh_json, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        logger.info("Run H COMPLETE — results in %s", _runh_dir)
+        logger.info("  %d/%d chapters anomalous (IF = -1)", _n_anom_rh, _RH_N_SEG)
         logger.info("=" * 68)
 
     # ---- Summary
