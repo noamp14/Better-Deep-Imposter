@@ -7417,20 +7417,22 @@ def main():
         logger.info("=" * 68)
 
     # ══════════════════════════════════════════════════════════════════════
-    # RUN H — Chapter Attribution with main-pipeline Isolation Forest
-    # Same chapter segmentation as Run G (binary-signal 45D → DTW →
-    # closest impostor) but scores each chapter with the MAIN PIPELINE IF
-    # (iso_forest) fitted on ~5000 impostor chunk JSD vectors.
-    # Each chapter IF score = iso_forest.decision_function(mean(full_jsd[lo:hi]))
-    # Produces mixed green/red chapters in the same range as Step 12.
+    # RUN H — Chapter Attribution + Torah-trained Isolation Forest
+    # Same chapter segmentation + binary-signal 45D vectors as Run G.
+    # KEY DIFFERENCE from Run G: the Isolation Forest is trained on the
+    # N_SEG×10 Torah chapter DTW matrix (not the 10×10 impostor matrix).
+    # The IF learns what a "typical Torah chapter" looks like in DTW space
+    # and flags chapters that are stylistically isolated from the Torah core.
+    # This matches the paper's methodology (pairwise distance matrix over
+    # the documents under study → IF → intra-corpus anomaly detection).
     # ══════════════════════════════════════════════════════════════════════
     if getattr(args, "run_h", False):
         import json as _jh
         from matplotlib.patches import Patch as _PatchH
 
         logger.info("=" * 68)
-        logger.info("RUN H — Chapter Attribution + main-pipeline IF")
-        logger.info("Algorithm: Run G chapter segmentation + Step-6 iso_forest scoring")
+        logger.info("RUN H — Chapter Attribution + Torah-trained IF")
+        logger.info("Algorithm: chapter binary-signal 45D → DTW → IF trained on Torah chapters")
         logger.info("=" * 68)
 
         _runh_dir = Path("results/run_h")
@@ -7592,154 +7594,140 @@ def main():
             [_rh_dtw(_rh_torah_45d[_qi], _rh_imp_45d[_ii])
              for _ii in range(_RH_N_IMP)]
             for _qi in range(_RH_N_SEG)
-        ])
+        ])   # shape: (N_SEG, N_IMP)
 
-        # ── RH5: Reconstruct full_jsd if not available (checkpoint-only run) ──
-        # full_jsd = (N_total_torah_batches, n_prof) JSD distance matrix.
-        # It is computed in Step 8 of the main pipeline but NOT saved in the
-        # checkpoint, so we rebuild it here from torah_cls_by_book + profiles.
-        try:
-            _ = full_jsd   # already in scope from main pipeline run
-            if full_jsd is None:
-                raise NameError
-            logger.info("RUN H: full_jsd already in scope (%s)", full_jsd.shape)
-        except NameError:
-            logger.info("RUN H: full_jsd not in scope — recomputing from profiles...")
-            _rh_per_book_jsd: dict = {}
-            encoder.eval(); head_bank.eval()
-            with torch.no_grad():
-                for _bk_rh2 in book_names:
-                    _cls_bk = torah_cls_by_book[_bk_rh2].to(device)
-                    _N_bk   = _cls_bk.shape[0]
-                    _M = np.zeros((_N_bk, len(profile_names)), dtype=np.float32)
-                    for _pi2, _pname in enumerate(profile_names):
-                        _mu_bk, _var_bk = head_bank(_cls_bk, _pname)
-                        _prof = profiles[_pname]
-                        _mu_p  = torch.tensor(_prof.mu,  dtype=torch.float32, device=device).unsqueeze(0).expand(_N_bk, -1)
-                        _var_p = torch.tensor(_prof.var, dtype=torch.float32, device=device).unsqueeze(0).expand(_N_bk, -1)
-                        _M[:, _pi2] = jsd_gaussian(_mu_bk, _var_bk, _mu_p, _var_p).cpu().numpy()
-                    _rh_per_book_jsd[_bk_rh2] = _M
-            full_jsd = np.vstack([_rh_per_book_jsd[b] for b in book_names])
-            logger.info("RUN H: full_jsd recomputed %s", full_jsd.shape)
+        # Impostor-vs-impostor DTW matrix — used to score impostors through
+        # the Torah-trained IF (reference: they should appear as outliers)
+        _rh_imp_dtw = np.array([
+            [_rh_dtw(_rh_imp_45d[_ia], _rh_imp_45d[_ib])
+             for _ib in range(_RH_N_IMP)]
+            for _ia in range(_RH_N_IMP)
+        ])   # shape: (N_IMP, N_IMP)
 
-        # ── RH6: Score chapters with MAIN PIPELINE iso_forest ────────────────
-        # Each chapter → average its batch-level JSD vectors from full_jsd
-        logger.info("RUN H: Scoring %d chapters with main-pipeline iso_forest...", _RH_N_SEG)
-        _rh_chapter_jsd = np.array([
-            full_jsd[_lo_rh:_hi_rh].mean(axis=0)   # (n_prof,) per chapter
-            for (_bk_rh, _cn_rh, _lo_rh, _hi_rh) in _rhh
-        ])  # shape: (N_SEG, n_prof)
+        # ── RH5: Fit Isolation Forest on Torah chapter DTW vectors ───────────
+        # Key difference from Run G: IF is trained on the TORAH CHAPTER DTW
+        # distance vectors (_rh_torah_dtw, shape N_SEG×10), not on the 10×10
+        # impostor matrix.  The IF now learns what a "typical Torah chapter"
+        # looks like in DTW space and flags chapters that are stylistically
+        # isolated from the Torah core — matching the paper's methodology of
+        # building a pairwise distance matrix over the documents under study.
+        from sklearn.ensemble import IsolationForest as _IFH
+        logger.info(
+            "RUN H: Fitting Isolation Forest on %d×%d Torah chapter DTW matrix "
+            "(trained on Torah, not impostors)...", _RH_N_SEG, _RH_N_IMP
+        )
+        _rh_contamination = min(0.15, max(0.05, 10 / _RH_N_SEG))
+        _rh_iso = _IFH(n_estimators=200, contamination=_rh_contamination, random_state=42)
+        _rh_iso.fit(_rh_torah_dtw)           # ← trained on Torah chapters
 
-        # ── Rebuild iso_forest + impostor_jsd_features if not in scope ─────────
-        try:
-            _ = iso_forest
-            _ = impostor_jsd_features
-            logger.info("RUN H: iso_forest and impostor_jsd_features already in scope")
-        except NameError:
-            logger.info("RUN H: Rebuilding iso_forest from impostor profiles...")
-            from sklearn.ensemble import IsolationForest as _IFH2
-            _rh_imp_jsd_rows = []
-            encoder.eval(); head_bank.eval()
-            with torch.no_grad():
-                for _nm_rh2 in profile_names:
-                    _cls_imp = impostor_cls_train[_nm_rh2].to(device)
-                    _N_imp = _cls_imp.shape[0]
-                    _row = np.zeros((_N_imp, len(profile_names)), dtype=np.float32)
-                    for _pi2, _pn2 in enumerate(profile_names):
-                        _mu_i, _var_i = head_bank(_cls_imp, _pn2)
-                        _prof2 = profiles[_pn2]
-                        _mu_p2  = torch.tensor(_prof2.mu,  dtype=torch.float32, device=device).unsqueeze(0).expand(_N_imp, -1)
-                        _var_p2 = torch.tensor(_prof2.var, dtype=torch.float32, device=device).unsqueeze(0).expand(_N_imp, -1)
-                        _row[:, _pi2] = jsd_gaussian(_mu_i, _var_i, _mu_p2, _var_p2).cpu().numpy()
-                    _rh_imp_jsd_rows.append(_row)
-            impostor_jsd_features = np.vstack(_rh_imp_jsd_rows)
-            iso_forest = _IFH2(n_estimators=200, contamination=0.05, random_state=42)
-            iso_forest.fit(impostor_jsd_features)
-            logger.info("RUN H: iso_forest rebuilt on %s", impostor_jsd_features.shape)
+        _rh_scores = _rh_iso.score_samples(_rh_torah_dtw)   # (N_SEG,)
+        _rh_labels = _rh_iso.predict(_rh_torah_dtw)          # +1 / -1
 
-        _rh_scores = iso_forest.decision_function(_rh_chapter_jsd)   # (N_SEG,)
-        _rh_labels = iso_forest.predict(_rh_chapter_jsd)              # +1 / -1
+        # Score impostors through the Torah-trained IF for reference
+        # (they should score negatively — they are NOT Torah)
+        _rh_imp_if_scores = {
+            nm: round(float(_rh_iso.score_samples(_rh_imp_dtw[_ii:_ii+1])[0]), 6)
+            for _ii, nm in enumerate(profile_names)
+        }
+
         _n_anom_rh = int((_rh_labels == -1).sum())
         logger.info("RUN H IF: %d/%d chapters anomalous (%.1f%%)",
                     _n_anom_rh, _RH_N_SEG, 100 * _n_anom_rh / _RH_N_SEG)
         logger.info("RUN H IF scores: min=%.4f  max=%.4f  mean=%.4f",
                     _rh_scores.min(), _rh_scores.max(), _rh_scores.mean())
 
-        # ── RH6: Plot A — IF score bar chart (Step-12 style) ─────────────────
-        # Impostor bars (blue) on the left, Torah chapter bars (green/red) on right
-        # Per-impostor mean IF score: slice impostor_jsd_features by corpus size
-        _imp_jsd_by_name = {}
-        _cum_imp = 0
-        for _nm_rh in profile_names:
-            _n_imp_chunks = len(impostor_cls_train[_nm_rh])
-            _imp_jsd_by_name[_nm_rh] = impostor_jsd_features[_cum_imp:_cum_imp + _n_imp_chunks]
-            _cum_imp += _n_imp_chunks
-        _imp_if_mean = {
-            nm: float(iso_forest.decision_function(_imp_jsd_by_name[nm]).mean())
-            for nm in profile_names
-        }
-
-        _fig_h, _ax_h = plt.subplots(figsize=(max(16, (_RH_N_IMP + _RH_N_SEG) * 0.25), 6))
-
-        # Impostor bars
-        _x_imp = np.arange(_RH_N_IMP)
-        _imp_vals = [_imp_if_mean[nm] for nm in profile_names]
-        _ax_h.bar(_x_imp, _imp_vals, color="#1f77b4", label="Impostor (train)")
-
-        # Torah chapter bars — colored by book, green if >0 else red
+        # ── RH6: Plot A — IF score bar chart ─────────────────────────────────
         _book_colors_rh = {
             "genesis": "#2ca02c", "exodus": "#17becf",
             "leviticus": "#9467bd", "numbers": "#ff7f0e", "deuteronomy": "#d62728"
         }
-        _x_torah = np.arange(_RH_N_SEG) + _RH_N_IMP + 1
-        for _qi_rh, ((_bk_rh, _cn_rh, _lo_rh, _hi_rh), _sc_rh, _lb_rh) in enumerate(
-                zip(_rhh, _rh_scores, _rh_labels)):
-            _col = _book_colors_rh.get(_bk_rh, "green") if _lb_rh == 1 else "#d62728"
-            _ax_h.bar(_x_torah[_qi_rh], _sc_rh, color=_col, alpha=0.8)
+        _cmap_rh  = plt.cm.tab10(np.linspace(0, 1, _RH_N_IMP))
+        _imp_col_rh = {n: _cmap_rh[i] for i, n in enumerate(profile_names)}
 
-        _ax_h.axhline(0, color="black", linestyle="--", linewidth=1.2,
-                      label="IF decision boundary (0)")
-        _ax_h.axvline(_RH_N_IMP + 0.5, color="gray", linestyle=":", linewidth=1)
+        _fig_h, (_ax_h, _ax_cl_h) = plt.subplots(
+            2, 1, figsize=(max(18, _RH_N_SEG * 0.18), 9),
+            gridspec_kw={"height_ratios": [3, 1]}
+        )
 
-        # X-tick labels: impostor names + chapter labels every 10
-        _all_xticks   = list(_x_imp) + list(_x_torah[::10])
-        _all_xlabels  = list(profile_names) + [
-            f"{_rhh[i][0][:3].title()}\nCh{_rhh[i][1]}" for i in range(0, _RH_N_SEG, 10)
-        ]
-        _ax_h.set_xticks(_all_xticks)
-        _ax_h.set_xticklabels(_all_xlabels, rotation=45, ha="right", fontsize=7)
-        _ax_h.set_ylabel("DTW-IF Anomaly Score")
+        _colors_rh = ["#d73027" if lbl == -1 else "#4575b4" for lbl in _rh_labels]
+        _ax_h.bar(range(_RH_N_SEG), _rh_scores, color=_colors_rh,
+                  edgecolor="k", linewidth=0.3, width=0.8)
+        _ax_h.axhline(0, color="black", linewidth=1.2, linestyle="--")
+
+        _seg_labels_rh = [f"{bk[:3].title()} Ch{cn}" for bk, cn, lo, hi in _rhh]
+        _ax_h.set_xticks(range(_RH_N_SEG))
+        _ax_h.set_xticklabels(_seg_labels_rh, rotation=90, ha="right", fontsize=6)
+
+        # Book separator verticals
+        _rh_bk_prev = None
+        for _ri_rh, (_bk_rh, _, _, _) in enumerate(_rhh):
+            if _rh_bk_prev is not None and _bk_rh != _rh_bk_prev:
+                _ax_h.axvline(_ri_rh - 0.5, color="grey", linewidth=1, linestyle=":")
+                _ax_cl_h.axvline(_ri_rh - 0.5, color="grey", linewidth=1, linestyle=":")
+            _rh_bk_prev = _bk_rh
+
+        _ax_h.set_ylabel("IF Score  (lower = more anomalous within Torah)", fontsize=10)
         _ax_h.set_title(
-            "Run H — Chapter IF Scores (main-pipeline iso_forest)\n"
-            "Blue = Impostor  |  Colored = Torah chapter in-distribution  |  Red = OOD"
+            "Run H — Isolation Forest Anomaly Score per Torah Chapter\n"
+            f"IF trained on {_RH_N_SEG}×{_RH_N_IMP} Torah chapter DTW matrix "
+            f"(paper methodology)\n"
+            f"Red = anomalous  |  {_n_anom_rh}/{_RH_N_SEG} chapters flagged",
+            fontsize=10,
         )
         _ax_h.legend(handles=[
-            _PatchH(color="#1f77b4", label="Impostor (train)"),
-            _PatchH(color="#2ca02c", label="Torah chapter (in-dist)"),
-            _PatchH(color="#d62728", label="Torah chapter (OOD)"),
-            plt.Line2D([0], [0], color="black", linestyle="--", label="IF boundary (0)"),
-        ], fontsize=8, loc="upper right")
-        plt.tight_layout()
+            _PatchH(color="#d73027", label=f"Anomalous (IF=−1): {_n_anom_rh}/{_RH_N_SEG}"),
+            _PatchH(color="#4575b4", label=f"In-distribution (IF=+1): {_RH_N_SEG - _n_anom_rh}/{_RH_N_SEG}"),
+        ], fontsize=9)
+
+        # Bottom panel: closest impostor per chapter
+        _dtw_closest_rh = [profile_names[int(np.argmin(_rh_torah_dtw[r]))] for r in range(_RH_N_SEG)]
+        _ax_cl_h.bar(range(_RH_N_SEG), [1] * _RH_N_SEG,
+                     color=[_imp_col_rh[c] for c in _dtw_closest_rh],
+                     edgecolor="none", linewidth=0, width=0.9)
+        _ax_cl_h.set_yticks([])
+        _ax_cl_h.set_xticks(range(_RH_N_SEG))
+        _ax_cl_h.set_xticklabels(
+            [c[:3] for c in _dtw_closest_rh], rotation=90, ha="right", fontsize=5
+        )
+        _ax_cl_h.set_title("Closest impostor by DTW distance per chapter", fontsize=9)
+        _ax_cl_h.legend(
+            handles=[_PatchH(color=_imp_col_rh[n], label=n) for n in profile_names],
+            fontsize=6, ncol=5, loc="upper right",
+        )
+        _fig_h.tight_layout()
         _fig_h.savefig(_runh_dir / "runh_if_scores.png", dpi=150, bbox_inches="tight")
         plt.close(_fig_h)
         logger.info("Saved runh_if_scores.png")
 
         # ── RH7: Plot B — per-book IF trend ──────────────────────────────────
-        _fig_ht, _ax_ht = plt.subplots(figsize=(14, 5))
-        for _bk_rh in book_names:
-            _idxs = [i for i, (b, _, _, _) in enumerate(_rhh) if b == _bk_rh]
-            if not _idxs:
-                continue
-            _chs  = [_rhh[i][1] for i in _idxs]
-            _scs  = [_rh_scores[i] for i in _idxs]
-            _ax_ht.plot(_chs, _scs, marker="o", markersize=3,
-                        label=_bk_rh.title(), color=_book_colors_rh.get(_bk_rh))
-        _ax_ht.axhline(0, color="black", linestyle="--", linewidth=1)
-        _ax_ht.set_xlabel("Chapter number")
-        _ax_ht.set_ylabel("IF anomaly score")
-        _ax_ht.set_title("Run H — per-book chapter IF score trend (main-pipeline IF)")
-        _ax_ht.legend(fontsize=9)
-        plt.tight_layout()
+        _fig_ht, _axes_ht = plt.subplots(1, len(book_names),
+                                         figsize=(20, 6), sharey=True)
+        for _bi_rh, _bk_rh in enumerate(book_names):
+            _ax_bk_rh = _axes_ht[_bi_rh]
+            _rows_bk_rh = [(i, cn, hi - lo)
+                           for i, (b, cn, lo, hi) in enumerate(_rhh) if b == _bk_rh]
+            _ax_bk_rh.bar(
+                range(len(_rows_bk_rh)),
+                [_rh_scores[r] for r, _, _ in _rows_bk_rh],
+                color=[_colors_rh[r] for r, _, _ in _rows_bk_rh],
+                edgecolor="k", linewidth=0.3,
+            )
+            _ax_bk_rh.axhline(0, color="black", linestyle="--", linewidth=1)
+            _ax_bk_rh.set_title(_bk_rh.capitalize(), fontsize=10)
+            _ax_bk_rh.set_xlabel("Chapter", fontsize=8)
+            _ax_bk_rh.set_xticks(range(len(_rows_bk_rh)))
+            _ax_bk_rh.set_xticklabels(
+                [str(cn) for _, cn, _ in _rows_bk_rh],
+                rotation=90, fontsize=5,
+            )
+            if _bi_rh == 0:
+                _ax_bk_rh.set_ylabel("IF Score", fontsize=9)
+        _fig_ht.suptitle(
+            "Run H — IF Anomaly Score per Chapter per Torah Book\n"
+            "IF trained on Torah chapter DTW vectors  |  red = anomalous within Torah",
+            fontsize=11,
+        )
+        _fig_ht.tight_layout()
         _fig_ht.savefig(_runh_dir / "runh_per_book_trend.png", dpi=150, bbox_inches="tight")
         plt.close(_fig_ht)
         logger.info("Saved runh_per_book_trend.png")
@@ -7747,22 +7735,27 @@ def main():
         # ── RH8: JSON results ────────────────────────────────────────────────
         _rh_json = {
             "method": (
-                "Run H: chapter-level binary-signal 45D → DTW closest-impostor, "
-                "IF scored via main-pipeline iso_forest (JSD-vector space, ~5000 impostor chunks)"
+                "Run H: chapter-level binary-signal 45D → DTW to 10 impostors "
+                "→ N_SEG×10 matrix → Isolation Forest trained on Torah chapters "
+                "(paper methodology: IF learns Torah style, flags intra-Torah outliers)"
             ),
             "n_chapters": _RH_N_SEG,
             "n_chapters_skipped": len(_rh_skipped),
             "min_batches_threshold": _RH_MIN_BATCHES,
             "n_impostors": _RH_N_IMP,
             "n_pairs": _RH_N_PAIRS,
-            "if_training": "main pipeline iso_forest — ~5000 impostor chunk JSD vectors (10D)",
+            "if_training": (
+                f"Torah chapter DTW matrix ({_RH_N_SEG}×{_RH_N_IMP}) — "
+                "IF trained on Torah, not impostors"
+            ),
+            "contamination": _rh_contamination,
             "profile_names": profile_names,
             "book_names": book_names,
             "skipped_chapters": [
                 {"book": bk, "chapter": ci, "n_batches": nb}
                 for bk, ci, nb in _rh_skipped
             ],
-            "impostor_if_scores": _imp_if_mean,
+            "impostor_if_scores_via_torah_if": _rh_imp_if_scores,
             "chapters": [
                 {
                     "label": f"{_bk_rh}_Ch{_cn_rh}",
@@ -7785,7 +7778,7 @@ def main():
             _jh.dumps(_rh_json, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         logger.info("Run H COMPLETE — results in %s", _runh_dir)
-        logger.info("  %d/%d chapters anomalous (IF = -1)", _n_anom_rh, _RH_N_SEG)
+        logger.info("  %d/%d chapters anomalous within Torah (IF = -1)", _n_anom_rh, _RH_N_SEG)
         logger.info("=" * 68)
 
     # ---- Summary
