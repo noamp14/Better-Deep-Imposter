@@ -33,6 +33,9 @@ python run_multi_impostor.py --mean-chunk-jsd
 # Run F — Binary-signal quarter attribution + DTW + Isolation Forest
 python run_multi_impostor.py --run-f
 
+# Run G — Binary-signal chapter attribution + DTW + Isolation Forest  ← NEW
+python run_multi_impostor.py --run-g
+
 # Run all unit tests (no network, no model download required)
 python -m unittest discover tests -v
 
@@ -43,7 +46,9 @@ python fetch_corpora.py
 python manifest.py
 ```
 
-Results directories: `results/run_wholebook/`, `results/run_quarterly/`, `results/run_chapters/`, `results/run_d/`, `results/run_e/`, `results/run_f/`.
+Runs D/F/G auto-detect the wholebook checkpoint at `results/run_wholebook/run_wholebook_checkpoint.pkl` — no `--gran-checkpoint` flag needed if that file exists.
+
+Results directories: `results/run_wholebook/`, `results/run_quarterly/`, `results/run_chapters/`, `results/run_d/`, `results/run_e/`, `results/run_f/`, `results/run_g/`.
 
 ---
 
@@ -76,11 +81,11 @@ The old two-phase schedule (Phase 1: frozen var_head, Phase 2: unfrozen) is gone
 | `distances.py` | `jsd_gaussian`: moment-matched JSD between diagonal Gaussians. `w2_gaussian_diag`: closed-form W2. Both accept batched tensors, return shape `(batch,)`. |
 | `losses.py` | `JSDContrastiveLoss`: hinge loss. `ChunkPairDataset`: balanced same/different-author pair sampler. |
 | `profiles.py` | `build_profile`: embeds all chunks, aggregates via law of total variance. Returns `AuthorProfile(mu, var, chunk_mus, chunk_vars)`. |
-| `preprocessing.py` | `clean_hebrew`: strips Niqqud+Teamim (U+0591–U+05C7). `chunk_tokens`: fixed-size non-overlapping chunks. |
-| `data.py` | Sefaria API fetcher. `fetch_sefaria_book_safe` tries multiple refs in order. `load_corpus`/`save_corpus` for local I/O. |
+| `preprocessing.py` | `clean_hebrew`: strips Niqqud+Teamim (U+0591–U+05C7). `chunk_tokens`: fixed-size non-overlapping chunks. Note: `clean_hebrew` is NOT imported at module level in `run_multi_impostor.py` — always use a local `from preprocessing import clean_hebrew` inside the block that needs it. |
+| `data.py` | Sefaria API fetcher. `fetch_sefaria_book_safe` tries multiple refs in order. `load_corpus`/`save_corpus` for local I/O. `load_book_chapters` / `CHAPTER_SEP` for chaptered files. |
 | `dtw_signal.py` | `smooth_signal`: moving average. `align_with_dtw`: DTW warping with Sakoe-Chiba band, two-level try/except fallback. |
 | `utils.py` | Constants (`MODEL_NAME`, `CHUNK_SIZE`, `BATCHES_PER_CHUNK`), `set_seed`, `setup_logging`. |
-| `run_multi_impostor.py` | Main pipeline: Steps 1–17+. Trains, profiles, evaluates, plots, runs IF OOD detection, tournament, Run D, Run E, Run F. |
+| `run_multi_impostor.py` | Main pipeline: Steps 1–17+. Trains, profiles, evaluates, plots, runs IF OOD detection, tournament, Run D, Run E, Run F, Run G. |
 
 ### Current Impostor Set (10 texts — all biblical, same period as Torah)
 
@@ -99,9 +104,9 @@ BATCHES_PER_CHUNK = 5                   # k for signal averaging
 
 ---
 
-## Run F — Binary-Signal Quarter Attribution (current main analysis)
+## Run F — Binary-Signal Quarter Attribution
 
-This is the core novel contribution. It applies the Volkovich-Avros §3.1 algorithm at the **quarter level** to detect within-Torah stylistic discontinuities (Documentary Hypothesis test).
+Applies the Volkovich-Avros §3.1 algorithm at the **quarter level** (4 equal slices per book = 20 segments total).
 
 ### Algorithm
 
@@ -116,15 +121,8 @@ This is the core novel contribution. It applies the Volkovich-Avros §3.1 algori
 5. **DTW**: each 45D vector vs all 10 impostor 45D vectors → **10D DTW-distance vector**
 6. **Isolation Forest** trained on 10×10 impostor DTW matrix → scores 20 Torah quarters
 
-### Evolution from the paper
-The paper (Phase A) uses a raw binary sequence passed to DTW. Our evolved method:
-- Uses **mean JSD over all individual chunks** (not the whole-book Gaussian profile) — more granular
-- **Averages per quarter** instead of keeping the raw sequence — reduces noise
-- **45D feature vector** captures all pairwise stylometric relationships simultaneously
-- DTW on the 45D fingerprint profile — aligns stylometric signatures rather than noisy bit sequences
-
 ### A100 optimisation — JSD lookup table
-The core speedup: `d_A(batch c via head H vs impostor H's pool)` depends only on `(text, head H)`, not on which of the 45 pairs is being computed.
+`d_A(batch c via head H vs impostor H's pool)` depends only on `(text, head H)`, not on which of the 45 pairs is being computed.
 
 **Instead of 1350 CPU JSD calls:**
 1. Pre-compute `jsd_lut[text][head]` = (N_text,) mean JSD array — **150 full-matrix GPU shots**
@@ -141,33 +139,84 @@ The core speedup: `d_A(batch c via head H vs impostor H's pool)` depends only on
 
 ---
 
+## Run G — Binary-Signal Chapter Attribution (NEW)
+
+**Same algorithm as Run F** but segments each Torah book by **actual chapter boundaries** instead of equal quarters. Requires `{book}_chaptered.txt` files in `corpora/` (produced by `fetch_corpora.py`).
+
+- ~170–180 segments (chapters) instead of 20 quarters
+- Chapters with < 3 batches (~150 tokens) are **automatically skipped** and logged
+- Enables chapter-resolution test of Documentary Hypothesis splice points (e.g. Gen 1 vs Gen 2, Lev 17–26 Holiness Code vs Lev 1–16, Deut 5–11 vs Deut 32)
+
+### Chapter boundary computation (RG3)
+For each chapter text from `{book}_chaptered.txt`:
+```python
+n_batches_ch = len(tokenizer(clean_hebrew(ch_text), add_special_tokens=False)["input_ids"]) // CHUNK_SIZE
+```
+Cumulative sum of `n_batches_ch` gives `[lo, hi)` indices into `torah_cls_by_book[book]`.
+
+### Output files (`results/run_g/`)
+- `rung_binary_heatmap.png` — ~180×45 binary-signal matrix
+- `rung_if_scores.png` — IF score per chapter + closest impostor by DTW
+- `rung_per_book_trend.png` — per-book IF score across all chapters
+- `rung_results.json` — full numeric results including `skipped_chapters` list
+
+**Expected runtime on A100: ~5–10 min.**
+
+---
+
+## Run F/G Results — Key Findings
+
+### All IF scores are negative (expected behaviour)
+The Isolation Forest is trained on the **10×10 impostor DTW matrix** only. The Torah is never seen during training → every Torah segment lands outside the impostor manifold → all IF scores are negative. This is the **correct** result: the Torah is genuinely OOD relative to any single impostor. The meaningful signal is in the **relative DTW distances** (which impostor each segment is *closest to*), not the anomaly label.
+
+### Per-book stylistic affinity (from Run F results)
+
+| Book | Closest impostor | Interpretation |
+|------|-----------------|----------------|
+| **Genesis** | Kings (1.77), Samuel (1.86) | Narrative prose — J/E source |
+| **Exodus** | Jeremiah (1.99), Samuel (2.04) | Mixed narrative + legal |
+| **Leviticus** | **Ezekiel (1.82)**, Jeremiah (2.54) | Priestly rhetoric — P source |
+| **Numbers** | Jeremiah (2.02), Ezekiel (2.08) | Blend P + JE |
+| **Deuteronomy** | **Jeremiah (1.92)**, Ezekiel (2.42) | Deuteronomistic rhetoric |
+
+Leviticus → Ezekiel (all 4 quarters) is the strongest signal. Deuteronomy Q2 has the single smallest DTW to any impostor in the dataset: **jeremiah = 1.12**.
+
+### MPAR data (from main pipeline)
+```
+Impostor     Genesis    Deuteronomy    Delta
+jeremiah     0.114      0.147         +0.033  <- Deuteronomy pulls toward Jeremiah
+kings        0.168      0.126         -0.042  <- Genesis pulls toward Kings
+samuel       0.154      0.132         -0.022
+ezekiel      0.144      0.137         -0.007
+```
+
+---
+
 ## What Works / What Doesn't
 
-### ✅ What works well
+### Works well
 - **Training**: 100% test accuracy on all 10 impostor books
-- **Isolation Forest (main pipeline)**: All Torah batches correctly flagged as OOD relative to the impostor distribution — the Torah is genuinely unlike any single impostor
-- **Genre separation**: Poetry impostors (Psalms, Proverbs, Job) always score near-zero against all Torah books — model correctly distinguishes prose from poetry
-- **Deuteronomy → Jeremiah signal**: Deuteronomy scores highest MPAR toward Jeremiah (0.147 vs 0.127). Genesis pulls toward narrative prose (Kings/Samuel). Consistent with the Documentary Hypothesis.
+- **Isolation Forest (main pipeline)**: All Torah batches correctly flagged as OOD
+- **Genre separation**: Poetry impostors (Psalms, Proverbs, Job) always score near-zero against all Torah books
+- **Run F/G DTW closest-impostor signal**: Leviticus → Ezekiel, Genesis → Kings/Samuel, Deuteronomy → Jeremiah. Consistent with Documentary Hypothesis.
 
-### ⚠️ Run D / Run E — limited signal
-- Tournament design produces fragmented votes (max 9/45 = 20%) because all 10 Biblical prose impostors are stylistically adjacent
-- MPAR margins ~0.003–0.008 — noise level
-- `rund_scores.json` bug: all 5 Torah books show identical IF score (0.13806) — per-book slice not working
-- These runs are kept for completeness but the meaningful result is Run F
+### Limited signal
+- **Run D / Run E**: Tournament produces fragmented votes; MPAR margins ~0.003–0.008 (noise level). Kept for completeness.
+- `rund_scores.json` bug: all 5 Torah books show identical IF score (0.13806) — per-book slice not working. Not fixed yet.
 
 ---
 
 ## Important Implementation Notes
 
-- **BEREL not MsBERT** — `MODEL_NAME = "dicta-il/BEREL"`. Do not substitute MsBERT.
+- **BEREL not MsBERT** — `MODEL_NAME = "dicta-il/BEREL"`. Do not substitute.
+- **`clean_hebrew` is NOT at module level** in `run_multi_impostor.py`. Every block that needs it must do `from preprocessing import clean_hebrew` locally (or use an alias like `_clean_heb_rg`). This caught a NameError in Run G.
 - **`jsd_gaussian` expects tensors**, not numpy arrays. Use `.expand(N, -1)` for broadcasting.
-- **`torah_cls_by_book[book]`** — raw BEREL CLS vectors (N_book, 768) on CPU. Built during Step 8. Required by Run D and Run F.
-- **`impostor_cls_train[imp]`** — raw BEREL CLS vectors for each impostor. Built during Step 7. Required by Run D and Run F.
-- **`_nn_min_jsd` in Run D** — returns GPU tensor. Call `.cpu().numpy()` at usage site. Full N_t×N_r matrix on A100; mini-batch fallback on OOM (3-tier: full GPU → GPU bs=128 → CPU bs=16).
-- **`_sliding_mean_gpu`** — GPU sliding-window mean via `torch.unfold`. ~100× faster than Python list comprehension.
-- **DTW crash fix** — All `align_with_dtw` calls wrapped in two-level try/except: (1) retry without `window_size`, (2) L1 fallback. Needed because `amos` has only ~46 batches → very short signals → DTW window constraint fails.
+- **`torah_cls_by_book[book]`** — raw BEREL CLS vectors (N_book, 768) on CPU. Built during Step 8. Required by Run D, F, G.
+- **`impostor_cls_train[imp]`** — raw BEREL CLS vectors for each impostor. Built during Step 7. Required by Run D, F, G.
+- **DTW crash fix** — All `align_with_dtw` calls wrapped in two-level try/except: (1) retry without `window_size`, (2) L1 fallback. Needed because `amos` has only ~46 batches → very short signals.
 - **`attn_implementation="eager"`** — intentional, SDPA breaks with integer attention masks on some Colab environments.
-- **Run F requires main pipeline to have run first** — needs `torah_cls_by_book`, `impostor_cls_train`, trained `head_bank` and `encoder` in scope.
+- **Run F/G require main pipeline to have run first** — needs `torah_cls_by_book`, `impostor_cls_train`, trained `head_bank` and `encoder` in scope (loaded from checkpoint automatically).
+- **Checkpoint auto-detection** — `--run-f`, `--run-g`, `--nn-jsd`, `--mean-chunk-jsd` all auto-detect `results/run_wholebook/run_wholebook_checkpoint.pkl`. No need to pass `--gran-checkpoint` manually if the file exists.
 
 ---
 
@@ -176,21 +225,18 @@ The core speedup: `d_A(batch c via head H vs impostor H's pool)` depends only on
 ### Completed work
 1. Run D GPU speedup: pre-project all heads once → `_rund_imp_all_mu[imp][head]`; `_nn_min_jsd` full-matrix GPU; `_sliding_mean_gpu` via `torch.unfold`
 2. DTW crash fixed for short signals (amos ~46 batches)
-3. Run E (mean-chunk JSD) implemented with full Run A graph set → `results/run_e/`
-4. Run F designed and implemented: binary-signal quarter attribution → 45D → DTW → 10D → IF
-5. Run F A100 optimised: JSD lookup table (150 GPU shots) → RF4+RF5 pure numpy → ~3–5 min runtime
-6. Notebook (`phase_b_colab.ipynb`) updated with correct Run E/F cells and descriptions
-
-### Key finding from MPAR data
-```
-Impostor     Genesis    Deuteronomy    Δ
-jeremiah     0.114      0.147         +0.033  ← Deuteronomy pulls toward Jeremiah
-kings        0.168      0.126         -0.042  ← Genesis pulls toward Kings
-samuel       0.154      0.132         -0.022
-ezekiel      0.144      0.137         -0.007
-```
-Genesis → narrative prose (Kings/Samuel). Deuteronomy → prophetic rhetoric (Jeremiah). Consistent with Documentary Hypothesis.
+3. Run E (mean-chunk JSD) implemented → `results/run_e/`
+4. Run F designed and implemented: binary-signal quarter attribution → 45D → DTW → IF → `results/run_f/`
+5. Run F A100 optimised: JSD lookup table (150 GPU shots) → RF4+RF5 pure numpy → ~3–5 min
+6. Run F executed and results analysed: Leviticus→Ezekiel, Genesis→Kings, Deuteronomy→Jeremiah
+7. Visualisation scripts: `plot_torah_style.py` — DTW heatmap, closest-impostor bar, per-book profile curves → `results/run_f/torah_style_heatmap.png` etc.
+8. Run G designed and implemented: same as Run F but chapter-level segmentation (~180 chapters) → `results/run_g/`
+9. Run G bug fixed: `clean_hebrew` NameError — added local import alias `_clean_heb_rg` in RG3
+10. Notebook (`phase_b_colab.ipynb`) updated with Run G cells (md/run/view/push)
 
 ### Next session should start with
-- Running Run F on Colab A100 and analysing results
-- Fixing `rund_scores.json` per-book IF bug if Run D results are needed for the paper
+- Pull Run G results from Colab and analyse chapter-level patterns
+- Compare Run G chapter-level closest-impostor map against Documentary Hypothesis source attributions (JEDP)
+- Check if Leviticus 17–26 (Holiness Code) shows a different impostor than Leviticus 1–16
+- Check if Genesis 1 (P-source) differs from Genesis 2–11 (J-source)
+- Fix `rund_scores.json` per-book IF bug if Run D results needed for paper
