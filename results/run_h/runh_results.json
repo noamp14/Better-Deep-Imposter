@@ -1,0 +1,153 @@
+{
+  "method": "Run H: chapter-level binary-signal 45D → DTW closest-impostor, IF scored via main-pipeline iso_forest (JSD-vector space, ~5000 impostor chunks)",
+  "n_chapters": 5,
+  "n_chapters_skipped": 0,
+  "min_batches_threshold": 3,
+  "n_impostors": 10,
+  "n_pairs": 45,
+  "if_training": "main pipeline iso_forest — ~5000 impostor chunk JSD vectors (10D)",
+  "profile_names": [
+    "jeremiah",
+    "ezekiel",
+    "amos",
+    "psalms",
+    "proverbs",
+    "job",
+    "samuel",
+    "kings",
+    "chronicles",
+    "ben_sira"
+  ],
+  "book_names": [
+    "genesis",
+    "exodus",
+    "leviticus",
+    "numbers",
+    "deuteronomy"
+  ],
+  "skipped_chapters": [],
+  "impostor_if_scores": {
+    "jeremiah": 0.11947050348577977,
+    "ezekiel": 0.0902363568129263,
+    "amos": -0.06927693826456868,
+    "psalms": 0.0698903348502127,
+    "proverbs": -0.05913815757975988,
+    "job": 0.010778761293109606,
+    "samuel": 0.12274841508503166,
+    "kings": 0.08460438719814427,
+    "chronicles": 0.13360029412448413,
+    "ben_sira": 0.04279746221773642
+  },
+  "chapters": [
+    {
+      "label": "genesis_Ch1",
+      "book": "genesis",
+      "chapter": 1,
+      "n_batches": 535,
+      "dtw_to_impostors": {
+        "jeremiah": 1.76494,
+        "ezekiel": 2.151431,
+        "amos": 4.031507,
+        "psalms": 6.350989,
+        "proverbs": 9.121142,
+        "job": 7.137189,
+        "samuel": 1.69196,
+        "kings": 1.63741,
+        "chronicles": 3.075971,
+        "ben_sira": 9.340958
+      },
+      "closest_impostor": "kings",
+      "if_score": -0.182999,
+      "if_label": -1,
+      "anomalous": true
+    },
+    {
+      "label": "exodus_Ch1",
+      "book": "exodus",
+      "chapter": 1,
+      "n_batches": 548,
+      "dtw_to_impostors": {
+        "jeremiah": 1.552294,
+        "ezekiel": 2.258,
+        "amos": 4.353241,
+        "psalms": 6.238114,
+        "proverbs": 8.749814,
+        "job": 6.997903,
+        "samuel": 1.762693,
+        "kings": 1.866151,
+        "chronicles": 2.513681,
+        "ben_sira": 9.461278
+      },
+      "closest_impostor": "jeremiah",
+      "if_score": -0.182999,
+      "if_label": -1,
+      "anomalous": true
+    },
+    {
+      "label": "leviticus_Ch1",
+      "book": "leviticus",
+      "chapter": 1,
+      "n_batches": 333,
+      "dtw_to_impostors": {
+        "jeremiah": 2.365072,
+        "ezekiel": 1.515659,
+        "amos": 2.591091,
+        "psalms": 5.686218,
+        "proverbs": 8.711087,
+        "job": 7.087173,
+        "samuel": 3.644423,
+        "kings": 3.641769,
+        "chronicles": 4.839663,
+        "ben_sira": 8.137851
+      },
+      "closest_impostor": "ezekiel",
+      "if_score": -0.182999,
+      "if_label": -1,
+      "anomalous": true
+    },
+    {
+      "label": "numbers_Ch1",
+      "book": "numbers",
+      "chapter": 1,
+      "n_batches": 473,
+      "dtw_to_impostors": {
+        "jeremiah": 1.919622,
+        "ezekiel": 1.895126,
+        "amos": 3.391773,
+        "psalms": 5.570256,
+        "proverbs": 8.745751,
+        "job": 7.094226,
+        "samuel": 2.540862,
+        "kings": 2.533473,
+        "chronicles": 3.638903,
+        "ben_sira": 8.688493
+      },
+      "closest_impostor": "ezekiel",
+      "if_score": -0.182999,
+      "if_label": -1,
+      "anomalous": true
+    },
+    {
+      "label": "deuteronomy_Ch1",
+      "book": "deuteronomy",
+      "chapter": 1,
+      "n_batches": 544,
+      "dtw_to_impostors": {
+        "jeremiah": 1.109747,
+        "ezekiel": 1.938701,
+        "amos": 3.929947,
+        "psalms": 6.159169,
+        "proverbs": 8.628304,
+        "job": 6.785449,
+        "samuel": 2.071455,
+        "kings": 2.245745,
+        "chronicles": 2.483819,
+        "ben_sira": 9.719365
+      },
+      "closest_impostor": "jeremiah",
+      "if_score": -0.182999,
+      "if_label": -1,
+      "anomalous": true
+    }
+  ]
+}
