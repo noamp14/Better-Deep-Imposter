@@ -7010,7 +7010,8 @@ def main():
             encoder.eval()
             with torch.no_grad():
                 for _bk_rg in book_names:
-                    _txt_rg = clean_hebrew(load_corpus(f"corpora/{_bk_rg}.txt"))
+                    from preprocessing import clean_hebrew as _clean_heb_rg0  # noqa
+                    _txt_rg = _clean_heb_rg0(load_corpus(f"corpora/{_bk_rg}.txt"))
                     _cls_rg_list = []
                     _toks_rg = tokenizer(
                         list(chunk_tokens(
@@ -7118,6 +7119,7 @@ def main():
                     (len(book_names) + _RG_N_IMP) * _RG_N_IMP)
 
         # ── RG3: Chapter boundaries from {book}_chaptered.txt ───────────────
+        from preprocessing import clean_hebrew as _clean_heb_rg  # noqa: PLC0415
         # For each chapter we compute how many batches it contributes:
         #   n_batches_ch = floor(len(tokenizer(ch_text, add_special_tokens=False)
         #                             ["input_ids"]) / CHUNK_SIZE)
@@ -7143,7 +7145,7 @@ def main():
             _cursor_rg   = 0
             _total_bk_rg = torah_cls_by_book[_bk_rg].shape[0]
             for _ci_rg, _ch_text_rg in enumerate(_ch_texts_rg):
-                _clean_ch_rg = clean_hebrew(_ch_text_rg)
+                _clean_ch_rg = _clean_heb_rg(_ch_text_rg)
                 _tok_ids_rg  = tokenizer(
                     _clean_ch_rg, add_special_tokens=False
                 )["input_ids"]
