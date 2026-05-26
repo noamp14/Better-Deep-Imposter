@@ -2560,14 +2560,16 @@ def main():
     overall_acc = 0.0          # default — overwritten by main pipeline if it runs
     impostor_cls_train = None  # overwritten by Step 7; recomputed in Run D if needed
     torah_cls_by_book  = None  # overwritten by Step 8; recomputed in Run D if needed
-    # Auto-detect checkpoint for Run D if not explicitly provided
-    if args.nn_jsd and not args.gran_checkpoint:
+    # Auto-detect checkpoint for Run D / Run F if not explicitly provided
+    _wants_ckpt = args.nn_jsd or getattr(args, "run_f", False) or getattr(args, "mean_chunk_jsd", False)
+    if _wants_ckpt and not args.gran_checkpoint:
         _auto_ckpt = Path("results/run_wholebook/run_wholebook_checkpoint.pkl")
         if _auto_ckpt.exists():
             args.gran_checkpoint = str(_auto_ckpt)
-            logger.info("--nn-jsd: auto-detected checkpoint at %s", _auto_ckpt)
+            logger.info("Auto-detected checkpoint at %s", _auto_ckpt)
 
-    if (args.granularity or args.nn_jsd) and args.gran_checkpoint:
+    if (args.granularity or args.nn_jsd or getattr(args, "run_f", False)
+            or getattr(args, "mean_chunk_jsd", False)) and args.gran_checkpoint:
         import pickle as _pickle_gran
         _gran_ckpt_path = Path(args.gran_checkpoint)
         if not _gran_ckpt_path.exists():
