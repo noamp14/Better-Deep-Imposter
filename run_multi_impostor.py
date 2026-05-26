@@ -7620,13 +7620,17 @@ def main():
         _rh_iso = _IFH(n_estimators=200, contamination=_rh_contamination, random_state=42)
         _rh_iso.fit(_rh_torah_dtw)           # ← trained on Torah chapters
 
-        _rh_scores = _rh_iso.score_samples(_rh_torah_dtw)   # (N_SEG,)
-        _rh_labels = _rh_iso.predict(_rh_torah_dtw)          # +1 / -1
+        # decision_function = score_samples shifted so 0 is the boundary:
+        #   positive → normal (above boundary)
+        #   negative → anomalous (below boundary)
+        # This matches Step 12's chart behaviour.
+        _rh_scores = _rh_iso.decision_function(_rh_torah_dtw)   # (N_SEG,)
+        _rh_labels = _rh_iso.predict(_rh_torah_dtw)              # +1 / -1
 
         # Score impostors through the Torah-trained IF for reference
         # (they should score negatively — they are NOT Torah)
         _rh_imp_if_scores = {
-            nm: round(float(_rh_iso.score_samples(_rh_imp_dtw[_ii:_ii+1])[0]), 6)
+            nm: round(float(_rh_iso.decision_function(_rh_imp_dtw[_ii:_ii+1])[0]), 6)
             for _ii, nm in enumerate(profile_names)
         }
 
@@ -7699,38 +7703,117 @@ def main():
         plt.close(_fig_h)
         logger.info("Saved runh_if_scores.png")
 
-        # ── RH7: Plot B — per-book IF trend ──────────────────────────────────
+        # ── RH7: Plot B — combined per-book overview (5 subplots, one per book) ─
         _fig_ht, _axes_ht = plt.subplots(1, len(book_names),
-                                         figsize=(20, 6), sharey=True)
+                                         figsize=(22, 6), sharey=True)
         for _bi_rh, _bk_rh in enumerate(book_names):
             _ax_bk_rh = _axes_ht[_bi_rh]
             _rows_bk_rh = [(i, cn, hi - lo)
                            for i, (b, cn, lo, hi) in enumerate(_rhh) if b == _bk_rh]
+            _bar_cols = [
+                "#d73027" if _rh_labels[r] == -1 else "#4575b4"
+                for r, _, _ in _rows_bk_rh
+            ]
             _ax_bk_rh.bar(
                 range(len(_rows_bk_rh)),
                 [_rh_scores[r] for r, _, _ in _rows_bk_rh],
-                color=[_colors_rh[r] for r, _, _ in _rows_bk_rh],
-                edgecolor="k", linewidth=0.3,
+                color=_bar_cols, edgecolor="k", linewidth=0.3,
             )
-            _ax_bk_rh.axhline(0, color="black", linestyle="--", linewidth=1)
-            _ax_bk_rh.set_title(_bk_rh.capitalize(), fontsize=10)
+            _ax_bk_rh.axhline(0, color="black", linestyle="--", linewidth=1.2)
+            _ax_bk_rh.set_title(_bk_rh.capitalize(), fontsize=11, fontweight="bold")
             _ax_bk_rh.set_xlabel("Chapter", fontsize=8)
             _ax_bk_rh.set_xticks(range(len(_rows_bk_rh)))
             _ax_bk_rh.set_xticklabels(
                 [str(cn) for _, cn, _ in _rows_bk_rh],
-                rotation=90, fontsize=5,
+                rotation=90, fontsize=6,
             )
             if _bi_rh == 0:
-                _ax_bk_rh.set_ylabel("IF Score", fontsize=9)
+                _ax_bk_rh.set_ylabel("IF Score  (+ normal | − anomalous)", fontsize=9)
+            # annotate anomalous bars with chapter number
+            for _ri, (_r, _cn, _) in enumerate(_rows_bk_rh):
+                if _rh_labels[_r] == -1:
+                    _ax_bk_rh.text(
+                        _ri, _rh_scores[_r] - 0.01, f"Ch{_cn}",
+                        ha="center", va="top", fontsize=5, color="white", fontweight="bold"
+                    )
         _fig_ht.suptitle(
             "Run H — IF Anomaly Score per Chapter per Torah Book\n"
-            "IF trained on Torah chapter DTW vectors  |  red = anomalous within Torah",
+            "IF trained on Torah chapter DTW vectors  |  "
+            "Blue = normal (above 0)  |  Red = anomalous (below 0)",
             fontsize=11,
         )
         _fig_ht.tight_layout()
         _fig_ht.savefig(_runh_dir / "runh_per_book_trend.png", dpi=150, bbox_inches="tight")
         plt.close(_fig_ht)
         logger.info("Saved runh_per_book_trend.png")
+
+        # ── RH7b: Plot C — one full-size figure per book ──────────────────────
+        for _bk_rh in book_names:
+            _rows_bk = [(i, cn, hi - lo)
+                        for i, (b, cn, lo, hi) in enumerate(_rhh) if b == _bk_rh]
+            if not _rows_bk:
+                continue
+            _n_ch_bk = len(_rows_bk)
+            _fig_bk, (_ax_bk, _ax_ci_bk) = plt.subplots(
+                2, 1, figsize=(max(12, _n_ch_bk * 0.45), 8),
+                gridspec_kw={"height_ratios": [3, 1]}
+            )
+            _bar_c = [
+                "#d73027" if _rh_labels[r] == -1 else "#4575b4"
+                for r, _, _ in _rows_bk
+            ]
+            _ax_bk.bar(range(_n_ch_bk),
+                       [_rh_scores[r] for r, _, _ in _rows_bk],
+                       color=_bar_c, edgecolor="k", linewidth=0.4, width=0.75)
+            _ax_bk.axhline(0, color="black", linestyle="--", linewidth=1.5)
+            _ax_bk.set_xticks(range(_n_ch_bk))
+            _ax_bk.set_xticklabels(
+                [f"Ch{cn}" for _, cn, _ in _rows_bk],
+                rotation=90, fontsize=7,
+            )
+            _ax_bk.set_ylabel("IF Score  (+ normal | − anomalous)", fontsize=10)
+            _n_anom_bk = sum(1 for r, _, _ in _rows_bk if _rh_labels[r] == -1)
+            _ax_bk.set_title(
+                f"Run H — {_bk_rh.capitalize()}  |  IF Score per Chapter\n"
+                f"IF trained on Torah chapter DTW vectors  |  "
+                f"{_n_anom_bk}/{_n_ch_bk} chapters anomalous",
+                fontsize=11,
+            )
+            _ax_bk.legend(handles=[
+                _PatchH(color="#d73027", label=f"Anomalous: {_n_anom_bk}"),
+                _PatchH(color="#4575b4", label=f"Normal: {_n_ch_bk - _n_anom_bk}"),
+            ], fontsize=9)
+            # annotate anomalous bars
+            for _ri, (_r, _cn, _) in enumerate(_rows_bk):
+                if _rh_labels[_r] == -1:
+                    _ax_bk.text(
+                        _ri, _rh_scores[_r] - 0.005, f"Ch{_cn}",
+                        ha="center", va="top", fontsize=7,
+                        color="white", fontweight="bold"
+                    )
+            # Bottom strip: closest impostor per chapter
+            _closest_bk = [
+                profile_names[int(np.argmin(_rh_torah_dtw[r]))]
+                for r, _, _ in _rows_bk
+            ]
+            _ax_ci_bk.bar(range(_n_ch_bk), [1] * _n_ch_bk,
+                          color=[_imp_col_rh[c] for c in _closest_bk],
+                          edgecolor="none", width=0.9)
+            _ax_ci_bk.set_yticks([])
+            _ax_ci_bk.set_xticks(range(_n_ch_bk))
+            _ax_ci_bk.set_xticklabels(
+                [c[:3] for c in _closest_bk], rotation=90, fontsize=6
+            )
+            _ax_ci_bk.set_title("Closest impostor by DTW", fontsize=9)
+            _ax_ci_bk.legend(
+                handles=[_PatchH(color=_imp_col_rh[n], label=n) for n in profile_names],
+                fontsize=6, ncol=5, loc="upper right",
+            )
+            _fig_bk.tight_layout()
+            _out_bk = _runh_dir / f"runh_{_bk_rh}.png"
+            _fig_bk.savefig(_out_bk, dpi=150, bbox_inches="tight")
+            plt.close(_fig_bk)
+            logger.info("Saved %s", _out_bk.name)
 
         # ── RH8: JSON results ────────────────────────────────────────────────
         _rh_json = {
