@@ -194,3 +194,44 @@ Genesis → narrative prose (Kings/Samuel). Deuteronomy → prophetic rhetoric (
 ### Next session should start with
 - Running Run F on Colab A100 and analysing results
 - Fixing `rund_scores.json` per-book IF bug if Run D results are needed for the paper
+
+---
+
+## MITRE ATT&CK Map (added 2026-05-26)
+
+A full offline copy of the MITRE ATT&CK Enterprise matrix was downloaded and parsed in a separate session. These files live in the repo root:
+
+| File | Description |
+|---|---|
+| `parse_attack.py` | First-pass parser — outputs techniques sorted by ID |
+| `parse_attack_v2.py` | Final parser — matches the live website: techniques alphabetical by name, sub-techniques indented, tactic names match current site (incl. "Stealth" and "Defense Impairment" split) |
+| `attack_map_v2.txt` | **Ready-to-read output** — 784 lines, 15 tactics, 254 techniques, 475 sub-techniques |
+
+### How to regenerate
+1. Download the raw STIX bundle (≈45 MB):
+   ```
+   https://raw.githubusercontent.com/mitre/cti/master/enterprise-attack/enterprise-attack.json
+   ```
+   Save as `enterprise-attack.json` in the same folder as the scripts.
+2. Run:
+   ```bash
+   python parse_attack_v2.py
+   ```
+   Outputs `attack_map_v2.txt`.
+
+### Format of `attack_map_v2.txt`
+```
+======================================================================
+  RECONNAISSANCE  (12 techniques)
+======================================================================
+  T1595        Active Scanning (3)
+      T1595.001        Scanning IP Blocks
+      T1595.002        Vulnerability Scanning
+      T1595.003        Wordlist Scanning
+  ...
+```
+
+### Current tactic list (live site as of 2026-05-26)
+Reconnaissance → Resource Development → Initial Access → Execution → Persistence → Privilege Escalation → Stealth → Defense Impairment → Credential Access → Discovery → Lateral Movement → Collection → Command and Control → Exfiltration → Impact
+
+> Note: the live site now splits old "Defense Evasion" into **Stealth** (30 techniques) and **Defense Impairment** (18 techniques).
