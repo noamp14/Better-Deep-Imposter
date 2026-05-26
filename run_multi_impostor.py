@@ -2359,6 +2359,21 @@ def main():
         ),
     )
     ap.add_argument(
+        "--run-f", action="store_true",
+        help=(
+            "Run F — Quarter×Chunk Attribution Matrix + IF Anomaly Detection. "
+            "Divides each Torah book into 4 equal quarters (20 target segments). "
+            "For each quarter, computes mean JSD against every individual training "
+            "chunk of every impostor, producing a 20×10 attribution matrix. "
+            "Fits Isolation Forest on the 10×10 impostor self-attribution matrix "
+            "and scores each Torah quarter — anomalous quarters have unusual "
+            "attribution patterns, revealing stylistic discontinuities. "
+            "Reuses already-computed embeddings (profiles.chunk_mus, per_book_mus) "
+            "— no retraining or re-embedding needed. "
+            "Results saved to results/run_f/."
+        ),
+    )
+    ap.add_argument(
         "--mean-chunk-jsd", action="store_true",
         help=(
             "Run E — Mean-Chunk JSD tournament. "
@@ -6552,6 +6567,239 @@ def main():
 
         logger.info("=" * 68)
         logger.info("RUN D COMPLETE — results in results/run_d/")
+        logger.info("=" * 68)
+
+    # ══════════════════════════════════════════════════════════════════════
+    # RUN F — Quarter × Chunk Attribution Matrix + IF Anomaly Detection
+    # (Volkovich-Avros 2025 §3.1 applied at segment level)
+    # ══════════════════════════════════════════════════════════════════════
+    if getattr(args, "run_f", False):
+        import json as _jf
+        from sklearn.ensemble import IsolationForest as _IFF
+        from matplotlib.patches import Patch as _Patch
+
+        logger.info("=" * 68)
+        logger.info("RUN F — Quarter×Chunk Attribution Matrix + IF Anomaly Detection")
+        logger.info("=" * 68)
+
+        _runf_dir = Path("results/run_f")
+        _runf_dir.mkdir(parents=True, exist_ok=True)
+
+        _N_Q   = 4   # quarters per Torah book
+        _N_IMP = len(profile_names)
+        _N_QT  = len(book_names) * _N_Q   # 20 total quarters
+
+        # ── Helper: mean JSD between two sets of (mu, var) CPU tensors ──────
+        def _runf_mean_jsd(
+            mu_a: torch.Tensor, var_a: torch.Tensor,   # (N_a, H)
+            mu_b: torch.Tensor, var_b: torch.Tensor,   # (N_b, H)
+            bs: int = 256,
+        ) -> float:
+            """Mean JSD over all (a, b) pairs — fully vectorised, CPU-safe."""
+            N_a, N_b = mu_a.shape[0], mu_b.shape[0]
+            if N_a == 0 or N_b == 0:
+                return float("nan")
+            total = 0.0
+            # Mini-batch over N_b to stay within RAM
+            for _s in range(0, N_b, bs):
+                _e  = min(_s + bs, N_b)
+                _B  = _e - _s
+                _mb = mu_b[_s:_e]
+                _vb = var_b[_s:_e]
+                # Broadcast: (N_a, B, H)
+                _ma = mu_a.unsqueeze(1).expand(N_a, _B, -1)
+                _va = var_a.unsqueeze(1).expand(N_a, _B, -1)
+                _mr = _mb.unsqueeze(0).expand(N_a, _B, -1)
+                _vr = _vb.unsqueeze(0).expand(N_a, _B, -1)
+                _d  = jsd_gaussian(
+                    _ma.reshape(N_a * _B, -1), _va.reshape(N_a * _B, -1),
+                    _mr.reshape(N_a * _B, -1), _vr.reshape(N_a * _B, -1),
+                )  # (N_a * B,)
+                total += float(_d.sum())
+            return total / (N_a * N_b)
+
+        # ── F1: Quarter boundaries per book ─────────────────────────────────
+        _runf_quarters = []   # [(book, q_idx, lo, hi), ...]
+        for _bk in book_names:
+            _n_bk = per_book_mus[_bk].shape[0]
+            _bds  = compute_quartile_bounds(_n_bk, _N_Q)
+            for _qi in range(_N_Q):
+                _runf_quarters.append((_bk, _qi + 1, _bds[_qi], _bds[_qi + 1]))
+
+        logger.info("Run F: %d quarters × %d impostors = %d mean-JSD calls",
+                    _N_QT, _N_IMP, _N_QT * _N_IMP)
+
+        # ── F2: Pre-load all impostor chunk tensors (CPU) ────────────────────
+        _runf_imp_mus  = {}   # name → (N_i, H) tensor
+        _runf_imp_vars = {}
+        for _pi, _prof in enumerate(profiles):
+            _nm = profile_names[_pi]
+            _runf_imp_mus[_nm]  = _prof.chunk_mus.cpu()   if _prof.chunk_mus.is_cuda  else _prof.chunk_mus
+            _runf_imp_vars[_nm] = _prof.chunk_vars.cpu()  if _prof.chunk_vars.is_cuda else _prof.chunk_vars
+
+        # ── F3: 20×10 Torah attribution matrix ──────────────────────────────
+        _runf_torah_mat = np.zeros((_N_QT, _N_IMP), dtype=np.float64)
+        for _qi_abs, (_bk, _qn, _lo, _hi) in enumerate(_runf_quarters):
+            _mu_q  = torch.from_numpy(per_book_mus[_bk][_lo:_hi]).float()
+            _var_q = torch.from_numpy(per_book_vars[_bk][_lo:_hi]).float()
+            for _ii, _nm in enumerate(profile_names):
+                _runf_torah_mat[_qi_abs, _ii] = _runf_mean_jsd(
+                    _mu_q, _var_q, _runf_imp_mus[_nm], _runf_imp_vars[_nm]
+                )
+            logger.info("  Q%02d (%s Q%d, %d batches) done",
+                        _qi_abs + 1, _bk, _qn, _hi - _lo)
+
+        # ── F4: 10×10 impostor self-attribution matrix (IF training data) ────
+        logger.info("Run F: building %d×%d impostor self-attribution matrix", _N_IMP, _N_IMP)
+        _runf_imp_mat = np.zeros((_N_IMP, _N_IMP), dtype=np.float64)
+        for _ia, _na in enumerate(profile_names):
+            for _ib, _nb in enumerate(profile_names):
+                _runf_imp_mat[_ia, _ib] = _runf_mean_jsd(
+                    _runf_imp_mus[_na], _runf_imp_vars[_na],
+                    _runf_imp_mus[_nb], _runf_imp_vars[_nb],
+                )
+
+        # ── F5: Fit IF on impostor profiles, score Torah quarters ────────────
+        _runf_if = _IFF(n_estimators=200, contamination=0.1, random_state=42)
+        _runf_if.fit(_runf_imp_mat)
+        _runf_scores  = _runf_if.score_samples(_runf_torah_mat)   # (20,) lower=anomalous
+        _runf_labels  = _runf_if.predict(_runf_torah_mat)         # +1/-1
+
+        # ── F6: Heatmap — 20×10 attribution matrix ──────────────────────────
+        _fig_h, _ax_h = plt.subplots(figsize=(15, 9))
+        _im_h = _ax_h.imshow(_runf_torah_mat, aspect="auto", cmap="RdYlGn_r",
+                              interpolation="nearest")
+        plt.colorbar(_im_h, ax=_ax_h, label="Mean JSD  (lower = stylistically closer)")
+        _ax_h.set_xticks(range(_N_IMP))
+        _ax_h.set_xticklabels([n.capitalize() for n in profile_names],
+                               rotation=40, ha="right", fontsize=9)
+        _qlabels = [f"{bk[:3].title()} Q{qn}" for bk, qn, lo, hi in _runf_quarters]
+        _ax_h.set_yticks(range(_N_QT))
+        _ax_h.set_yticklabels(_qlabels, fontsize=8)
+        for _r in range(_N_QT):
+            for _c in range(_N_IMP):
+                _ax_h.text(_c, _r, f"{_runf_torah_mat[_r,_c]:.3f}",
+                           ha="center", va="center", fontsize=6,
+                           color="white" if _runf_torah_mat[_r, _c] > _runf_torah_mat.mean() else "black")
+        # Mark anomalous rows with red border
+        for _r in range(_N_QT):
+            if _runf_labels[_r] == -1:
+                _ax_h.add_patch(plt.Rectangle((-0.5, _r - 0.5), _N_IMP, 1,
+                                              fill=False, edgecolor="red", linewidth=2))
+        _ax_h.set_title(
+            "Run F — Torah Quarter × Impostor Attribution Matrix\n"
+            "(Mean JSD per quarter per impostor — red border = IF anomalous)",
+            fontsize=11,
+        )
+        _fig_h.tight_layout()
+        _fig_h.savefig(_runf_dir / "runf_attribution_heatmap.png", dpi=150)
+        plt.close(_fig_h)
+        logger.info("Saved runf_attribution_heatmap.png")
+
+        # ── F7: IF anomaly score bar chart ───────────────────────────────────
+        _fig_if, (_ax_sc, _ax_lb) = plt.subplots(2, 1, figsize=(15, 8),
+                                                   gridspec_kw={"height_ratios": [3, 1]})
+        _colors_f = ["#d73027" if lbl == -1 else "#4575b4" for lbl in _runf_labels]
+        _ax_sc.bar(range(_N_QT), _runf_scores, color=_colors_f, edgecolor="k", linewidth=0.5)
+        _ax_sc.axhline(0, color="black", linewidth=1.2, linestyle="--", label="IF boundary")
+        _ax_sc.set_xticks(range(_N_QT))
+        _ax_sc.set_xticklabels(_qlabels, rotation=45, ha="right", fontsize=8)
+        _ax_sc.set_ylabel("IF Score (↓ = more anomalous)", fontsize=10)
+        _ax_sc.set_title(
+            "Run F — Isolation Forest Anomaly Score per Torah Quarter\n"
+            "IF trained on impostor self-attribution profiles (10×10 matrix)\n"
+            "Red = anomalous pattern (stylistically unlike any single impostor)",
+            fontsize=10,
+        )
+        _ax_sc.legend(handles=[
+            _Patch(color="#d73027", label="Anomalous (IF = −1)"),
+            _Patch(color="#4575b4", label="In-distribution (IF = +1)"),
+        ], fontsize=9)
+        # Bottom panel: closest impostor per quarter
+        _closest = [profile_names[int(np.argmin(_runf_torah_mat[r]))] for r in range(_N_QT)]
+        _cmap_imp = plt.cm.tab10(np.linspace(0, 1, _N_IMP))
+        _imp_color = {n: _cmap_imp[i] for i, n in enumerate(profile_names)}
+        _ax_lb.bar(range(_N_QT),
+                   [1] * _N_QT,
+                   color=[_imp_color[c] for c in _closest],
+                   edgecolor="k", linewidth=0.5)
+        _ax_lb.set_yticks([])
+        _ax_lb.set_xticks(range(_N_QT))
+        _ax_lb.set_xticklabels(
+            [f"{c[:4]}" for c in _closest], rotation=45, ha="right", fontsize=7
+        )
+        _ax_lb.set_title("Closest impostor (min mean JSD) per quarter", fontsize=9)
+        # Add legend for impostors
+        _ax_lb.legend(
+            handles=[_Patch(color=_imp_color[n], label=n) for n in profile_names],
+            fontsize=6, ncol=5, loc="upper right",
+        )
+        _fig_if.tight_layout()
+        _fig_if.savefig(_runf_dir / "runf_if_scores.png", dpi=150)
+        plt.close(_fig_if)
+        logger.info("Saved runf_if_scores.png")
+
+        # ── F8: Per-book JSD trend plot ──────────────────────────────────────
+        _fig_tr, _axes_tr = plt.subplots(1, len(book_names), figsize=(18, 5), sharey=True)
+        for _bi, _bk in enumerate(book_names):
+            _ax_tr = _axes_tr[_bi]
+            _rows  = [i for i, (b, _, _, _) in enumerate(_runf_quarters) if b == _bk]
+            for _ii, _nm in enumerate(profile_names):
+                _vals = [_runf_torah_mat[r, _ii] for r in _rows]
+                _ax_tr.plot(range(1, _N_Q + 1), _vals,
+                            marker="o", label=_nm, color=_cmap_imp[_ii], linewidth=1.5)
+            _ax_tr.set_title(_bk.capitalize(), fontsize=10)
+            _ax_tr.set_xlabel("Quarter", fontsize=8)
+            if _bi == 0:
+                _ax_tr.set_ylabel("Mean JSD", fontsize=9)
+            _ax_tr.set_xticks(range(1, _N_Q + 1))
+        _axes_tr[0].legend(fontsize=6, ncol=2, loc="upper left")
+        _fig_tr.suptitle(
+            "Run F — Mean JSD per Quarter per Impostor\n"
+            "(per-book; lower = closer stylistic match)",
+            fontsize=11,
+        )
+        _fig_tr.tight_layout()
+        _fig_tr.savefig(_runf_dir / "runf_jsd_trend.png", dpi=150)
+        plt.close(_fig_tr)
+        logger.info("Saved runf_jsd_trend.png")
+
+        # ── F9: Save JSON ────────────────────────────────────────────────────
+        _runf_json = {
+            "method": "Quarter×Chunk Mean-JSD Attribution + Isolation Forest",
+            "n_quarters": _N_QT,
+            "n_impostors": _N_IMP,
+            "profile_names": profile_names,
+            "book_names": book_names,
+            "impostor_self_matrix": {
+                profile_names[_ia]: {
+                    profile_names[_ib]: round(float(_runf_imp_mat[_ia, _ib]), 6)
+                    for _ib in range(_N_IMP)
+                }
+                for _ia in range(_N_IMP)
+            },
+            "quarters": [
+                {
+                    "label": f"{_bk}_Q{_qn}",
+                    "book": _bk,
+                    "quarter": _qn,
+                    "n_batches": int(_hi - _lo),
+                    "jsd_per_impostor": {
+                        profile_names[_ii]: round(float(_runf_torah_mat[_qi_abs, _ii]), 6)
+                        for _ii in range(_N_IMP)
+                    },
+                    "closest_impostor": profile_names[int(np.argmin(_runf_torah_mat[_qi_abs]))],
+                    "if_score": round(float(_runf_scores[_qi_abs]), 6),
+                    "if_label": int(_runf_labels[_qi_abs]),
+                    "anomalous": bool(_runf_labels[_qi_abs] == -1),
+                }
+                for _qi_abs, (_bk, _qn, _lo, _hi) in enumerate(_runf_quarters)
+            ],
+        }
+        (_runf_dir / "runf_results.json").write_text(
+            _jf.dumps(_runf_json, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        logger.info("Run F COMPLETE — results in %s", _runf_dir)
         logger.info("=" * 68)
 
     # ---- Summary
