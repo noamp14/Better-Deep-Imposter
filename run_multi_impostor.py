@@ -6570,8 +6570,9 @@ def main():
         logger.info("=" * 68)
 
     # ══════════════════════════════════════════════════════════════════════
-    # RUN F — Quarter × Chunk Attribution Matrix + IF Anomaly Detection
-    # (Volkovich-Avros 2025 §3.1 applied at segment level)
+    # RUN F — Binary-Signal Quarter Attribution + DTW + Isolation Forest
+    # Per-pair binary signal averaging → 45D feature → DTW → 10D → IF
+    # (Volkovich-Avros 2025 §3.1 applied at quarter level)
     # ══════════════════════════════════════════════════════════════════════
     if getattr(args, "run_f", False):
         import json as _jf
@@ -6579,159 +6580,277 @@ def main():
         from matplotlib.patches import Patch as _Patch
 
         logger.info("=" * 68)
-        logger.info("RUN F — Quarter×Chunk Attribution Matrix + IF Anomaly Detection")
+        logger.info("RUN F — Binary-Signal Quarter Attribution + DTW + IF")
+        logger.info("Algorithm: per-pair chunk binary signals → avg per quarter")
+        logger.info("         → 45D feature vectors → DTW → 10D → Isolation Forest")
         logger.info("=" * 68)
 
         _runf_dir = Path("results/run_f")
         _runf_dir.mkdir(parents=True, exist_ok=True)
 
-        _N_Q   = 4   # quarters per Torah book
-        _N_IMP = len(profile_names)
-        _N_QT  = len(book_names) * _N_Q   # 20 total quarters
+        _RF_N_Q      = 4                        # quarters per Torah book
+        _RF_N_IMP    = len(profile_names)        # 10 impostors
+        _RF_N_PAIRS  = len(pair_list)            # C(10,2) = 45
+        _RF_N_QT     = len(book_names) * _RF_N_Q  # 20 total quarters
 
-        # ── Helper: mean JSD between two sets of (mu, var) CPU tensors ──────
-        def _runf_mean_jsd(
-            mu_a: torch.Tensor, var_a: torch.Tensor,   # (N_a, H)
-            mu_b: torch.Tensor, var_b: torch.Tensor,   # (N_b, H)
-            bs: int = 256,
-        ) -> float:
-            """Mean JSD over all (a, b) pairs — fully vectorised, CPU-safe."""
-            N_a, N_b = mu_a.shape[0], mu_b.shape[0]
-            if N_a == 0 or N_b == 0:
-                return float("nan")
-            total = 0.0
-            # Mini-batch over N_b to stay within RAM
-            for _s in range(0, N_b, bs):
-                _e  = min(_s + bs, N_b)
+        # ── RF0: Ensure CLS vectors available ───────────────────────────────
+        # torah_cls_by_book and impostor_cls_train are built during the main
+        # pipeline (Step 8 / Step 7 respectively).  If --gran-checkpoint was
+        # used and the main pipeline was skipped, recompute them here.
+        if torah_cls_by_book is None:
+            logger.info("RUN F: torah_cls_by_book missing — recomputing from encoder")
+            torah_cls_by_book = {}
+            encoder.eval()
+            with torch.no_grad():
+                for _bk_rf in book_names:
+                    _txt_rf = clean_hebrew(load_corpus(f"corpora/{_bk_rf}.txt"))
+                    _cls_rf_list = []
+                    _toks_rf = tokenizer(
+                        list(chunk_tokens(
+                            tokenizer(_txt_rf, add_special_tokens=False)["input_ids"],
+                            CHUNK_SIZE,
+                        )),
+                        return_tensors="pt", padding=True, truncation=True,
+                        max_length=CHUNK_SIZE + 2,
+                    )
+                    _ids_rf  = _toks_rf["input_ids"].to(device)
+                    _msk_rf  = _toks_rf["attention_mask"].to(device)
+                    for _si in range(0, _ids_rf.shape[0], 64):
+                        _ei = min(_si + 64, _ids_rf.shape[0])
+                        _out_rf = encoder(_ids_rf[_si:_ei], _msk_rf[_si:_ei])
+                        _cls_rf_list.append(_out_rf[:, 0, :].cpu())
+                    torah_cls_by_book[_bk_rf] = torch.cat(_cls_rf_list)
+
+        # ── RF1: Project all CLS vectors through all heads (CPU tensors) ────
+        # _rf_tmu[book][head] → (N_b, H) tensor    (Torah)
+        # _rf_imu[imp][head]  → (N_i, H) tensor    (Impostors)
+        logger.info("RUN F: Projecting CLS vectors through all %d heads...", _RF_N_IMP)
+        _rf_tmu:  Dict[str, Dict[str, torch.Tensor]] = {b: {} for b in book_names}
+        _rf_tvar: Dict[str, Dict[str, torch.Tensor]] = {b: {} for b in book_names}
+        _rf_imu:  Dict[str, Dict[str, torch.Tensor]] = {n: {} for n in profile_names}
+        _rf_ivar: Dict[str, Dict[str, torch.Tensor]] = {n: {} for n in profile_names}
+
+        encoder.eval()
+        head_bank.eval()
+        with torch.no_grad():
+            for _bk_rf in book_names:
+                _cls_rf = torah_cls_by_book[_bk_rf].to(device)
+                for _h_rf in profile_names:
+                    _m_rf, _v_rf = head_bank(_cls_rf, _h_rf)
+                    _rf_tmu[_bk_rf][_h_rf]  = _m_rf.cpu()
+                    _rf_tvar[_bk_rf][_h_rf] = _v_rf.cpu()
+            for _imp_rf in profile_names:
+                _cls_rf = impostor_cls_train[_imp_rf].to(device)
+                for _h_rf in profile_names:
+                    _m_rf, _v_rf = head_bank(_cls_rf, _h_rf)
+                    _rf_imu[_imp_rf][_h_rf]  = _m_rf.cpu()
+                    _rf_ivar[_imp_rf][_h_rf] = _v_rf.cpu()
+        logger.info("RUN F: Head projections complete (all books + impostors × all heads)")
+
+        # ── RF2: Helper — per-query mean JSD against reference pool ─────────
+        def _rf_pq_jsd(
+            mu_q:   torch.Tensor,   # (N_q, H) query embeddings
+            var_q:  torch.Tensor,
+            mu_ref: torch.Tensor,   # (N_r, H) reference pool
+            var_ref: torch.Tensor,
+            bs: int = 512,
+        ) -> np.ndarray:             # (N_q,) mean JSD per query
+            """For each query batch, compute mean JSD over all reference batches."""
+            N_q = mu_q.shape[0]
+            N_r = mu_ref.shape[0]
+            if N_q == 0 or N_r == 0:
+                return np.full(max(N_q, 1), 0.5, dtype=np.float32)
+            _acc = torch.zeros(N_q)
+            for _s in range(0, N_r, bs):
+                _e  = min(_s + bs, N_r)
                 _B  = _e - _s
-                _mb = mu_b[_s:_e]
-                _vb = var_b[_s:_e]
-                # Broadcast: (N_a, B, H)
-                _ma = mu_a.unsqueeze(1).expand(N_a, _B, -1)
-                _va = var_a.unsqueeze(1).expand(N_a, _B, -1)
-                _mr = _mb.unsqueeze(0).expand(N_a, _B, -1)
-                _vr = _vb.unsqueeze(0).expand(N_a, _B, -1)
+                _mq = mu_q.unsqueeze(1).expand(N_q, _B, -1)
+                _vq = var_q.unsqueeze(1).expand(N_q, _B, -1)
+                _mr = mu_ref[_s:_e].unsqueeze(0).expand(N_q, _B, -1)
+                _vr = var_ref[_s:_e].unsqueeze(0).expand(N_q, _B, -1)
                 _d  = jsd_gaussian(
-                    _ma.reshape(N_a * _B, -1), _va.reshape(N_a * _B, -1),
-                    _mr.reshape(N_a * _B, -1), _vr.reshape(N_a * _B, -1),
-                )  # (N_a * B,)
-                total += float(_d.sum())
-            return total / (N_a * N_b)
+                    _mq.reshape(N_q * _B, -1), _vq.reshape(N_q * _B, -1),
+                    _mr.reshape(N_q * _B, -1), _vr.reshape(N_q * _B, -1),
+                ).reshape(N_q, _B)
+                _acc += _d.sum(dim=1)
+            return (_acc / N_r).numpy()
 
-        # ── F1: Quarter boundaries per book ─────────────────────────────────
-        _runf_quarters = []   # [(book, q_idx, lo, hi), ...]
-        for _bk in book_names:
-            _n_bk = per_book_mus[_bk].shape[0]
-            _bds  = compute_quartile_bounds(_n_bk, _N_Q)
-            for _qi in range(_N_Q):
-                _runf_quarters.append((_bk, _qi + 1, _bds[_qi], _bds[_qi + 1]))
+        # ── RF3: Quarter boundaries ──────────────────────────────────────────
+        _rfq = []   # [(book, q_idx, lo, hi), ...]
+        for _bk_rf in book_names:
+            _n_bk_rf = torah_cls_by_book[_bk_rf].shape[0]
+            _bds_rf  = [int(round(_n_bk_rf * _qi_f / _RF_N_Q))
+                        for _qi_f in range(_RF_N_Q + 1)]
+            for _qi_rf in range(_RF_N_Q):
+                _rfq.append((_bk_rf, _qi_rf + 1, _bds_rf[_qi_rf], _bds_rf[_qi_rf + 1]))
 
-        logger.info("Run F: %d quarters × %d impostors = %d mean-JSD calls",
-                    _N_QT, _N_IMP, _N_QT * _N_IMP)
+        logger.info("RUN F: %d quarters, %d pairs → %d binary-signal computations",
+                    _RF_N_QT, _RF_N_PAIRS, _RF_N_QT * _RF_N_PAIRS)
 
-        # ── F2: Pre-load all impostor chunk tensors (CPU) ────────────────────
-        _runf_imp_mus  = {}   # name → (N_i, H) tensor
-        _runf_imp_vars = {}
-        for _pi, _prof in enumerate(profiles):
-            _nm = profile_names[_pi]
-            _runf_imp_mus[_nm]  = _prof.chunk_mus.cpu()   if _prof.chunk_mus.is_cuda  else _prof.chunk_mus
-            _runf_imp_vars[_nm] = _prof.chunk_vars.cpu()  if _prof.chunk_vars.is_cuda else _prof.chunk_vars
+        # ── RF4: Torah 45D feature matrix ───────────────────────────────────
+        # For each pair (A,B) and each Torah quarter q:
+        #   • Each batch c in q is projected through head A → compared to impostor A (own head)
+        #   •   and projected through head B → compared to impostor B (own head)
+        #   • binary(c) = 0 if mean_JSD_A < mean_JSD_B else 1
+        #   • avg_signal = mean(binary) ∈ [0,1]
+        # Result: _rf_torah_45d[q_abs, pair_idx] ∈ [0,1]
+        _rf_torah_45d = np.zeros((_RF_N_QT, _RF_N_PAIRS), dtype=np.float32)
 
-        # ── F3: 20×10 Torah attribution matrix ──────────────────────────────
-        _runf_torah_mat = np.zeros((_N_QT, _N_IMP), dtype=np.float64)
-        for _qi_abs, (_bk, _qn, _lo, _hi) in enumerate(_runf_quarters):
-            _mu_q  = torch.from_numpy(per_book_mus[_bk][_lo:_hi]).float()
-            _var_q = torch.from_numpy(per_book_vars[_bk][_lo:_hi]).float()
-            for _ii, _nm in enumerate(profile_names):
-                _runf_torah_mat[_qi_abs, _ii] = _runf_mean_jsd(
-                    _mu_q, _var_q, _runf_imp_mus[_nm], _runf_imp_vars[_nm]
+        for _qi_abs, (_bk_rf, _qn_rf, _lo_rf, _hi_rf) in enumerate(_rfq):
+            for _pi_rf, (_na_rf, _nb_rf) in enumerate(pair_list):
+                # Torah quarter slices projected through each head
+                _mu_qA  = _rf_tmu[_bk_rf][_na_rf][_lo_rf:_hi_rf]
+                _var_qA = _rf_tvar[_bk_rf][_na_rf][_lo_rf:_hi_rf]
+                _mu_qB  = _rf_tmu[_bk_rf][_nb_rf][_lo_rf:_hi_rf]
+                _var_qB = _rf_tvar[_bk_rf][_nb_rf][_lo_rf:_hi_rf]
+                # Impostor reference pools (own-head projections)
+                _mu_refA  = _rf_imu[_na_rf][_na_rf]
+                _var_refA = _rf_ivar[_na_rf][_na_rf]
+                _mu_refB  = _rf_imu[_nb_rf][_nb_rf]
+                _var_refB = _rf_ivar[_nb_rf][_nb_rf]
+                # Per-batch mean JSD
+                _dA = _rf_pq_jsd(_mu_qA, _var_qA, _mu_refA, _var_refA)  # (N_q,)
+                _dB = _rf_pq_jsd(_mu_qB, _var_qB, _mu_refB, _var_refB)  # (N_q,)
+                # Binary: 0 = closer to A, 1 = closer to B
+                _bin_rf = (_dA >= _dB).astype(np.float32)
+                _rf_torah_45d[_qi_abs, _pi_rf] = float(_bin_rf.mean())
+            logger.info("  Torah Q%02d (%s Q%d, %d batches) 45D vector done",
+                        _qi_abs + 1, _bk_rf, _qn_rf, _hi_rf - _lo_rf)
+
+        # ── RF5: Impostor 45D feature matrix ────────────────────────────────
+        # Same computation with impostor's own batches as the query text
+        # _rf_imp_45d[imp_idx, pair_idx] ∈ [0,1]
+        _rf_imp_45d = np.zeros((_RF_N_IMP, _RF_N_PAIRS), dtype=np.float32)
+
+        logger.info("RUN F: Computing impostor 45D vectors (IF training data)...")
+        for _ii_rf, _nm_rf in enumerate(profile_names):
+            for _pi_rf, (_na_rf, _nb_rf) in enumerate(pair_list):
+                # Impostor I projected through head A and head B
+                _mu_IA  = _rf_imu[_nm_rf][_na_rf]
+                _var_IA = _rf_ivar[_nm_rf][_na_rf]
+                _mu_IB  = _rf_imu[_nm_rf][_nb_rf]
+                _var_IB = _rf_ivar[_nm_rf][_nb_rf]
+                _mu_refA  = _rf_imu[_na_rf][_na_rf]
+                _var_refA = _rf_ivar[_na_rf][_na_rf]
+                _mu_refB  = _rf_imu[_nb_rf][_nb_rf]
+                _var_refB = _rf_ivar[_nb_rf][_nb_rf]
+                _dA = _rf_pq_jsd(_mu_IA, _var_IA, _mu_refA, _var_refA)
+                _dB = _rf_pq_jsd(_mu_IB, _var_IB, _mu_refB, _var_refB)
+                _bin_rf = (_dA >= _dB).astype(np.float32)
+                _rf_imp_45d[_ii_rf, _pi_rf] = float(_bin_rf.mean())
+            logger.info("  Impostor %-12s 45D vector done", _nm_rf)
+
+        # ── RF6: DTW — compare 45D vectors as 1D sequences ──────────────────
+        # Torah quarter (45D) vs each impostor (45D) → 10 DTW distances → 10D
+        # Impostor (45D) vs each impostor (45D) → 10D (IF training)
+        def _rf_dtw(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
+            try:
+                _, _dist = align_with_dtw(vec_a, vec_b, window_size=DTW_WINDOW)
+                return float(_dist)
+            except Exception:
+                try:
+                    _, _dist = align_with_dtw(vec_a, vec_b, window_size=None)
+                    return float(_dist)
+                except Exception:
+                    return float(np.abs(vec_a - vec_b).mean())   # L1 fallback
+
+        logger.info("RUN F: Computing DTW distance matrices...")
+        # Torah 20×10 DTW matrix
+        _rf_torah_dtw = np.zeros((_RF_N_QT, _RF_N_IMP), dtype=np.float64)
+        for _qi_abs in range(_RF_N_QT):
+            for _ii_rf in range(_RF_N_IMP):
+                _rf_torah_dtw[_qi_abs, _ii_rf] = _rf_dtw(
+                    _rf_torah_45d[_qi_abs], _rf_imp_45d[_ii_rf]
                 )
-            logger.info("  Q%02d (%s Q%d, %d batches) done",
-                        _qi_abs + 1, _bk, _qn, _hi - _lo)
 
-        # ── F4: 10×10 impostor self-attribution matrix (IF training data) ────
-        logger.info("Run F: building %d×%d impostor self-attribution matrix", _N_IMP, _N_IMP)
-        _runf_imp_mat = np.zeros((_N_IMP, _N_IMP), dtype=np.float64)
-        for _ia, _na in enumerate(profile_names):
-            for _ib, _nb in enumerate(profile_names):
-                _runf_imp_mat[_ia, _ib] = _runf_mean_jsd(
-                    _runf_imp_mus[_na], _runf_imp_vars[_na],
-                    _runf_imp_mus[_nb], _runf_imp_vars[_nb],
+        # Impostor 10×10 DTW matrix (IF training data)
+        _rf_imp_dtw = np.zeros((_RF_N_IMP, _RF_N_IMP), dtype=np.float64)
+        for _ia_rf in range(_RF_N_IMP):
+            for _ib_rf in range(_RF_N_IMP):
+                _rf_imp_dtw[_ia_rf, _ib_rf] = _rf_dtw(
+                    _rf_imp_45d[_ia_rf], _rf_imp_45d[_ib_rf]
                 )
 
-        # ── F5: Fit IF on impostor profiles, score Torah quarters ────────────
-        _runf_if = _IFF(n_estimators=200, contamination=0.1, random_state=42)
-        _runf_if.fit(_runf_imp_mat)
-        _runf_scores  = _runf_if.score_samples(_runf_torah_mat)   # (20,) lower=anomalous
-        _runf_labels  = _runf_if.predict(_runf_torah_mat)         # +1/-1
+        # ── RF7: Isolation Forest ────────────────────────────────────────────
+        # IF trained on the 10×10 impostor DTW matrix (each row = impostor's
+        # 10D vector of DTW distances to all 10 impostors → defines "normal"
+        # manifold).  Torah quarters scored against that manifold.
+        logger.info("RUN F: Fitting Isolation Forest on %d×%d impostor DTW matrix",
+                    _RF_N_IMP, _RF_N_IMP)
+        _rf_iso    = _IFF(n_estimators=200, contamination=0.1, random_state=42)
+        _rf_iso.fit(_rf_imp_dtw)
+        _rf_scores = _rf_iso.score_samples(_rf_torah_dtw)   # (20,) lower = more anomalous
+        _rf_labels = _rf_iso.predict(_rf_torah_dtw)          # +1 / -1
 
-        # ── F6: Heatmap — 20×10 attribution matrix ──────────────────────────
-        _fig_h, _ax_h = plt.subplots(figsize=(15, 9))
-        _im_h = _ax_h.imshow(_runf_torah_mat, aspect="auto", cmap="RdYlGn_r",
-                              interpolation="nearest")
-        plt.colorbar(_im_h, ax=_ax_h, label="Mean JSD  (lower = stylistically closer)")
-        _ax_h.set_xticks(range(_N_IMP))
-        _ax_h.set_xticklabels([n.capitalize() for n in profile_names],
-                               rotation=40, ha="right", fontsize=9)
-        _qlabels = [f"{bk[:3].title()} Q{qn}" for bk, qn, lo, hi in _runf_quarters]
-        _ax_h.set_yticks(range(_N_QT))
-        _ax_h.set_yticklabels(_qlabels, fontsize=8)
-        for _r in range(_N_QT):
-            for _c in range(_N_IMP):
-                _ax_h.text(_c, _r, f"{_runf_torah_mat[_r,_c]:.3f}",
-                           ha="center", va="center", fontsize=6,
-                           color="white" if _runf_torah_mat[_r, _c] > _runf_torah_mat.mean() else "black")
-        # Mark anomalous rows with red border
-        for _r in range(_N_QT):
-            if _runf_labels[_r] == -1:
-                _ax_h.add_patch(plt.Rectangle((-0.5, _r - 0.5), _N_IMP, 1,
-                                              fill=False, edgecolor="red", linewidth=2))
-        _ax_h.set_title(
-            "Run F — Torah Quarter × Impostor Attribution Matrix\n"
-            "(Mean JSD per quarter per impostor — red border = IF anomalous)",
-            fontsize=11,
+        _qlabels_rf = [f"{bk[:3].title()} Q{qn}" for bk, qn, lo, hi in _rfq]
+        _cmap_rf    = plt.cm.tab10(np.linspace(0, 1, _RF_N_IMP))
+        _imp_col_rf = {n: _cmap_rf[i] for i, n in enumerate(profile_names)}
+
+        # ── RF8: Plot A — 45D binary-signal heatmap ─────────────────────────
+        _fig_45, _ax_45 = plt.subplots(figsize=(16, 9))
+        _im_45 = _ax_45.imshow(
+            _rf_torah_45d, aspect="auto", cmap="RdBu_r",
+            vmin=0.0, vmax=1.0, interpolation="nearest",
         )
-        _fig_h.tight_layout()
-        _fig_h.savefig(_runf_dir / "runf_attribution_heatmap.png", dpi=150)
-        plt.close(_fig_h)
-        logger.info("Saved runf_attribution_heatmap.png")
-
-        # ── F7: IF anomaly score bar chart ───────────────────────────────────
-        _fig_if, (_ax_sc, _ax_lb) = plt.subplots(2, 1, figsize=(15, 8),
-                                                   gridspec_kw={"height_ratios": [3, 1]})
-        _colors_f = ["#d73027" if lbl == -1 else "#4575b4" for lbl in _runf_labels]
-        _ax_sc.bar(range(_N_QT), _runf_scores, color=_colors_f, edgecolor="k", linewidth=0.5)
-        _ax_sc.axhline(0, color="black", linewidth=1.2, linestyle="--", label="IF boundary")
-        _ax_sc.set_xticks(range(_N_QT))
-        _ax_sc.set_xticklabels(_qlabels, rotation=45, ha="right", fontsize=8)
-        _ax_sc.set_ylabel("IF Score (↓ = more anomalous)", fontsize=10)
-        _ax_sc.set_title(
-            "Run F — Isolation Forest Anomaly Score per Torah Quarter\n"
-            "IF trained on impostor self-attribution profiles (10×10 matrix)\n"
-            "Red = anomalous pattern (stylistically unlike any single impostor)",
+        plt.colorbar(_im_45, ax=_ax_45, label="Avg binary signal (0=A wins, 1=B wins)")
+        _ax_45.set_xticks(range(_RF_N_PAIRS))
+        _pair_labels_rf = [f"{a[:3]}-{b[:3]}" for a, b in pair_list]
+        _ax_45.set_xticklabels(_pair_labels_rf, rotation=90, fontsize=5)
+        _ax_45.set_yticks(range(_RF_N_QT))
+        _ax_45.set_yticklabels(_qlabels_rf, fontsize=8)
+        # Red border on anomalous rows
+        for _r in range(_RF_N_QT):
+            if _rf_labels[_r] == -1:
+                _ax_45.add_patch(plt.Rectangle(
+                    (-0.5, _r - 0.5), _RF_N_PAIRS, 1,
+                    fill=False, edgecolor="red", linewidth=2,
+                ))
+        _ax_45.set_title(
+            "Run F — Torah Quarter × Pair Binary Signal Matrix\n"
+            "Each cell: avg(0/1 closer-to-A/B signal) for all batches in that quarter\n"
+            "Red border = IF anomalous quarter",
             fontsize=10,
         )
-        _ax_sc.legend(handles=[
-            _Patch(color="#d73027", label="Anomalous (IF = −1)"),
-            _Patch(color="#4575b4", label="In-distribution (IF = +1)"),
-        ], fontsize=9)
-        # Bottom panel: closest impostor per quarter
-        _closest = [profile_names[int(np.argmin(_runf_torah_mat[r]))] for r in range(_N_QT)]
-        _cmap_imp = plt.cm.tab10(np.linspace(0, 1, _N_IMP))
-        _imp_color = {n: _cmap_imp[i] for i, n in enumerate(profile_names)}
-        _ax_lb.bar(range(_N_QT),
-                   [1] * _N_QT,
-                   color=[_imp_color[c] for c in _closest],
-                   edgecolor="k", linewidth=0.5)
-        _ax_lb.set_yticks([])
-        _ax_lb.set_xticks(range(_N_QT))
-        _ax_lb.set_xticklabels(
-            [f"{c[:4]}" for c in _closest], rotation=45, ha="right", fontsize=7
+        _fig_45.tight_layout()
+        _fig_45.savefig(_runf_dir / "runf_binary_heatmap.png", dpi=150)
+        plt.close(_fig_45)
+        logger.info("Saved runf_binary_heatmap.png")
+
+        # ── RF9: Plot B — IF anomaly scores ─────────────────────────────────
+        _colors_rf = ["#d73027" if lbl == -1 else "#4575b4" for lbl in _rf_labels]
+        _fig_if, (_ax_sc, _ax_cl) = plt.subplots(
+            2, 1, figsize=(15, 8), gridspec_kw={"height_ratios": [3, 1]}
         )
-        _ax_lb.set_title("Closest impostor (min mean JSD) per quarter", fontsize=9)
-        # Add legend for impostors
-        _ax_lb.legend(
-            handles=[_Patch(color=_imp_color[n], label=n) for n in profile_names],
+        _ax_sc.bar(range(_RF_N_QT), _rf_scores, color=_colors_rf, edgecolor="k", linewidth=0.5)
+        _ax_sc.axhline(0, color="black", linewidth=1.2, linestyle="--")
+        _ax_sc.set_xticks(range(_RF_N_QT))
+        _ax_sc.set_xticklabels(_qlabels_rf, rotation=45, ha="right", fontsize=8)
+        _ax_sc.set_ylabel("IF Score  (↓ = more anomalous)", fontsize=10)
+        _ax_sc.set_title(
+            "Run F — Isolation Forest Anomaly Score per Torah Quarter\n"
+            "IF trained on 10×10 impostor DTW-distance matrix  "
+            "(defines 'normal' stylometric manifold)\n"
+            "Red = quarter whose 45D binary-signal profile deviates from all impostors",
+            fontsize=10,
+        )
+        _n_anom_rf = int((_rf_labels == -1).sum())
+        _ax_sc.legend(handles=[
+            _Patch(color="#d73027", label=f"Anomalous (IF=−1): {_n_anom_rf}/{_RF_N_QT}"),
+            _Patch(color="#4575b4", label=f"In-distribution (IF=+1): {_RF_N_QT - _n_anom_rf}/{_RF_N_QT}"),
+        ], fontsize=9)
+        # Bottom: closest impostor by DTW distance
+        _dtw_closest = [profile_names[int(np.argmin(_rf_torah_dtw[r]))] for r in range(_RF_N_QT)]
+        _ax_cl.bar(range(_RF_N_QT), [1] * _RF_N_QT,
+                   color=[_imp_col_rf[c] for c in _dtw_closest],
+                   edgecolor="k", linewidth=0.5)
+        _ax_cl.set_yticks([])
+        _ax_cl.set_xticks(range(_RF_N_QT))
+        _ax_cl.set_xticklabels(
+            [c[:4] for c in _dtw_closest], rotation=45, ha="right", fontsize=7
+        )
+        _ax_cl.set_title("Closest impostor by DTW distance per quarter", fontsize=9)
+        _ax_cl.legend(
+            handles=[_Patch(color=_imp_col_rf[n], label=n) for n in profile_names],
             fontsize=6, ncol=5, loc="upper right",
         )
         _fig_if.tight_layout()
@@ -6739,67 +6858,78 @@ def main():
         plt.close(_fig_if)
         logger.info("Saved runf_if_scores.png")
 
-        # ── F8: Per-book JSD trend plot ──────────────────────────────────────
-        _fig_tr, _axes_tr = plt.subplots(1, len(book_names), figsize=(18, 5), sharey=True)
+        # ── RF10: Plot C — per-book IF trend ─────────────────────────────────
+        _fig_bk, _axes_bk = plt.subplots(1, len(book_names), figsize=(18, 5), sharey=True)
         for _bi, _bk in enumerate(book_names):
-            _ax_tr = _axes_tr[_bi]
-            _rows  = [i for i, (b, _, _, _) in enumerate(_runf_quarters) if b == _bk]
-            for _ii, _nm in enumerate(profile_names):
-                _vals = [_runf_torah_mat[r, _ii] for r in _rows]
-                _ax_tr.plot(range(1, _N_Q + 1), _vals,
-                            marker="o", label=_nm, color=_cmap_imp[_ii], linewidth=1.5)
-            _ax_tr.set_title(_bk.capitalize(), fontsize=10)
-            _ax_tr.set_xlabel("Quarter", fontsize=8)
+            _ax_bk  = _axes_bk[_bi]
+            _rows_bk = [i for i, (b, _, _, _) in enumerate(_rfq) if b == _bk]
+            _ax_bk.bar(range(1, _RF_N_Q + 1),
+                       [_rf_scores[r] for r in _rows_bk],
+                       color=[_colors_rf[r] for r in _rows_bk],
+                       edgecolor="k", linewidth=0.5)
+            _ax_bk.axhline(0, color="black", linestyle="--", linewidth=1)
+            _ax_bk.set_title(_bk.capitalize(), fontsize=10)
+            _ax_bk.set_xlabel("Quarter", fontsize=8)
+            _ax_bk.set_xticks(range(1, _RF_N_Q + 1))
             if _bi == 0:
-                _ax_tr.set_ylabel("Mean JSD", fontsize=9)
-            _ax_tr.set_xticks(range(1, _N_Q + 1))
-        _axes_tr[0].legend(fontsize=6, ncol=2, loc="upper left")
-        _fig_tr.suptitle(
-            "Run F — Mean JSD per Quarter per Impostor\n"
-            "(per-book; lower = closer stylistic match)",
+                _ax_bk.set_ylabel("IF Score", fontsize=9)
+        _fig_bk.suptitle(
+            "Run F — IF Anomaly Score per Quarter per Torah Book\n"
+            "(red = anomalous; negative = more anomalous)",
             fontsize=11,
         )
-        _fig_tr.tight_layout()
-        _fig_tr.savefig(_runf_dir / "runf_jsd_trend.png", dpi=150)
-        plt.close(_fig_tr)
-        logger.info("Saved runf_jsd_trend.png")
+        _fig_bk.tight_layout()
+        _fig_bk.savefig(_runf_dir / "runf_per_book_trend.png", dpi=150)
+        plt.close(_fig_bk)
+        logger.info("Saved runf_per_book_trend.png")
 
-        # ── F9: Save JSON ────────────────────────────────────────────────────
-        _runf_json = {
-            "method": "Quarter×Chunk Mean-JSD Attribution + Isolation Forest",
-            "n_quarters": _N_QT,
-            "n_impostors": _N_IMP,
+        # ── RF11: Save JSON ──────────────────────────────────────────────────
+        _rf_json = {
+            "method": (
+                "Binary-signal quarter attribution: per-pair chunk signals "
+                "→ avg per quarter → 45D vector → DTW vs 10 impostors "
+                "→ 10D → Isolation Forest"
+            ),
+            "n_quarters": _RF_N_QT,
+            "n_impostors": _RF_N_IMP,
+            "n_pairs": _RF_N_PAIRS,
             "profile_names": profile_names,
             "book_names": book_names,
-            "impostor_self_matrix": {
+            "impostor_dtw_matrix": {
                 profile_names[_ia]: {
-                    profile_names[_ib]: round(float(_runf_imp_mat[_ia, _ib]), 6)
-                    for _ib in range(_N_IMP)
+                    profile_names[_ib]: round(float(_rf_imp_dtw[_ia, _ib]), 6)
+                    for _ib in range(_RF_N_IMP)
                 }
-                for _ia in range(_N_IMP)
+                for _ia in range(_RF_N_IMP)
             },
             "quarters": [
                 {
-                    "label": f"{_bk}_Q{_qn}",
-                    "book": _bk,
-                    "quarter": _qn,
-                    "n_batches": int(_hi - _lo),
-                    "jsd_per_impostor": {
-                        profile_names[_ii]: round(float(_runf_torah_mat[_qi_abs, _ii]), 6)
-                        for _ii in range(_N_IMP)
+                    "label": f"{_bk_rf}_Q{_qn_rf}",
+                    "book": _bk_rf,
+                    "quarter": _qn_rf,
+                    "n_batches": int(_hi_rf - _lo_rf),
+                    "avg_binary_signal": {
+                        f"{pair_list[_pi_rf][0]}_vs_{pair_list[_pi_rf][1]}":
+                            round(float(_rf_torah_45d[_qi_abs, _pi_rf]), 4)
+                        for _pi_rf in range(_RF_N_PAIRS)
                     },
-                    "closest_impostor": profile_names[int(np.argmin(_runf_torah_mat[_qi_abs]))],
-                    "if_score": round(float(_runf_scores[_qi_abs]), 6),
-                    "if_label": int(_runf_labels[_qi_abs]),
-                    "anomalous": bool(_runf_labels[_qi_abs] == -1),
+                    "dtw_to_impostors": {
+                        profile_names[_ii_rf]: round(float(_rf_torah_dtw[_qi_abs, _ii_rf]), 6)
+                        for _ii_rf in range(_RF_N_IMP)
+                    },
+                    "closest_impostor": profile_names[int(np.argmin(_rf_torah_dtw[_qi_abs]))],
+                    "if_score": round(float(_rf_scores[_qi_abs]), 6),
+                    "if_label": int(_rf_labels[_qi_abs]),
+                    "anomalous": bool(_rf_labels[_qi_abs] == -1),
                 }
-                for _qi_abs, (_bk, _qn, _lo, _hi) in enumerate(_runf_quarters)
+                for _qi_abs, (_bk_rf, _qn_rf, _lo_rf, _hi_rf) in enumerate(_rfq)
             ],
         }
         (_runf_dir / "runf_results.json").write_text(
-            _jf.dumps(_runf_json, indent=2, ensure_ascii=False), encoding="utf-8"
+            _jf.dumps(_rf_json, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         logger.info("Run F COMPLETE — results in %s", _runf_dir)
+        logger.info("  %d anomalous quarters detected (IF = −1)", _n_anom_rf)
         logger.info("=" * 68)
 
     # ---- Summary
