@@ -7594,14 +7594,68 @@ def main():
             for _qi in range(_RH_N_SEG)
         ])
 
-        # ── RH5: Score chapters with MAIN PIPELINE iso_forest ────────────────
+        # ── RH5: Reconstruct full_jsd if not available (checkpoint-only run) ──
+        # full_jsd = (N_total_torah_batches, n_prof) JSD distance matrix.
+        # It is computed in Step 8 of the main pipeline but NOT saved in the
+        # checkpoint, so we rebuild it here from torah_cls_by_book + profiles.
+        try:
+            _ = full_jsd   # already in scope from main pipeline run
+            if full_jsd is None:
+                raise NameError
+            logger.info("RUN H: full_jsd already in scope (%s)", full_jsd.shape)
+        except NameError:
+            logger.info("RUN H: full_jsd not in scope — recomputing from profiles...")
+            _rh_per_book_jsd: dict = {}
+            encoder.eval(); head_bank.eval()
+            with torch.no_grad():
+                for _bk_rh2 in book_names:
+                    _cls_bk = torah_cls_by_book[_bk_rh2].to(device)
+                    _N_bk   = _cls_bk.shape[0]
+                    _M = np.zeros((_N_bk, len(profile_names)), dtype=np.float32)
+                    for _pi2, _pname in enumerate(profile_names):
+                        _mu_bk, _var_bk = head_bank(_cls_bk, _pname)
+                        _prof = profiles[_pname]
+                        _mu_p  = torch.tensor(_prof.mu,  dtype=torch.float32, device=device).unsqueeze(0).expand(_N_bk, -1)
+                        _var_p = torch.tensor(_prof.var, dtype=torch.float32, device=device).unsqueeze(0).expand(_N_bk, -1)
+                        _M[:, _pi2] = jsd_gaussian(_mu_bk, _var_bk, _mu_p, _var_p).cpu().numpy()
+                    _rh_per_book_jsd[_bk_rh2] = _M
+            full_jsd = np.vstack([_rh_per_book_jsd[b] for b in book_names])
+            logger.info("RUN H: full_jsd recomputed %s", full_jsd.shape)
+
+        # ── RH6: Score chapters with MAIN PIPELINE iso_forest ────────────────
         # Each chapter → average its batch-level JSD vectors from full_jsd
-        # full_jsd shape: (N_total_torah_batches, n_prof)  — already computed in Step 8
         logger.info("RUN H: Scoring %d chapters with main-pipeline iso_forest...", _RH_N_SEG)
         _rh_chapter_jsd = np.array([
             full_jsd[_lo_rh:_hi_rh].mean(axis=0)   # (n_prof,) per chapter
             for (_bk_rh, _cn_rh, _lo_rh, _hi_rh) in _rhh
         ])  # shape: (N_SEG, n_prof)
+
+        # ── Rebuild iso_forest + impostor_jsd_features if not in scope ─────────
+        try:
+            _ = iso_forest
+            _ = impostor_jsd_features
+            logger.info("RUN H: iso_forest and impostor_jsd_features already in scope")
+        except NameError:
+            logger.info("RUN H: Rebuilding iso_forest from impostor profiles...")
+            from sklearn.ensemble import IsolationForest as _IFH2
+            _rh_imp_jsd_rows = []
+            encoder.eval(); head_bank.eval()
+            with torch.no_grad():
+                for _nm_rh2 in profile_names:
+                    _cls_imp = impostor_cls_train[_nm_rh2].to(device)
+                    _N_imp = _cls_imp.shape[0]
+                    _row = np.zeros((_N_imp, len(profile_names)), dtype=np.float32)
+                    for _pi2, _pn2 in enumerate(profile_names):
+                        _mu_i, _var_i = head_bank(_cls_imp, _pn2)
+                        _prof2 = profiles[_pn2]
+                        _mu_p2  = torch.tensor(_prof2.mu,  dtype=torch.float32, device=device).unsqueeze(0).expand(_N_imp, -1)
+                        _var_p2 = torch.tensor(_prof2.var, dtype=torch.float32, device=device).unsqueeze(0).expand(_N_imp, -1)
+                        _row[:, _pi2] = jsd_gaussian(_mu_i, _var_i, _mu_p2, _var_p2).cpu().numpy()
+                    _rh_imp_jsd_rows.append(_row)
+            impostor_jsd_features = np.vstack(_rh_imp_jsd_rows)
+            iso_forest = _IFH2(n_estimators=200, contamination=0.05, random_state=42)
+            iso_forest.fit(impostor_jsd_features)
+            logger.info("RUN H: iso_forest rebuilt on %s", impostor_jsd_features.shape)
 
         _rh_scores = iso_forest.decision_function(_rh_chapter_jsd)   # (N_SEG,)
         _rh_labels = iso_forest.predict(_rh_chapter_jsd)              # +1 / -1
