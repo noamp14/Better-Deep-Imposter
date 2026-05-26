@@ -7542,7 +7542,7 @@ def main():
                     _hi = _off + (_qi + 1) * _q if _qi < 3 else _off + _n_tot
                     _rhh.append((_bk_rh, _qi + 1, _lo, _hi))
                 continue
-            _chapters_rh = _chaptered_path.read_text(encoding="utf-8").split("===CHAPTER===")
+            _chapters_rh = _chaptered_path.read_text(encoding="utf-8").split(CHAPTER_SEP)
             _chapters_rh = [c.strip() for c in _chapters_rh if c.strip()]
             _cum = _rh_book_offsets[_bk_rh]
             for _ci_rh, _ch_txt_rh in enumerate(_chapters_rh, 1):
