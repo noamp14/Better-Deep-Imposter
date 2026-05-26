@@ -2374,6 +2374,18 @@ def main():
         ),
     )
     ap.add_argument(
+        "--run-g", action="store_true",
+        help=(
+            "Run G — Chapter-level Binary-Signal Attribution + DTW + IF. "
+            "Same algorithm as Run F but segments each Torah book by actual "
+            "chapter boundaries (uses {book}_chaptered.txt). "
+            "Produces ~187 target segments instead of 20 quarters, enabling "
+            "chapter-resolution stylometric analysis. "
+            "Chapters with < 3 batches are skipped. "
+            "Results saved to results/run_g/."
+        ),
+    )
+    ap.add_argument(
         "--mean-chunk-jsd", action="store_true",
         help=(
             "Run E — Mean-Chunk JSD tournament. "
@@ -2561,7 +2573,8 @@ def main():
     impostor_cls_train = None  # overwritten by Step 7; recomputed in Run D if needed
     torah_cls_by_book  = None  # overwritten by Step 8; recomputed in Run D if needed
     # Auto-detect checkpoint for Run D / Run F if not explicitly provided
-    _wants_ckpt = args.nn_jsd or getattr(args, "run_f", False) or getattr(args, "mean_chunk_jsd", False)
+    _wants_ckpt = (args.nn_jsd or getattr(args, "run_f", False)
+                   or getattr(args, "run_g", False) or getattr(args, "mean_chunk_jsd", False))
     if _wants_ckpt and not args.gran_checkpoint:
         _auto_ckpt = Path("results/run_wholebook/run_wholebook_checkpoint.pkl")
         if _auto_ckpt.exists():
@@ -2569,6 +2582,7 @@ def main():
             logger.info("Auto-detected checkpoint at %s", _auto_ckpt)
 
     if (args.granularity or args.nn_jsd or getattr(args, "run_f", False)
+            or getattr(args, "run_g", False)
             or getattr(args, "mean_chunk_jsd", False)) and args.gran_checkpoint:
         import pickle as _pickle_gran
         _gran_ckpt_path = Path(args.gran_checkpoint)
@@ -6964,6 +6978,427 @@ def main():
         )
         logger.info("Run F COMPLETE — results in %s", _runf_dir)
         logger.info("  %d anomalous quarters detected (IF = −1)", _n_anom_rf)
+        logger.info("=" * 68)
+
+    # ══════════════════════════════════════════════════════════════════════
+    # RUN G — Binary-Signal Chapter Attribution + DTW + Isolation Forest
+    # Same algorithm as Run F but uses actual chapter boundaries instead of
+    # equal quarters.  Requires {book}_chaptered.txt in corpora/.
+    # ══════════════════════════════════════════════════════════════════════
+    if getattr(args, "run_g", False):
+        import json as _jg
+        from sklearn.ensemble import IsolationForest as _IFG
+        from matplotlib.patches import Patch as _PatchG
+
+        logger.info("=" * 68)
+        logger.info("RUN G — Binary-Signal Chapter Attribution + DTW + IF")
+        logger.info("Algorithm: per-pair chunk binary signals → avg per chapter")
+        logger.info("         → 45D feature vectors → DTW → 10D → Isolation Forest")
+        logger.info("=" * 68)
+
+        _rung_dir = Path("results/run_g")
+        _rung_dir.mkdir(parents=True, exist_ok=True)
+
+        _RG_MIN_BATCHES = 3          # skip chapters shorter than this
+        _RG_N_IMP   = len(profile_names)
+        _RG_N_PAIRS = len(pair_list)
+
+        # ── RG0: Ensure CLS vectors available ───────────────────────────────
+        if torah_cls_by_book is None:
+            logger.info("RUN G: torah_cls_by_book missing — recomputing from encoder")
+            torah_cls_by_book = {}
+            encoder.eval()
+            with torch.no_grad():
+                for _bk_rg in book_names:
+                    _txt_rg = clean_hebrew(load_corpus(f"corpora/{_bk_rg}.txt"))
+                    _cls_rg_list = []
+                    _toks_rg = tokenizer(
+                        list(chunk_tokens(
+                            tokenizer(_txt_rg, add_special_tokens=False)["input_ids"],
+                            CHUNK_SIZE,
+                        )),
+                        return_tensors="pt", padding=True, truncation=True,
+                        max_length=CHUNK_SIZE + 2,
+                    )
+                    _ids_rg  = _toks_rg["input_ids"].to(device)
+                    _msk_rg  = _toks_rg["attention_mask"].to(device)
+                    for _si in range(0, _ids_rg.shape[0], 64):
+                        _ei = min(_si + 64, _ids_rg.shape[0])
+                        _out_rg = encoder(_ids_rg[_si:_ei], _msk_rg[_si:_ei])
+                        _cls_rg_list.append(_out_rg[:, 0, :].cpu())
+                    torah_cls_by_book[_bk_rg] = torch.cat(_cls_rg_list)
+
+        # ── RG1: Project all CLS vectors through all heads — keep ON GPU ────
+        logger.info("RUN G: Projecting CLS vectors through all %d heads (GPU)...", _RG_N_IMP)
+        _rg_tmu_gpu:  Dict[str, Dict[str, torch.Tensor]] = {b: {} for b in book_names}
+        _rg_tvar_gpu: Dict[str, Dict[str, torch.Tensor]] = {b: {} for b in book_names}
+        _rg_imu_gpu:  Dict[str, Dict[str, torch.Tensor]] = {n: {} for n in profile_names}
+        _rg_ivar_gpu: Dict[str, Dict[str, torch.Tensor]] = {n: {} for n in profile_names}
+
+        encoder.eval()
+        head_bank.eval()
+        with torch.no_grad():
+            for _bk_rg in book_names:
+                _cls_rg = torah_cls_by_book[_bk_rg].to(device)
+                for _h_rg in profile_names:
+                    _m_rg, _v_rg = head_bank(_cls_rg, _h_rg)
+                    _rg_tmu_gpu[_bk_rg][_h_rg]  = _m_rg
+                    _rg_tvar_gpu[_bk_rg][_h_rg] = _v_rg
+            for _imp_rg in profile_names:
+                _cls_rg = impostor_cls_train[_imp_rg].to(device)
+                for _h_rg in profile_names:
+                    _m_rg, _v_rg = head_bank(_cls_rg, _h_rg)
+                    _rg_imu_gpu[_imp_rg][_h_rg]  = _m_rg
+                    _rg_ivar_gpu[_imp_rg][_h_rg] = _v_rg
+        logger.info("RUN G: Head projections complete — all tensors on GPU")
+
+        # ── RG2: Pre-compute mean-JSD lookup table (same logic as Run F) ────
+        logger.info("RUN G: Building mean-JSD lookup table (150 GPU matrix shots)...")
+
+        def _rg_gpu_mean_jsd_vec(
+            mu_q:   torch.Tensor,
+            var_q:  torch.Tensor,
+            mu_ref: torch.Tensor,
+            var_ref: torch.Tensor,
+        ) -> np.ndarray:
+            N_q, N_r = mu_q.shape[0], mu_ref.shape[0]
+            if N_q == 0 or N_r == 0:
+                return np.full(max(N_q, 1), 0.5, dtype=np.float32)
+            try:
+                _mq = mu_q.unsqueeze(1).expand(N_q, N_r, -1)
+                _vq = var_q.unsqueeze(1).expand(N_q, N_r, -1)
+                _mr = mu_ref.unsqueeze(0).expand(N_q, N_r, -1)
+                _vr = var_ref.unsqueeze(0).expand(N_q, N_r, -1)
+                _d  = jsd_gaussian(
+                    _mq.reshape(N_q * N_r, -1), _vq.reshape(N_q * N_r, -1),
+                    _mr.reshape(N_q * N_r, -1), _vr.reshape(N_q * N_r, -1),
+                ).reshape(N_q, N_r)
+                return (_d.mean(dim=1)).cpu().numpy().astype(np.float32)
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                _acc = torch.zeros(N_q, device=device)
+                _bs  = 512
+                for _s in range(0, N_r, _bs):
+                    _e  = min(_s + _bs, N_r)
+                    _B  = _e - _s
+                    _mq2 = mu_q.unsqueeze(1).expand(N_q, _B, -1)
+                    _vq2 = var_q.unsqueeze(1).expand(N_q, _B, -1)
+                    _mr2 = mu_ref[_s:_e].unsqueeze(0).expand(N_q, _B, -1)
+                    _vr2 = var_ref[_s:_e].unsqueeze(0).expand(N_q, _B, -1)
+                    _d2  = jsd_gaussian(
+                        _mq2.reshape(N_q * _B, -1), _vq2.reshape(N_q * _B, -1),
+                        _mr2.reshape(N_q * _B, -1), _vr2.reshape(N_q * _B, -1),
+                    ).reshape(N_q, _B)
+                    _acc += _d2.sum(dim=1)
+                return (_acc / N_r).cpu().numpy().astype(np.float32)
+
+        _jsd_lut_g: Dict[str, Dict[str, np.ndarray]] = {}
+        with torch.no_grad():
+            for _bk_rg in book_names:
+                _jsd_lut_g[_bk_rg] = {}
+                for _h_rg in profile_names:
+                    _jsd_lut_g[_bk_rg][_h_rg] = _rg_gpu_mean_jsd_vec(
+                        _rg_tmu_gpu[_bk_rg][_h_rg],
+                        _rg_tvar_gpu[_bk_rg][_h_rg],
+                        _rg_imu_gpu[_h_rg][_h_rg],
+                        _rg_ivar_gpu[_h_rg][_h_rg],
+                    )
+            for _imp_rg in profile_names:
+                _jsd_lut_g[_imp_rg] = {}
+                for _h_rg in profile_names:
+                    _jsd_lut_g[_imp_rg][_h_rg] = _rg_gpu_mean_jsd_vec(
+                        _rg_imu_gpu[_imp_rg][_h_rg],
+                        _rg_ivar_gpu[_imp_rg][_h_rg],
+                        _rg_imu_gpu[_h_rg][_h_rg],
+                        _rg_ivar_gpu[_h_rg][_h_rg],
+                    )
+        del _rg_tmu_gpu, _rg_tvar_gpu, _rg_imu_gpu, _rg_ivar_gpu
+        torch.cuda.empty_cache()
+        logger.info("RUN G: JSD lookup table built (%d entries). GPU tensors freed.",
+                    (len(book_names) + _RG_N_IMP) * _RG_N_IMP)
+
+        # ── RG3: Chapter boundaries from {book}_chaptered.txt ───────────────
+        # For each chapter we compute how many batches it contributes:
+        #   n_batches_ch = floor(len(tokenizer(ch_text, add_special_tokens=False)
+        #                             ["input_ids"]) / CHUNK_SIZE)
+        # This mirrors exactly how torah_cls_by_book was built, so cumulative
+        # sums give us the correct [lo, hi) indices into the CLS tensor.
+        #
+        # Chapters with < _RG_MIN_BATCHES are skipped (signal too noisy).
+        _rgg = []   # [(book, chapter_number, lo, hi), ...]
+        _rg_skipped = []
+        for _bk_rg in book_names:
+            _chaptered_path_rg = Path(f"corpora/{_bk_rg}_chaptered.txt")
+            if not _chaptered_path_rg.exists():
+                logger.warning("RUN G: %s not found — falling back to equal quarters for %s",
+                               _chaptered_path_rg, _bk_rg)
+                # Fallback: 4 equal quarters (same as Run F)
+                _n_bk_rg = torah_cls_by_book[_bk_rg].shape[0]
+                _bds_rg  = [int(round(_n_bk_rg * _qi / 4)) for _qi in range(5)]
+                for _qi in range(4):
+                    _rgg.append((_bk_rg, f"Q{_qi+1}", _bds_rg[_qi], _bds_rg[_qi + 1]))
+                continue
+
+            _ch_texts_rg = load_book_chapters(_chaptered_path_rg)
+            _cursor_rg   = 0
+            _total_bk_rg = torah_cls_by_book[_bk_rg].shape[0]
+            for _ci_rg, _ch_text_rg in enumerate(_ch_texts_rg):
+                _clean_ch_rg = clean_hebrew(_ch_text_rg)
+                _tok_ids_rg  = tokenizer(
+                    _clean_ch_rg, add_special_tokens=False
+                )["input_ids"]
+                _n_ch_rg = len(_tok_ids_rg) // CHUNK_SIZE
+                if _n_ch_rg < _RG_MIN_BATCHES:
+                    _rg_skipped.append((_bk_rg, _ci_rg + 1, _n_ch_rg))
+                    logger.debug("RUN G: skip %s ch%d (%d batches < %d min)",
+                                 _bk_rg, _ci_rg + 1, _n_ch_rg, _RG_MIN_BATCHES)
+                    _cursor_rg += _n_ch_rg   # still advance cursor
+                    continue
+                _lo_rg = _cursor_rg
+                _hi_rg = min(_cursor_rg + _n_ch_rg, _total_bk_rg)
+                if _lo_rg >= _total_bk_rg:
+                    break   # past end of CLS tensor
+                _rgg.append((_bk_rg, _ci_rg + 1, _lo_rg, _hi_rg))
+                _cursor_rg += _n_ch_rg
+
+        _RG_N_SEG = len(_rgg)
+        logger.info("RUN G: %d chapter segments (skipped %d short chapters, min=%d batches)",
+                    _RG_N_SEG, len(_rg_skipped), _RG_MIN_BATCHES)
+        if _rg_skipped:
+            for _bk_sk, _ci_sk, _nb_sk in _rg_skipped:
+                logger.info("  Skipped: %s ch%d (%d batches)", _bk_sk, _ci_sk, _nb_sk)
+
+        # ── RG4: Torah N_SEG × 45 feature matrix (pure numpy) ───────────────
+        _rg_torah_45d = np.zeros((_RG_N_SEG, _RG_N_PAIRS), dtype=np.float32)
+        for _qi_abs_rg, (_bk_rg, _cn_rg, _lo_rg, _hi_rg) in enumerate(_rgg):
+            for _pi_rg, (_na_rg, _nb_rg) in enumerate(pair_list):
+                _dA = _jsd_lut_g[_bk_rg][_na_rg][_lo_rg:_hi_rg]
+                _dB = _jsd_lut_g[_bk_rg][_nb_rg][_lo_rg:_hi_rg]
+                _rg_torah_45d[_qi_abs_rg, _pi_rg] = float((_dA >= _dB).mean())
+            if (_qi_abs_rg + 1) % 20 == 0 or _qi_abs_rg == _RG_N_SEG - 1:
+                logger.info("  Torah chapter %d/%d (%s ch%s, %d batches) done",
+                            _qi_abs_rg + 1, _RG_N_SEG, _bk_rg, _cn_rg, _hi_rg - _lo_rg)
+
+        # ── RG5: Impostor 45D feature matrix (pure numpy) ───────────────────
+        _rg_imp_45d = np.zeros((_RG_N_IMP, _RG_N_PAIRS), dtype=np.float32)
+        logger.info("RUN G: Computing impostor 45D vectors...")
+        for _ii_rg, _nm_rg in enumerate(profile_names):
+            for _pi_rg, (_na_rg, _nb_rg) in enumerate(pair_list):
+                _dA = _jsd_lut_g[_nm_rg][_na_rg]
+                _dB = _jsd_lut_g[_nm_rg][_nb_rg]
+                _rg_imp_45d[_ii_rg, _pi_rg] = float((_dA >= _dB).mean())
+            logger.info("  Impostor %-12s done", _nm_rg)
+
+        # ── RG6: DTW distance matrices ───────────────────────────────────────
+        def _rg_dtw(vec_a: np.ndarray, vec_b: np.ndarray) -> float:
+            try:
+                _, _dist = align_with_dtw(vec_a, vec_b, window_size=DTW_WINDOW)
+                return float(_dist)
+            except Exception:
+                try:
+                    _, _dist = align_with_dtw(vec_a, vec_b, window_size=None)
+                    return float(_dist)
+                except Exception:
+                    return float(np.abs(vec_a - vec_b).mean())
+
+        logger.info("RUN G: Computing DTW distance matrices (%d × %d + %d × %d)...",
+                    _RG_N_SEG, _RG_N_IMP, _RG_N_IMP, _RG_N_IMP)
+        _rg_torah_dtw = np.zeros((_RG_N_SEG, _RG_N_IMP), dtype=np.float64)
+        for _qi_abs_rg in range(_RG_N_SEG):
+            for _ii_rg in range(_RG_N_IMP):
+                _rg_torah_dtw[_qi_abs_rg, _ii_rg] = _rg_dtw(
+                    _rg_torah_45d[_qi_abs_rg], _rg_imp_45d[_ii_rg]
+                )
+
+        _rg_imp_dtw = np.zeros((_RG_N_IMP, _RG_N_IMP), dtype=np.float64)
+        for _ia_rg in range(_RG_N_IMP):
+            for _ib_rg in range(_RG_N_IMP):
+                _rg_imp_dtw[_ia_rg, _ib_rg] = _rg_dtw(
+                    _rg_imp_45d[_ia_rg], _rg_imp_45d[_ib_rg]
+                )
+
+        # ── RG7: Isolation Forest ────────────────────────────────────────────
+        logger.info("RUN G: Fitting Isolation Forest on %d×%d impostor DTW matrix",
+                    _RG_N_IMP, _RG_N_IMP)
+        _rg_iso    = _IFG(n_estimators=200, contamination=0.1, random_state=42)
+        _rg_iso.fit(_rg_imp_dtw)
+        _rg_scores = _rg_iso.score_samples(_rg_torah_dtw)
+        _rg_labels = _rg_iso.predict(_rg_torah_dtw)
+
+        _seg_labels_rg = [f"{bk[:3].title()} Ch{cn}" for bk, cn, lo, hi in _rgg]
+        _cmap_rg       = plt.cm.tab10(np.linspace(0, 1, _RG_N_IMP))
+        _imp_col_rg    = {n: _cmap_rg[i] for i, n in enumerate(profile_names)}
+
+        # ── RG8: Plot A — 45D binary-signal heatmap ─────────────────────────
+        _fig_45g, _ax_45g = plt.subplots(figsize=(18, max(10, _RG_N_SEG * 0.18)))
+        _im_45g = _ax_45g.imshow(
+            _rg_torah_45d, aspect="auto", cmap="RdBu_r",
+            vmin=0.0, vmax=1.0, interpolation="nearest",
+        )
+        plt.colorbar(_im_45g, ax=_ax_45g, label="Avg binary signal (0=A wins, 1=B wins)")
+        _ax_45g.set_xticks(range(_RG_N_PAIRS))
+        _pair_labels_rg = [f"{a[:3]}-{b[:3]}" for a, b in pair_list]
+        _ax_45g.set_xticklabels(_pair_labels_rg, rotation=90, fontsize=5)
+        _ax_45g.set_yticks(range(_RG_N_SEG))
+        _ax_45g.set_yticklabels(_seg_labels_rg, fontsize=5)
+        # Book separator lines on y-axis
+        _rg_bk_prev = None
+        for _ri_rg, (_bk_rg, _, _, _) in enumerate(_rgg):
+            if _rg_bk_prev is not None and _bk_rg != _rg_bk_prev:
+                _ax_45g.axhline(_ri_rg - 0.5, color="white", linewidth=2)
+            _rg_bk_prev = _bk_rg
+        for _r in range(_RG_N_SEG):
+            if _rg_labels[_r] == -1:
+                _ax_45g.add_patch(plt.Rectangle(
+                    (-0.5, _r - 0.5), _RG_N_PAIRS, 1,
+                    fill=False, edgecolor="red", linewidth=1.5,
+                ))
+        _ax_45g.set_title(
+            "Run G — Torah Chapter × Pair Binary Signal Matrix\n"
+            "Each cell: avg(0/1 closer-to-A/B signal) for all batches in that chapter\n"
+            "Red border = IF anomalous chapter  |  White line = book boundary",
+            fontsize=10,
+        )
+        _fig_45g.tight_layout()
+        _fig_45g.savefig(_rung_dir / "rung_binary_heatmap.png", dpi=150)
+        plt.close(_fig_45g)
+        logger.info("Saved rung_binary_heatmap.png")
+
+        # ── RG9: Plot B — IF anomaly scores (chapter-resolution) ────────────
+        _colors_rg = ["#d73027" if lbl == -1 else "#4575b4" for lbl in _rg_labels]
+        _fig_ifg, (_ax_scg, _ax_clg) = plt.subplots(
+            2, 1, figsize=(max(18, _RG_N_SEG * 0.18), 9),
+            gridspec_kw={"height_ratios": [3, 1]}
+        )
+        _ax_scg.bar(range(_RG_N_SEG), _rg_scores, color=_colors_rg,
+                    edgecolor="k", linewidth=0.3, width=0.8)
+        _ax_scg.axhline(0, color="black", linewidth=1.2, linestyle="--")
+        _ax_scg.set_xticks(range(_RG_N_SEG))
+        _ax_scg.set_xticklabels(_seg_labels_rg, rotation=90, ha="right", fontsize=6)
+        # book separator verticals
+        _rg_bk_prev = None
+        for _ri_rg, (_bk_rg, _, _, _) in enumerate(_rgg):
+            if _rg_bk_prev is not None and _bk_rg != _rg_bk_prev:
+                _ax_scg.axvline(_ri_rg - 0.5, color="grey", linewidth=1, linestyle=":")
+                _ax_clg.axvline(_ri_rg - 0.5, color="grey", linewidth=1, linestyle=":")
+            _rg_bk_prev = _bk_rg
+        _ax_scg.set_ylabel("IF Score  (lower = more anomalous)", fontsize=10)
+        _n_anom_rg = int((_rg_labels == -1).sum())
+        _ax_scg.set_title(
+            "Run G — Isolation Forest Anomaly Score per Torah Chapter\n"
+            "IF trained on 10×10 impostor DTW-distance matrix\n"
+            f"Red = anomalous  |  {_n_anom_rg}/{_RG_N_SEG} chapters flagged",
+            fontsize=10,
+        )
+        _ax_scg.legend(handles=[
+            _PatchG(color="#d73027", label=f"Anomalous (IF=−1): {_n_anom_rg}/{_RG_N_SEG}"),
+            _PatchG(color="#4575b4", label=f"In-distribution (IF=+1): {_RG_N_SEG - _n_anom_rg}/{_RG_N_SEG}"),
+        ], fontsize=9)
+        # Bottom: closest impostor
+        _dtw_closest_rg = [profile_names[int(np.argmin(_rg_torah_dtw[r]))] for r in range(_RG_N_SEG)]
+        _ax_clg.bar(range(_RG_N_SEG), [1] * _RG_N_SEG,
+                    color=[_imp_col_rg[c] for c in _dtw_closest_rg],
+                    edgecolor="none", linewidth=0, width=0.9)
+        _ax_clg.set_yticks([])
+        _ax_clg.set_xticks(range(_RG_N_SEG))
+        _ax_clg.set_xticklabels(
+            [c[:3] for c in _dtw_closest_rg], rotation=90, ha="right", fontsize=5
+        )
+        _ax_clg.set_title("Closest impostor by DTW distance per chapter", fontsize=9)
+        _ax_clg.legend(
+            handles=[_PatchG(color=_imp_col_rg[n], label=n) for n in profile_names],
+            fontsize=6, ncol=5, loc="upper right",
+        )
+        _fig_ifg.tight_layout()
+        _fig_ifg.savefig(_rung_dir / "rung_if_scores.png", dpi=150)
+        plt.close(_fig_ifg)
+        logger.info("Saved rung_if_scores.png")
+
+        # ── RG10: Plot C — per-book IF trend ─────────────────────────────────
+        _fig_bkg, _axes_bkg = plt.subplots(1, len(book_names),
+                                           figsize=(20, 6), sharey=True)
+        for _bi, _bk in enumerate(book_names):
+            _ax_bk_rg = _axes_bkg[_bi]
+            _rows_bk_rg = [(i, cn, hi - lo) for i, (b, cn, lo, hi) in enumerate(_rgg) if b == _bk]
+            _ax_bk_rg.bar(
+                range(len(_rows_bk_rg)),
+                [_rg_scores[r] for r, _, _ in _rows_bk_rg],
+                color=[_colors_rg[r] for r, _, _ in _rows_bk_rg],
+                edgecolor="k", linewidth=0.3,
+            )
+            _ax_bk_rg.axhline(0, color="black", linestyle="--", linewidth=1)
+            _ax_bk_rg.set_title(_bk.capitalize(), fontsize=10)
+            _ax_bk_rg.set_xlabel("Chapter", fontsize=8)
+            _ax_bk_rg.set_xticks(range(len(_rows_bk_rg)))
+            _ax_bk_rg.set_xticklabels(
+                [str(cn) for _, cn, _ in _rows_bk_rg],
+                rotation=90, fontsize=5,
+            )
+            if _bi == 0:
+                _ax_bk_rg.set_ylabel("IF Score", fontsize=9)
+        _fig_bkg.suptitle(
+            "Run G — IF Anomaly Score per Chapter per Torah Book\n"
+            "(red = anomalous; negative = more anomalous)",
+            fontsize=11,
+        )
+        _fig_bkg.tight_layout()
+        _fig_bkg.savefig(_rung_dir / "rung_per_book_trend.png", dpi=150)
+        plt.close(_fig_bkg)
+        logger.info("Saved rung_per_book_trend.png")
+
+        # ── RG11: Save JSON ──────────────────────────────────────────────────
+        _rg_json = {
+            "method": (
+                "Binary-signal chapter attribution: per-pair chunk signals "
+                "→ avg per chapter → 45D vector → DTW vs 10 impostors "
+                "→ 10D → Isolation Forest"
+            ),
+            "n_chapters": _RG_N_SEG,
+            "n_chapters_skipped": len(_rg_skipped),
+            "min_batches_threshold": _RG_MIN_BATCHES,
+            "n_impostors": _RG_N_IMP,
+            "n_pairs": _RG_N_PAIRS,
+            "profile_names": profile_names,
+            "book_names": book_names,
+            "skipped_chapters": [
+                {"book": bk, "chapter": ci, "n_batches": nb}
+                for bk, ci, nb in _rg_skipped
+            ],
+            "impostor_dtw_matrix": {
+                profile_names[_ia]: {
+                    profile_names[_ib]: round(float(_rg_imp_dtw[_ia, _ib]), 6)
+                    for _ib in range(_RG_N_IMP)
+                }
+                for _ia in range(_RG_N_IMP)
+            },
+            "chapters": [
+                {
+                    "label": f"{_bk_rg}_Ch{_cn_rg}",
+                    "book": _bk_rg,
+                    "chapter": _cn_rg,
+                    "n_batches": int(_hi_rg - _lo_rg),
+                    "avg_binary_signal": {
+                        f"{pair_list[_pi_rg][0]}_vs_{pair_list[_pi_rg][1]}":
+                            round(float(_rg_torah_45d[_qi_abs_rg, _pi_rg]), 4)
+                        for _pi_rg in range(_RG_N_PAIRS)
+                    },
+                    "dtw_to_impostors": {
+                        profile_names[_ii_rg]: round(float(_rg_torah_dtw[_qi_abs_rg, _ii_rg]), 6)
+                        for _ii_rg in range(_RG_N_IMP)
+                    },
+                    "closest_impostor": profile_names[int(np.argmin(_rg_torah_dtw[_qi_abs_rg]))],
+                    "if_score": round(float(_rg_scores[_qi_abs_rg]), 6),
+                    "if_label": int(_rg_labels[_qi_abs_rg]),
+                    "anomalous": bool(_rg_labels[_qi_abs_rg] == -1),
+                }
+                for _qi_abs_rg, (_bk_rg, _cn_rg, _lo_rg, _hi_rg) in enumerate(_rgg)
+            ],
+        }
+        (_rung_dir / "rung_results.json").write_text(
+            _jg.dumps(_rg_json, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        logger.info("Run G COMPLETE — results in %s", _rung_dir)
+        logger.info("  %d anomalous chapters detected (IF = -1)", _n_anom_rg)
         logger.info("=" * 68)
 
     # ---- Summary
