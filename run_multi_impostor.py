@@ -6621,14 +6621,15 @@ def main():
                         _cls_rf_list.append(_out_rf[:, 0, :].cpu())
                     torah_cls_by_book[_bk_rf] = torch.cat(_cls_rf_list)
 
-        # ── RF1: Project all CLS vectors through all heads (CPU tensors) ────
-        # _rf_tmu[book][head] → (N_b, H) tensor    (Torah)
-        # _rf_imu[imp][head]  → (N_i, H) tensor    (Impostors)
-        logger.info("RUN F: Projecting CLS vectors through all %d heads...", _RF_N_IMP)
-        _rf_tmu:  Dict[str, Dict[str, torch.Tensor]] = {b: {} for b in book_names}
-        _rf_tvar: Dict[str, Dict[str, torch.Tensor]] = {b: {} for b in book_names}
-        _rf_imu:  Dict[str, Dict[str, torch.Tensor]] = {n: {} for n in profile_names}
-        _rf_ivar: Dict[str, Dict[str, torch.Tensor]] = {n: {} for n in profile_names}
+        # ── RF1: Project all CLS vectors through all heads — keep ON GPU ────
+        # _rf_tmu_gpu[book][head] → (N_b, H) GPU tensor    (Torah)
+        # _rf_imu_gpu[imp][head]  → (N_i, H) GPU tensor    (Impostors)
+        # Kept on GPU so the JSD table (RF2) never moves data back and forth.
+        logger.info("RUN F: Projecting CLS vectors through all %d heads (GPU)...", _RF_N_IMP)
+        _rf_tmu_gpu:  Dict[str, Dict[str, torch.Tensor]] = {b: {} for b in book_names}
+        _rf_tvar_gpu: Dict[str, Dict[str, torch.Tensor]] = {b: {} for b in book_names}
+        _rf_imu_gpu:  Dict[str, Dict[str, torch.Tensor]] = {n: {} for n in profile_names}
+        _rf_ivar_gpu: Dict[str, Dict[str, torch.Tensor]] = {n: {} for n in profile_names}
 
         encoder.eval()
         head_bank.eval()
@@ -6637,43 +6638,100 @@ def main():
                 _cls_rf = torah_cls_by_book[_bk_rf].to(device)
                 for _h_rf in profile_names:
                     _m_rf, _v_rf = head_bank(_cls_rf, _h_rf)
-                    _rf_tmu[_bk_rf][_h_rf]  = _m_rf.cpu()
-                    _rf_tvar[_bk_rf][_h_rf] = _v_rf.cpu()
+                    _rf_tmu_gpu[_bk_rf][_h_rf]  = _m_rf   # stays on GPU
+                    _rf_tvar_gpu[_bk_rf][_h_rf] = _v_rf
             for _imp_rf in profile_names:
                 _cls_rf = impostor_cls_train[_imp_rf].to(device)
                 for _h_rf in profile_names:
                     _m_rf, _v_rf = head_bank(_cls_rf, _h_rf)
-                    _rf_imu[_imp_rf][_h_rf]  = _m_rf.cpu()
-                    _rf_ivar[_imp_rf][_h_rf] = _v_rf.cpu()
-        logger.info("RUN F: Head projections complete (all books + impostors × all heads)")
+                    _rf_imu_gpu[_imp_rf][_h_rf]  = _m_rf
+                    _rf_ivar_gpu[_imp_rf][_h_rf] = _v_rf
+        logger.info("RUN F: Head projections complete — all tensors on GPU")
 
-        # ── RF2: Helper — per-query mean JSD against reference pool ─────────
-        def _rf_pq_jsd(
-            mu_q:   torch.Tensor,   # (N_q, H) query embeddings
-            var_q:  torch.Tensor,
-            mu_ref: torch.Tensor,   # (N_r, H) reference pool
+        # ── RF2: Pre-compute mean-JSD lookup table (A100-optimised) ─────────
+        # Key insight: d_A(batch c via head H vs impostor H's own pool) depends
+        # ONLY on (text, head H) — NOT on which pair we're in.
+        # So instead of 1350 separate JSD calls in RF4+RF5, we compute 150
+        # full-matrix GPU shots here and store (N_text,) numpy arrays.
+        #
+        # jsd_lut[text_key][head_name] → (N_text,) numpy float32
+        #   = mean JSD of every batch in text_key (projected through head_name)
+        #     against every batch of impostor head_name (projected through
+        #     its own head).
+        #
+        # Total: (5 Torah + 10 impostors) × 10 heads = 150 GPU calls.
+        # RF4 + RF5 then become pure numpy index lookups (no JSD at all).
+
+        logger.info("RUN F: Building mean-JSD lookup table (150 GPU matrix shots)...")
+
+        def _rf_gpu_mean_jsd_vec(
+            mu_q:    torch.Tensor,   # (N_q, H) — already on GPU
+            var_q:   torch.Tensor,
+            mu_ref:  torch.Tensor,   # (N_r, H) — already on GPU
             var_ref: torch.Tensor,
-            bs: int = 512,
-        ) -> np.ndarray:             # (N_q,) mean JSD per query
-            """For each query batch, compute mean JSD over all reference batches."""
-            N_q = mu_q.shape[0]
-            N_r = mu_ref.shape[0]
+        ) -> np.ndarray:             # (N_q,) CPU numpy float32
+            """Full N_q×N_r JSD matrix on A100; mini-batch fallback on OOM."""
+            N_q, N_r = mu_q.shape[0], mu_ref.shape[0]
             if N_q == 0 or N_r == 0:
                 return np.full(max(N_q, 1), 0.5, dtype=np.float32)
-            _acc = torch.zeros(N_q)
-            for _s in range(0, N_r, bs):
-                _e  = min(_s + bs, N_r)
-                _B  = _e - _s
-                _mq = mu_q.unsqueeze(1).expand(N_q, _B, -1)
-                _vq = var_q.unsqueeze(1).expand(N_q, _B, -1)
-                _mr = mu_ref[_s:_e].unsqueeze(0).expand(N_q, _B, -1)
-                _vr = var_ref[_s:_e].unsqueeze(0).expand(N_q, _B, -1)
+            try:
+                # Single-shot full matrix — no Python loop
+                _mq = mu_q.unsqueeze(1).expand(N_q, N_r, -1)
+                _vq = var_q.unsqueeze(1).expand(N_q, N_r, -1)
+                _mr = mu_ref.unsqueeze(0).expand(N_q, N_r, -1)
+                _vr = var_ref.unsqueeze(0).expand(N_q, N_r, -1)
                 _d  = jsd_gaussian(
-                    _mq.reshape(N_q * _B, -1), _vq.reshape(N_q * _B, -1),
-                    _mr.reshape(N_q * _B, -1), _vr.reshape(N_q * _B, -1),
-                ).reshape(N_q, _B)
-                _acc += _d.sum(dim=1)
-            return (_acc / N_r).numpy()
+                    _mq.reshape(N_q * N_r, -1), _vq.reshape(N_q * N_r, -1),
+                    _mr.reshape(N_q * N_r, -1), _vr.reshape(N_q * N_r, -1),
+                ).reshape(N_q, N_r)
+                return (_d.mean(dim=1)).cpu().numpy().astype(np.float32)
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                # Mini-batch over N_r (bs=512 fits comfortably on T4/A100)
+                _acc = torch.zeros(N_q, device=device)
+                _bs  = 512
+                for _s in range(0, N_r, _bs):
+                    _e  = min(_s + _bs, N_r)
+                    _B  = _e - _s
+                    _mq2 = mu_q.unsqueeze(1).expand(N_q, _B, -1)
+                    _vq2 = var_q.unsqueeze(1).expand(N_q, _B, -1)
+                    _mr2 = mu_ref[_s:_e].unsqueeze(0).expand(N_q, _B, -1)
+                    _vr2 = var_ref[_s:_e].unsqueeze(0).expand(N_q, _B, -1)
+                    _d2  = jsd_gaussian(
+                        _mq2.reshape(N_q * _B, -1), _vq2.reshape(N_q * _B, -1),
+                        _mr2.reshape(N_q * _B, -1), _vr2.reshape(N_q * _B, -1),
+                    ).reshape(N_q, _B)
+                    _acc += _d2.sum(dim=1)
+                return (_acc / N_r).cpu().numpy().astype(np.float32)
+
+        # Build the lookup table
+        _jsd_lut: Dict[str, Dict[str, np.ndarray]] = {}
+        with torch.no_grad():
+            # Torah books
+            for _bk_rf in book_names:
+                _jsd_lut[_bk_rf] = {}
+                for _h_rf in profile_names:
+                    _jsd_lut[_bk_rf][_h_rf] = _rf_gpu_mean_jsd_vec(
+                        _rf_tmu_gpu[_bk_rf][_h_rf],
+                        _rf_tvar_gpu[_bk_rf][_h_rf],
+                        _rf_imu_gpu[_h_rf][_h_rf],    # impostor H's own-head pool
+                        _rf_ivar_gpu[_h_rf][_h_rf],
+                    )
+            # Impostors
+            for _imp_rf in profile_names:
+                _jsd_lut[_imp_rf] = {}
+                for _h_rf in profile_names:
+                    _jsd_lut[_imp_rf][_h_rf] = _rf_gpu_mean_jsd_vec(
+                        _rf_imu_gpu[_imp_rf][_h_rf],
+                        _rf_ivar_gpu[_imp_rf][_h_rf],
+                        _rf_imu_gpu[_h_rf][_h_rf],
+                        _rf_ivar_gpu[_h_rf][_h_rf],
+                    )
+        # GPU tensors no longer needed — free VRAM
+        del _rf_tmu_gpu, _rf_tvar_gpu, _rf_imu_gpu, _rf_ivar_gpu
+        torch.cuda.empty_cache()
+        logger.info("RUN F: JSD lookup table built (%d entries). GPU tensors freed.",
+                    (len(book_names) + _RF_N_IMP) * _RF_N_IMP)
 
         # ── RF3: Quarter boundaries ──────────────────────────────────────────
         _rfq = []   # [(book, q_idx, lo, hi), ...]
@@ -6684,61 +6742,35 @@ def main():
             for _qi_rf in range(_RF_N_Q):
                 _rfq.append((_bk_rf, _qi_rf + 1, _bds_rf[_qi_rf], _bds_rf[_qi_rf + 1]))
 
-        logger.info("RUN F: %d quarters, %d pairs → %d binary-signal computations",
-                    _RF_N_QT, _RF_N_PAIRS, _RF_N_QT * _RF_N_PAIRS)
+        logger.info("RUN F: %d quarters × %d pairs — pure-numpy binary signals "
+                    "(no JSD calls needed)", _RF_N_QT, _RF_N_PAIRS)
 
-        # ── RF4: Torah 45D feature matrix ───────────────────────────────────
-        # For each pair (A,B) and each Torah quarter q:
-        #   • Each batch c in q is projected through head A → compared to impostor A (own head)
-        #   •   and projected through head B → compared to impostor B (own head)
-        #   • binary(c) = 0 if mean_JSD_A < mean_JSD_B else 1
-        #   • avg_signal = mean(binary) ∈ [0,1]
-        # Result: _rf_torah_45d[q_abs, pair_idx] ∈ [0,1]
+        # ── RF4: Torah 45D feature matrix — pure numpy (lookup only) ────────
+        # For each pair (A,B) and Torah quarter q:
+        #   d_A[lo:hi] = jsd_lut[book][A][lo:hi]   ← O(1) slice, no JSD
+        #   d_B[lo:hi] = jsd_lut[book][B][lo:hi]
+        #   binary     = (d_A >= d_B).float()
+        #   avg_signal = binary.mean()
         _rf_torah_45d = np.zeros((_RF_N_QT, _RF_N_PAIRS), dtype=np.float32)
 
         for _qi_abs, (_bk_rf, _qn_rf, _lo_rf, _hi_rf) in enumerate(_rfq):
             for _pi_rf, (_na_rf, _nb_rf) in enumerate(pair_list):
-                # Torah quarter slices projected through each head
-                _mu_qA  = _rf_tmu[_bk_rf][_na_rf][_lo_rf:_hi_rf]
-                _var_qA = _rf_tvar[_bk_rf][_na_rf][_lo_rf:_hi_rf]
-                _mu_qB  = _rf_tmu[_bk_rf][_nb_rf][_lo_rf:_hi_rf]
-                _var_qB = _rf_tvar[_bk_rf][_nb_rf][_lo_rf:_hi_rf]
-                # Impostor reference pools (own-head projections)
-                _mu_refA  = _rf_imu[_na_rf][_na_rf]
-                _var_refA = _rf_ivar[_na_rf][_na_rf]
-                _mu_refB  = _rf_imu[_nb_rf][_nb_rf]
-                _var_refB = _rf_ivar[_nb_rf][_nb_rf]
-                # Per-batch mean JSD
-                _dA = _rf_pq_jsd(_mu_qA, _var_qA, _mu_refA, _var_refA)  # (N_q,)
-                _dB = _rf_pq_jsd(_mu_qB, _var_qB, _mu_refB, _var_refB)  # (N_q,)
-                # Binary: 0 = closer to A, 1 = closer to B
-                _bin_rf = (_dA >= _dB).astype(np.float32)
-                _rf_torah_45d[_qi_abs, _pi_rf] = float(_bin_rf.mean())
-            logger.info("  Torah Q%02d (%s Q%d, %d batches) 45D vector done",
+                _dA = _jsd_lut[_bk_rf][_na_rf][_lo_rf:_hi_rf]
+                _dB = _jsd_lut[_bk_rf][_nb_rf][_lo_rf:_hi_rf]
+                _rf_torah_45d[_qi_abs, _pi_rf] = float((_dA >= _dB).mean())
+            logger.info("  Torah Q%02d (%s Q%d, %d batches) done",
                         _qi_abs + 1, _bk_rf, _qn_rf, _hi_rf - _lo_rf)
 
-        # ── RF5: Impostor 45D feature matrix ────────────────────────────────
-        # Same computation with impostor's own batches as the query text
-        # _rf_imp_45d[imp_idx, pair_idx] ∈ [0,1]
+        # ── RF5: Impostor 45D feature matrix — pure numpy (lookup only) ─────
         _rf_imp_45d = np.zeros((_RF_N_IMP, _RF_N_PAIRS), dtype=np.float32)
 
         logger.info("RUN F: Computing impostor 45D vectors (IF training data)...")
         for _ii_rf, _nm_rf in enumerate(profile_names):
             for _pi_rf, (_na_rf, _nb_rf) in enumerate(pair_list):
-                # Impostor I projected through head A and head B
-                _mu_IA  = _rf_imu[_nm_rf][_na_rf]
-                _var_IA = _rf_ivar[_nm_rf][_na_rf]
-                _mu_IB  = _rf_imu[_nm_rf][_nb_rf]
-                _var_IB = _rf_ivar[_nm_rf][_nb_rf]
-                _mu_refA  = _rf_imu[_na_rf][_na_rf]
-                _var_refA = _rf_ivar[_na_rf][_na_rf]
-                _mu_refB  = _rf_imu[_nb_rf][_nb_rf]
-                _var_refB = _rf_ivar[_nb_rf][_nb_rf]
-                _dA = _rf_pq_jsd(_mu_IA, _var_IA, _mu_refA, _var_refA)
-                _dB = _rf_pq_jsd(_mu_IB, _var_IB, _mu_refB, _var_refB)
-                _bin_rf = (_dA >= _dB).astype(np.float32)
-                _rf_imp_45d[_ii_rf, _pi_rf] = float(_bin_rf.mean())
-            logger.info("  Impostor %-12s 45D vector done", _nm_rf)
+                _dA = _jsd_lut[_nm_rf][_na_rf]
+                _dB = _jsd_lut[_nm_rf][_nb_rf]
+                _rf_imp_45d[_ii_rf, _pi_rf] = float((_dA >= _dB).mean())
+            logger.info("  Impostor %-12s done", _nm_rf)
 
         # ── RF6: DTW — compare 45D vectors as 1D sequences ──────────────────
         # Torah quarter (45D) vs each impostor (45D) → 10 DTW distances → 10D
