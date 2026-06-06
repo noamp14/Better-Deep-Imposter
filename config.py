@@ -130,6 +130,34 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
                role="impostor", era="~180 BCE", genre="wisdom",
                notes="Cairo Genizah Hebrew fragments; ~51 chapters with gaps; "
                      "transitional BH→MH register; bridges biblical and rabbinic"),
+
+    # --- Five Megillot + additional Biblical Hebrew registers (v3 expansion) ---
+    CorpusSpec("ruth",             ["Ruth"],
+               role="impostor", era="10th–6th c. BCE", genre="short narrative",
+               notes="4 chapters; elegant classical Hebrew prose; "
+                     "often attributed to same circle as Samuel; "
+                     "adds short-narrative register to impostor set"),
+    CorpusSpec("esther",           ["Esther"],
+               role="impostor", era="4th–3rd c. BCE", genre="short narrative",
+               notes="10 chapters; late Biblical Hebrew prose; "
+                     "Persian court setting; distinct administrative vocabulary"),
+    CorpusSpec("lamentations",     ["Lamentations"],
+               role="impostor", era="6th c. BCE", genre="poetry/lament",
+               notes="5 chapters; acrostic dirge poems; attributed to Jeremiah circle; "
+                     "dense poetic grief register; distinct from narrative prose"),
+    CorpusSpec("song_of_songs",    ["Song of Songs"],
+               role="impostor", era="uncertain (10th–3rd c. BCE)", genre="poetry/lyric",
+               notes="8 chapters; erotic lyric poetry; unique vocabulary; "
+                     "most distinctive register in the Hebrew Bible"),
+    CorpusSpec("ecclesiastes",     ["Ecclesiastes"],
+               role="impostor", era="3rd c. BCE", genre="wisdom/philosophical",
+               notes="12 chapters; late Biblical Hebrew; philosophical prose; "
+                     "Persian/Hellenistic loanwords; pessimistic wisdom register"),
+    CorpusSpec("ezra_nehemiah",    ["Ezra", "Nehemiah"],
+               role="impostor", era="5th–4th c. BCE", genre="historical/memoir",
+               notes="Ezra (10 ch) + Nehemiah (13 ch) = 23 chapters concatenated; "
+                     "late Biblical Hebrew; mixed prose memoir + administrative lists; "
+                     "sefaria_refs lists both books — fetcher concatenates them"),
 ]
 
 

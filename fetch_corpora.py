@@ -49,9 +49,10 @@ _CHAPTER_COUNTS: dict[str, int] = {
 # Book refs that should always be concatenated rather than tried as fallbacks.
 # Key = spec.filename, value = ordered list of Sefaria refs to concatenate.
 _CONCAT_SPECS: dict[str, list[str]] = {
-    "samuel":     ["I Samuel",     "II Samuel"],
-    "kings":      ["I Kings",      "II Kings"],
-    "chronicles": ["I Chronicles", "II Chronicles"],
+    "samuel":       ["I Samuel",     "II Samuel"],
+    "kings":        ["I Kings",      "II Kings"],
+    "chronicles":   ["I Chronicles", "II Chronicles"],
+    "ezra_nehemiah": ["Ezra",        "Nehemiah"],
 }
 
 
