@@ -198,7 +198,7 @@ def plot_multi_pca(profiles: List[AuthorProfile], pca: PCA, out_path):
     V = pca.components_   # (2, hidden)
 
     fig, ax = plt.subplots(figsize=(12, 8))
-    colors = plt.cm.tab10(np.linspace(0, 1, len(profiles)))
+    colors = plt.cm.tab20(np.linspace(0, 1, len(profiles)))
 
     # Pre-compute everything and collect chunk positions for axis clamping
     all_chunks_2d = []
@@ -1002,7 +1002,7 @@ def run_pair_tournament(
     logger.info("Saved %s", path)
 
     # Plot 2: stacked bar per Torah book
-    colors = plt.cm.tab10(np.linspace(0, 1, n_impostors))
+    colors = plt.cm.tab20(np.linspace(0, 1, n_impostors))
     for bi, bname in enumerate(book_names):
         lo_c, hi_c = chunk_bounds[bi], min(chunk_bounds[bi + 1], n_total_chunks)
         if hi_c <= lo_c:
@@ -1094,7 +1094,7 @@ def plot_torah_jsd_traces(
     """
     n_p = len(profile_names)
     fig, axes = plt.subplots(n_p, 1, figsize=(13, 1.8 * n_p + 1), sharex=True)
-    colors = plt.cm.tab10(np.linspace(0, 1, n_p))
+    colors = plt.cm.tab20(np.linspace(0, 1, n_p))
     n_total = full_jsd.shape[0]
     x = np.arange(n_total)
 
@@ -1176,7 +1176,7 @@ def plot_torah_signal(
     # → book boundaries in window space ≈ original batch boundaries
     x = np.arange(n_windows)
 
-    colors = plt.cm.tab10(np.linspace(0, 1, n_profiles))
+    colors = plt.cm.tab20(np.linspace(0, 1, n_profiles))
     fig, ax = plt.subplots(figsize=(14, 4))
 
     bottom = np.zeros(n_windows)
@@ -2365,7 +2365,7 @@ def main():
             "Divides each Torah book into 4 equal quarters (20 target segments). "
             "For each quarter, computes mean JSD against every individual training "
             "chunk of every impostor, producing a 20×10 attribution matrix. "
-            "Fits Isolation Forest on the 10×10 impostor self-attribution matrix "
+            "Fits Isolation Forest on the N_IMP×N_IMP impostor self-attribution matrix "
             "and scores each Torah quarter — anomalous quarters have unusual "
             "attribution patterns, revealing stylistic discontinuities. "
             "Reuses already-computed embeddings (profiles.chunk_mus, per_book_mus) "
@@ -2838,9 +2838,9 @@ def main():
             _tsne_coords = _tsne.fit_transform(all_mus)
             # Build per-profile colour map (matplotlib ≥3.7 compatible)
             try:
-                _cmap = matplotlib.colormaps.get_cmap("tab10").resampled(len(profiles))
+                _cmap = matplotlib.colormaps.get_cmap("tab20").resampled(len(profiles))
             except AttributeError:
-                _cmap = plt.cm.get_cmap("tab10", len(profiles))
+                _cmap = plt.cm.get_cmap("tab20", len(profiles))
             _fig, _ax = plt.subplots(figsize=(10, 8))
             _offset = 0
             for _pi, _prof in enumerate(profiles):
@@ -3923,7 +3923,7 @@ def main():
         _random_baseline = 1.0 / len(profile_names)
         _x = np.arange(len(book_names))
         _width = 0.06
-        _cmap_imps = plt.cm.tab10(np.linspace(0, 1, len(profile_names)))
+        _cmap_imps = plt.cm.tab20(np.linspace(0, 1, len(profile_names)))
         for _ci, _imp in enumerate(profile_names):
             _shares = [
                 float(book_dtw_votes[b][_ci]) / max(int(book_dtw_votes[b].sum()), 1)
@@ -4205,7 +4205,7 @@ def main():
         # with confidence label and random-baseline marker.
         _n_imp_v  = len(profile_names)
         _baseline = 1.0 / _n_imp_v
-        _cmap_v   = plt.cm.tab10(np.linspace(0, 1, _n_imp_v))
+        _cmap_v   = plt.cm.tab20(np.linspace(0, 1, _n_imp_v))
 
         _fig_v, _ax_v = plt.subplots(figsize=(12, 5))
         _y_pos = np.arange(len(book_names))
@@ -6793,7 +6793,7 @@ def main():
         # ── RF5: Impostor 45D feature matrix — pure numpy (lookup only) ─────
         _rf_imp_45d = np.zeros((_RF_N_IMP, _RF_N_PAIRS), dtype=np.float32)
 
-        logger.info("RUN F: Computing impostor 45D vectors (IF training data)...")
+        logger.info("RUN F: Computing impostor feature vectors (IF training data)...")
         for _ii_rf, _nm_rf in enumerate(profile_names):
             for _pi_rf, (_na_rf, _nb_rf) in enumerate(pair_list):
                 _dA = _jsd_lut[_nm_rf][_na_rf]
@@ -6844,7 +6844,7 @@ def main():
         _rf_labels = _rf_iso.predict(_rf_torah_dtw)          # +1 / -1
 
         _qlabels_rf = [f"{bk[:3].title()} Q{qn}" for bk, qn, lo, hi in _rfq]
-        _cmap_rf    = plt.cm.tab10(np.linspace(0, 1, _RF_N_IMP))
+        _cmap_rf    = plt.cm.tab20(np.linspace(0, 1, _RF_N_IMP))
         _imp_col_rf = {n: _cmap_rf[i] for i, n in enumerate(profile_names)}
 
         # ── RF8: Plot A — 45D binary-signal heatmap ─────────────────────────
@@ -7196,7 +7196,7 @@ def main():
 
         # ── RG5: Impostor 45D feature matrix (pure numpy) ───────────────────
         _rg_imp_45d = np.zeros((_RG_N_IMP, _RG_N_PAIRS), dtype=np.float32)
-        logger.info("RUN G: Computing impostor 45D vectors...")
+        logger.info("RUN G: Computing impostor feature vectors...")
         for _ii_rg, _nm_rg in enumerate(profile_names):
             for _pi_rg, (_na_rg, _nb_rg) in enumerate(pair_list):
                 _dA = _jsd_lut_g[_nm_rg][_na_rg]
@@ -7241,7 +7241,7 @@ def main():
         _rg_labels = _rg_iso.predict(_rg_torah_dtw)
 
         _seg_labels_rg = [f"{bk[:3].title()} Ch{cn}" for bk, cn, lo, hi in _rgg]
-        _cmap_rg       = plt.cm.tab10(np.linspace(0, 1, _RG_N_IMP))
+        _cmap_rg       = plt.cm.tab20(np.linspace(0, 1, _RG_N_IMP))
         _imp_col_rg    = {n: _cmap_rg[i] for i, n in enumerate(profile_names)}
 
         # ── RG8: Plot A — 45D binary-signal heatmap ─────────────────────────
@@ -7645,7 +7645,7 @@ def main():
             "genesis": "#2ca02c", "exodus": "#17becf",
             "leviticus": "#9467bd", "numbers": "#ff7f0e", "deuteronomy": "#d62728"
         }
-        _cmap_rh  = plt.cm.tab10(np.linspace(0, 1, _RH_N_IMP))
+        _cmap_rh  = plt.cm.tab20(np.linspace(0, 1, _RH_N_IMP))
         _imp_col_rh = {n: _cmap_rh[i] for i, n in enumerate(profile_names)}
 
         _fig_h, (_ax_h, _ax_cl_h) = plt.subplots(

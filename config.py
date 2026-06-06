@@ -132,11 +132,7 @@ IMPOSTOR_BOOKS: List[CorpusSpec] = [
                      "transitional BH→MH register; bridges biblical and rabbinic"),
 
     # --- Five Megillot + additional Biblical Hebrew registers (v3 expansion) ---
-    CorpusSpec("ruth",             ["Ruth"],
-               role="impostor", era="10th–6th c. BCE", genre="short narrative",
-               notes="4 chapters; elegant classical Hebrew prose; "
-                     "often attributed to same circle as Samuel; "
-                     "adds short-narrative register to impostor set"),
+    # Ruth removed: only 4 chapters (~120 batches) — too short for stable training.
     CorpusSpec("esther",           ["Esther"],
                role="impostor", era="4th–3rd c. BCE", genre="short narrative",
                notes="10 chapters; late Biblical Hebrew prose; "
