@@ -2624,8 +2624,10 @@ def main():
             return
 
         # Restore tokenizer + encoder + head_bank from checkpoint
+        # NOTE: head_bank keys are impostor (profile) names, NOT Torah book_names.
+        # Use profile_names to init BookHeadBank so state_dict keys match.
         tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-        _ckpt_gc_books = _ckpt_gc["book_names"]
+        _ckpt_gc_books = _ckpt_gc["profile_names"]
         encoder   = HebrewBERTEncoder(MODEL_NAME).to(device)
         head_bank = BookHeadBank(_ckpt_gc_books, hidden=encoder.hidden_size).to(device)
         encoder.load_state_dict(_ckpt_gc["encoder_state"])
