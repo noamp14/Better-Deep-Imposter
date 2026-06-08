@@ -12,14 +12,14 @@
       "granularity": "wholebook",
       "n_segments": 1,
       "scores": [
-        0.023
+        0.05827
       ],
       "seg_labels": [
         "Genesis"
       ],
       "n_positive": 1,
       "n_negative": 0,
-      "mean_score": 0.023
+      "mean_score": 0.05827
     },
     "exodus": {
       "label": "Exodus",
@@ -27,14 +27,14 @@
       "granularity": "wholebook",
       "n_segments": 1,
       "scores": [
-        0.01069
+        0.05742
       ],
       "seg_labels": [
         "Exodus"
       ],
       "n_positive": 1,
       "n_negative": 0,
-      "mean_score": 0.01069
+      "mean_score": 0.05742
     },
     "leviticus": {
       "label": "Leviticus",
@@ -42,14 +42,14 @@
       "granularity": "wholebook",
       "n_segments": 1,
       "scores": [
-        0.02627
+        0.05864
       ],
       "seg_labels": [
         "Leviticus"
       ],
       "n_positive": 1,
       "n_negative": 0,
-      "mean_score": 0.02627
+      "mean_score": 0.05864
     },
     "numbers": {
       "label": "Numbers",
@@ -57,14 +57,14 @@
       "granularity": "wholebook",
       "n_segments": 1,
       "scores": [
-        0.02446
+        0.05783
       ],
       "seg_labels": [
         "Numbers"
       ],
       "n_positive": 1,
       "n_negative": 0,
-      "mean_score": 0.02446
+      "mean_score": 0.05783
     },
     "deuteronomy": {
       "label": "Deuteronomy",
@@ -72,14 +72,14 @@
       "granularity": "wholebook",
       "n_segments": 1,
       "scores": [
-        0.02446
+        0.05742
       ],
       "seg_labels": [
         "Deuteronomy"
       ],
       "n_positive": 1,
       "n_negative": 0,
-      "mean_score": 0.02446
+      "mean_score": 0.05742
     },
     "isaiah": {
       "label": "Isaiah",
@@ -87,14 +87,14 @@
       "granularity": "wholebook",
       "n_segments": 1,
       "scores": [
-        0.02446
+        0.05864
       ],
       "seg_labels": [
         "Isaiah"
       ],
       "n_positive": 1,
       "n_negative": 0,
-      "mean_score": 0.02446
+      "mean_score": 0.05864
     }
   }
 }

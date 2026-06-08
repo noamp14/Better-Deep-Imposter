@@ -2,48 +2,48 @@
 DEEP IMPOSTOR — FINAL JUDGMENT REPORT  (Quartile-Level Analysis)
 ========================================================================
 Torah split into 4 consecutive quartiles per book (20 segments total).
-Random MPAR baseline = 0.1000  |  n_impostors = 10
-n_pairs = 45  (C(n,2) round-robin)
+Random MPAR baseline = 0.0667  |  n_impostors = 15
+n_pairs = 105  (C(n,2) round-robin)
 
 ────────────────────────────────────────────────────────────────────────
 BOOK: GENESIS  (523 batches)
 ────────────────────────────────────────────────────────────────────────
-  Genesis Q1:  Dominant Style = kings  (MPAR=0.154, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
-  Genesis Q2:  Dominant Style = kings  (MPAR=0.173, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
-  Genesis Q3:  Dominant Style = kings  (MPAR=0.178, 1.8x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
-  Genesis Q4:  Dominant Style = kings  (MPAR=0.169, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Genesis Q1:  Dominant Style = kings  (MPAR=0.105, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Genesis Q2:  Dominant Style = kings  (MPAR=0.114, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Genesis Q3:  Dominant Style = kings  (MPAR=0.115, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Genesis Q4:  Dominant Style = kings  (MPAR=0.113, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
 
 ────────────────────────────────────────────────────────────────────────
 BOOK: EXODUS  (538 batches)
 ────────────────────────────────────────────────────────────────────────
-  Exodus Q1:  Dominant Style = kings  (MPAR=0.154, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
-  Exodus Q2:  Dominant Style = chronicles  (MPAR=0.162, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: kings -> chronicles]
-  Exodus Q3:  Dominant Style = chronicles  (MPAR=0.152, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
-  Exodus Q4:  Dominant Style = chronicles  (MPAR=0.155, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Exodus Q1:  Dominant Style = kings  (MPAR=0.102, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Exodus Q2:  Dominant Style = chronicles  (MPAR=0.104, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: kings -> chronicles]
+  Exodus Q3:  Dominant Style = chronicles  (MPAR=0.100, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Exodus Q4:  Dominant Style = kings  (MPAR=0.105, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: chronicles -> kings]
 
 ────────────────────────────────────────────────────────────────────────
 BOOK: LEVITICUS  (326 batches)
 ────────────────────────────────────────────────────────────────────────
-  Leviticus Q1:  Dominant Style = kings  (MPAR=0.143, 1.4x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [INCONCLUSIVE].  [STYLE SHIFT: chronicles -> kings]
-  Leviticus Q2:  Dominant Style = kings  (MPAR=0.157, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
-  Leviticus Q3:  Dominant Style = ezekiel  (MPAR=0.153, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: kings -> ezekiel]
-  Leviticus Q4:  Dominant Style = ezekiel  (MPAR=0.145, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [INCONCLUSIVE].
+  Leviticus Q1:  Dominant Style = ezekiel  (MPAR=0.104, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: kings -> ezekiel]
+  Leviticus Q2:  Dominant Style = kings  (MPAR=0.109, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: ezekiel -> kings]
+  Leviticus Q3:  Dominant Style = ezekiel  (MPAR=0.103, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: kings -> ezekiel]
+  Leviticus Q4:  Dominant Style = ezekiel  (MPAR=0.107, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
 
 ────────────────────────────────────────────────────────────────────────
 BOOK: NUMBERS  (464 batches)
 ────────────────────────────────────────────────────────────────────────
-  Numbers Q1:  Dominant Style = chronicles  (MPAR=0.163, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: ezekiel -> chronicles]
-  Numbers Q2:  Dominant Style = samuel  (MPAR=0.155, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: chronicles -> samuel]
-  Numbers Q3:  Dominant Style = kings  (MPAR=0.147, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [INCONCLUSIVE].  [STYLE SHIFT: samuel -> kings]
-  Numbers Q4:  Dominant Style = chronicles  (MPAR=0.152, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: kings -> chronicles]
+  Numbers Q1:  Dominant Style = chronicles  (MPAR=0.111, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: ezekiel -> chronicles]
+  Numbers Q2:  Dominant Style = samuel  (MPAR=0.107, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: chronicles -> samuel]
+  Numbers Q3:  Dominant Style = kings  (MPAR=0.098, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [INCONCLUSIVE].  [STYLE SHIFT: samuel -> kings]
+  Numbers Q4:  Dominant Style = chronicles  (MPAR=0.104, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: kings -> chronicles]
 
 ────────────────────────────────────────────────────────────────────────
 BOOK: DEUTERONOMY  (535 batches)
 ────────────────────────────────────────────────────────────────────────
-  Deuteronomy Q1:  Dominant Style = ezekiel  (MPAR=0.144, 1.4x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [INCONCLUSIVE].  [STYLE SHIFT: chronicles -> ezekiel]
-  Deuteronomy Q2:  Dominant Style = jeremiah  (MPAR=0.146, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [INCONCLUSIVE].  [STYLE SHIFT: ezekiel -> jeremiah]
-  Deuteronomy Q3:  Dominant Style = jeremiah  (MPAR=0.152, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
-  Deuteronomy Q4:  Dominant Style = chronicles  (MPAR=0.167, 1.7x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: jeremiah -> chronicles]
+  Deuteronomy Q1:  Dominant Style = jeremiah  (MPAR=0.101, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: chronicles -> jeremiah]
+  Deuteronomy Q2:  Dominant Style = jeremiah  (MPAR=0.102, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].
+  Deuteronomy Q3:  Dominant Style = jeremiah  (MPAR=0.099, 1.5x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [INCONCLUSIVE].
+  Deuteronomy Q4:  Dominant Style = chronicles  (MPAR=0.104, 1.6x rand).  Volatility Index = 100.0% anomalous chunks.  Verdict: HIGHLY COMPOSITE [MODERATE].  [STYLE SHIFT: jeremiah -> chronicles]
 
 ========================================================================
 LEGEND
