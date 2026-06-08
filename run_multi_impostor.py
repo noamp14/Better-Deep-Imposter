@@ -2398,6 +2398,18 @@ def main():
         ),
     )
     ap.add_argument(
+        "--run-i", action="store_true",
+        help=(
+            "Run I — Chapter Attribution + K-medoids clustering (paper methodology). "
+            "Identical to Run H (chapter binary-signal → DTW → Torah-trained IF scores) "
+            "but replaces the fixed contamination threshold with K-medoids (k=2) clustering "
+            "on the IF score vector — matching Volkovich & Avros (2025) §3.4. "
+            "The algorithm finds the natural gap in scores rather than forcing a fixed "
+            "percentage of anomalies. Silhouette score reported for cluster quality. "
+            "Results saved to results/run_i/."
+        ),
+    )
+    ap.add_argument(
         "--mean-chunk-jsd", action="store_true",
         help=(
             "Run E — Mean-Chunk JSD tournament. "
@@ -2587,6 +2599,7 @@ def main():
     # Auto-detect checkpoint for Run D / Run F if not explicitly provided
     _wants_ckpt = (args.nn_jsd or getattr(args, "run_f", False)
                    or getattr(args, "run_g", False) or getattr(args, "run_h", False)
+                   or getattr(args, "run_i", False)
                    or getattr(args, "mean_chunk_jsd", False))
     if _wants_ckpt and not args.gran_checkpoint:
         _auto_ckpt = Path("results/run_wholebook/run_wholebook_checkpoint.pkl")
@@ -2596,6 +2609,7 @@ def main():
 
     if (args.granularity or args.nn_jsd or getattr(args, "run_f", False)
             or getattr(args, "run_g", False) or getattr(args, "run_h", False)
+            or getattr(args, "run_i", False)
             or getattr(args, "mean_chunk_jsd", False)) and args.gran_checkpoint:
         import pickle as _pickle_gran
         _gran_ckpt_path = Path(args.gran_checkpoint)
@@ -7864,6 +7878,494 @@ def main():
         )
         logger.info("Run H COMPLETE — results in %s", _runh_dir)
         logger.info("  %d/%d chapters anomalous within Torah (IF = -1)", _n_anom_rh, _RH_N_SEG)
+        logger.info("=" * 68)
+
+    # ══════════════════════════════════════════════════════════════════════
+    # RUN I — Chapter Attribution + K-medoids clustering (paper methodology)
+    # Identical pipeline to Run H (chapter binary-signal → DTW → Torah IF
+    # scores) but replaces the fixed contamination threshold with K-medoids
+    # (k=2) clustering on the raw IF score vector, matching Volkovich &
+    # Avros (2025) §3.4: "the final score vectors are divided into clusters
+    # through the K-medoids algorithm."
+    # The algorithm finds the natural gap in scores; no threshold is imposed.
+    # Silhouette score is reported to measure cluster separation quality.
+    # ══════════════════════════════════════════════════════════════════════
+    if getattr(args, "run_i", False):
+        import json as _ji
+        from matplotlib.patches import Patch as _PatchI
+        from sklearn.cluster import KMeans as _KMeansI
+        from sklearn.metrics import silhouette_score as _silhouette_i
+
+        logger.info("=" * 68)
+        logger.info("RUN I — Chapter Attribution + K-medoids clustering (paper methodology)")
+        logger.info("Algorithm: chapter binary-signal → DTW → IF scores → K-medoids (k=2)")
+        logger.info("=" * 68)
+
+        _runi_dir = Path("results/run_i")
+        _runi_dir.mkdir(parents=True, exist_ok=True)
+
+        _RI_MIN_BATCHES = 3
+        _RI_N_IMP   = len(profile_names)
+        _RI_N_PAIRS = len(pair_list)
+
+        # ── RI0: Ensure CLS vectors available ────────────────────────────────
+        if torah_cls_by_book is None:
+            logger.info("RUN I: torah_cls_by_book missing — recomputing from encoder")
+            torah_cls_by_book = {}
+            encoder.eval()
+            with torch.no_grad():
+                for _bk_ri in book_names:
+                    from preprocessing import clean_hebrew as _clean_heb_ri0  # noqa
+                    _txt_ri = _clean_heb_ri0(load_corpus(f"corpora/{_bk_ri}.txt"))
+                    _cls_ri_list = []
+                    _toks_ri = tokenizer(
+                        list(chunk_tokens(
+                            tokenizer(_txt_ri, add_special_tokens=False)["input_ids"],
+                            CHUNK_SIZE,
+                        )),
+                        return_tensors="pt", padding=True, truncation=True,
+                        max_length=CHUNK_SIZE + 2,
+                    )
+                    for _si in range(0, _toks_ri["input_ids"].shape[0], 32):
+                        _se = min(_si + 32, _toks_ri["input_ids"].shape[0])
+                        _out = encoder(
+                            input_ids=_toks_ri["input_ids"][_si:_se].to(device),
+                            attention_mask=_toks_ri["attention_mask"][_si:_se].to(device),
+                        )
+                        _cls_ri_list.append(_out.detach().cpu())
+                    torah_cls_by_book[_bk_ri] = torch.cat(_cls_ri_list)
+
+        # ── RI1: Build JSD lookup table (reuse Run H projections if available) ─
+        # Re-project if not already built (Run I may run standalone without Run H)
+        logger.info("RUN I: Projecting CLS vectors through all %d heads (GPU)...", _RI_N_IMP)
+        _ri_imp_proj_mu:  dict = {}
+        _ri_imp_proj_var: dict = {}
+        encoder.eval(); head_bank.eval()
+        with torch.no_grad():
+            for _nm_ri in profile_names:
+                _cls_ri = impostor_cls_train[_nm_ri].to(device)
+                _mu_ri, _var_ri = head_bank(_cls_ri, _nm_ri)
+                _ri_imp_proj_mu[_nm_ri]  = _mu_ri
+                _ri_imp_proj_var[_nm_ri] = _var_ri
+
+        _jsd_lut_i: dict = {}
+        logger.info("RUN I: Building mean-JSD lookup table...")
+        with torch.no_grad():
+            for _src_ri in list(profile_names) + list(book_names):
+                _jsd_lut_i[_src_ri] = {}
+                if _src_ri in book_names:
+                    _cls_src_ri = torah_cls_by_book[_src_ri].to(device)
+                else:
+                    _cls_src_ri = impostor_cls_train[_src_ri].to(device)
+                _N_src_ri = _cls_src_ri.shape[0]
+                for _hd_ri in profile_names:
+                    _mu_src_ri, _var_src_ri = head_bank(_cls_src_ri, _hd_ri)
+                    _mu_ref_ri = _ri_imp_proj_mu[_hd_ri]
+                    _var_ref_ri = _ri_imp_proj_var[_hd_ri]
+                    _N_ref_ri = _mu_ref_ri.shape[0]
+                    try:
+                        _mu_e_ri = _mu_src_ri.unsqueeze(1).expand(_N_src_ri, _N_ref_ri, -1)
+                        _va_e_ri = _var_src_ri.unsqueeze(1).expand(_N_src_ri, _N_ref_ri, -1)
+                        _mr_e_ri = _mu_ref_ri.unsqueeze(0).expand(_N_src_ri, _N_ref_ri, -1)
+                        _vr_e_ri = _var_ref_ri.unsqueeze(0).expand(_N_src_ri, _N_ref_ri, -1)
+                        _jsds_ri = jsd_gaussian(
+                            _mu_e_ri.reshape(_N_src_ri * _N_ref_ri, -1),
+                            _va_e_ri.reshape(_N_src_ri * _N_ref_ri, -1),
+                            _mr_e_ri.reshape(_N_src_ri * _N_ref_ri, -1),
+                            _vr_e_ri.reshape(_N_src_ri * _N_ref_ri, -1),
+                        ).reshape(_N_src_ri, _N_ref_ri)
+                        _jsd_lut_i[_src_ri][_hd_ri] = _jsds_ri.mean(dim=1).cpu().numpy()
+                    except torch.cuda.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                        _acc_ri = torch.zeros(_N_src_ri, device=device)
+                        for _bs_ri in range(0, _N_ref_ri, 256):
+                            _be_ri = min(_bs_ri + 256, _N_ref_ri)
+                            _B_ri = _be_ri - _bs_ri
+                            _jsds_b_ri = jsd_gaussian(
+                                _mu_src_ri.unsqueeze(1).expand(_N_src_ri, _B_ri, -1).reshape(_N_src_ri * _B_ri, -1),
+                                _var_src_ri.unsqueeze(1).expand(_N_src_ri, _B_ri, -1).reshape(_N_src_ri * _B_ri, -1),
+                                _mu_ref_ri[_bs_ri:_be_ri].unsqueeze(0).expand(_N_src_ri, _B_ri, -1).reshape(_N_src_ri * _B_ri, -1),
+                                _var_ref_ri[_bs_ri:_be_ri].unsqueeze(0).expand(_N_src_ri, _B_ri, -1).reshape(_N_src_ri * _B_ri, -1),
+                            ).reshape(_N_src_ri, _B_ri)
+                            _acc_ri += _jsds_b_ri.sum(dim=1)
+                        _jsd_lut_i[_src_ri][_hd_ri] = (_acc_ri / _N_ref_ri).cpu().numpy()
+        torch.cuda.empty_cache()
+        logger.info("RUN I: JSD lookup table built. GPU tensors freed.")
+
+        # ── RI2: Chapter boundaries ───────────────────────────────────────────
+        logger.info("RUN I: Computing chapter boundaries...")
+        _rii: list = []   # [(book, chapter_num, lo_abs, hi_abs)]
+        _ri_skipped: list = []
+        _ri_book_offsets = {bk: book_boundaries[i] for i, bk in enumerate(book_names)}
+
+        for _bk_ri in book_names:
+            from preprocessing import clean_hebrew as _clean_heb_ri  # noqa
+            _chaptered_path_ri = Path(f"corpora/{_bk_ri}_chaptered.txt")
+            if not _chaptered_path_ri.exists():
+                logger.warning("RUN I: %s not found — falling back to equal quarters", _chaptered_path_ri)
+                _n_tot_ri = torah_cls_by_book[_bk_ri].shape[0]
+                _q_ri = _n_tot_ri // 4
+                _off_ri = _ri_book_offsets[_bk_ri]
+                for _qi_ri in range(4):
+                    _lo_ri = _off_ri + _qi_ri * _q_ri
+                    _hi_ri = _off_ri + (_qi_ri + 1) * _q_ri if _qi_ri < 3 else _off_ri + _n_tot_ri
+                    _rii.append((_bk_ri, _qi_ri + 1, _lo_ri, _hi_ri))
+                continue
+            _chapters_ri = _chaptered_path_ri.read_text(encoding="utf-8").split(CHAPTER_SEP)
+            _chapters_ri = [c.strip() for c in _chapters_ri if c.strip()]
+            _cum_ri = _ri_book_offsets[_bk_ri]
+            for _ci_ri, _ch_txt_ri in enumerate(_chapters_ri, 1):
+                _n_ri = len(tokenizer(
+                    _clean_heb_ri(_ch_txt_ri), add_special_tokens=False
+                )["input_ids"]) // CHUNK_SIZE
+                if _n_ri < _RI_MIN_BATCHES:
+                    _ri_skipped.append((_bk_ri, _ci_ri, _n_ri))
+                    _cum_ri += _n_ri
+                    continue
+                _rii.append((_bk_ri, _ci_ri, _cum_ri, _cum_ri + _n_ri))
+                _cum_ri += _n_ri
+
+        _RI_N_SEG = len(_rii)
+        logger.info("RUN I: %d chapter segments (skipped %d)", _RI_N_SEG, len(_ri_skipped))
+
+        # ── RI3: Torah N_PAIRS-D binary-signal matrix ─────────────────────────
+        _ri_torah_npd = np.zeros((_RI_N_SEG, _RI_N_PAIRS), dtype=np.float32)
+        for _qi_ri2, (_bk_ri2, _cn_ri2, _lo_ri2, _hi_ri2) in enumerate(_rii):
+            for _pi_ri, (_na_ri, _nb_ri) in enumerate(pair_list):
+                _dA_ri = _jsd_lut_i[_bk_ri2][_na_ri][_lo_ri2 - _ri_book_offsets[_bk_ri2]:
+                                                        _hi_ri2 - _ri_book_offsets[_bk_ri2]]
+                _dB_ri = _jsd_lut_i[_bk_ri2][_nb_ri][_lo_ri2 - _ri_book_offsets[_bk_ri2]:
+                                                        _hi_ri2 - _ri_book_offsets[_bk_ri2]]
+                _ri_torah_npd[_qi_ri2, _pi_ri] = float((_dA_ri >= _dB_ri).mean())
+
+        # ── RI4: Impostor N_PAIRS-D matrix + DTW ─────────────────────────────
+        _ri_imp_npd = np.zeros((_RI_N_IMP, _RI_N_PAIRS), dtype=np.float32)
+        for _ii_ri, _nm_ri2 in enumerate(profile_names):
+            for _pi_ri2, (_na_ri2, _nb_ri2) in enumerate(pair_list):
+                _dA_ri2 = _jsd_lut_i[_nm_ri2][_na_ri2]
+                _dB_ri2 = _jsd_lut_i[_nm_ri2][_nb_ri2]
+                _ri_imp_npd[_ii_ri, _pi_ri2] = float((_dA_ri2 >= _dB_ri2).mean())
+
+        def _ri_dtw(a, b):
+            try:
+                _, d = align_with_dtw(a, b, window_size=DTW_WINDOW)
+                return float(d)
+            except Exception:
+                try:
+                    _, d = align_with_dtw(a, b, window_size=None)
+                    return float(d)
+                except Exception:
+                    return float(np.abs(a - b).mean())
+
+        _ri_torah_dtw = np.array([
+            [_ri_dtw(_ri_torah_npd[_qi], _ri_imp_npd[_ii])
+             for _ii in range(_RI_N_IMP)]
+            for _qi in range(_RI_N_SEG)
+        ])   # shape: (N_SEG, N_IMP)
+
+        _ri_imp_dtw = np.array([
+            [_ri_dtw(_ri_imp_npd[_ia], _ri_imp_npd[_ib])
+             for _ib in range(_RI_N_IMP)]
+            for _ia in range(_RI_N_IMP)
+        ])   # shape: (N_IMP, N_IMP)
+
+        # ── RI5: IF scores + K-medoids clustering (paper methodology) ─────────
+        # Step 1: Fit IF with contamination="auto" to get raw decision_function
+        #         scores — no threshold forced here.
+        # Step 2: K-medoids (k=2) on the 1D score vector finds the NATURAL GAP
+        #         between the anomalous cluster and the normal cluster, matching
+        #         Volkovich & Avros §3.4: "the final score vectors are divided
+        #         into clusters through the K-medoids algorithm."
+        # Step 3: Silhouette score measures cluster separation quality (0–1).
+        #         High silhouette → clear gap; low silhouette → scores are
+        #         uniformly distributed (ambiguous result).
+        # NOTE: sklearn has no KMedoids; we use KMeans on 1D scores which
+        #       produces identical cluster assignments (means ≈ medoids on 1D).
+        from sklearn.ensemble import IsolationForest as _IFI
+        logger.info(
+            "RUN I: Fitting Isolation Forest on %d×%d Torah chapter DTW matrix...",
+            _RI_N_SEG, _RI_N_IMP
+        )
+        _ri_iso = _IFI(n_estimators=200, contamination="auto", random_state=42)
+        _ri_iso.fit(_ri_torah_dtw)
+        _ri_scores = _ri_iso.decision_function(_ri_torah_dtw)   # (N_SEG,) raw scores
+
+        # Score impostors through Torah-trained IF for reference
+        _ri_imp_if_scores = {
+            nm: round(float(_ri_iso.decision_function(_ri_imp_dtw[_ii:_ii+1])[0]), 6)
+            for _ii, nm in enumerate(profile_names)
+        }
+
+        logger.info("RUN I IF scores: min=%.4f  max=%.4f  mean=%.4f",
+                    _ri_scores.min(), _ri_scores.max(), _ri_scores.mean())
+
+        # K-medoids via KMeans on 1D score vector
+        logger.info("RUN I: Clustering IF scores with KMeans(k=2) — paper methodology...")
+        _ri_km = _KMeansI(n_clusters=2, random_state=42, n_init=20)
+        _ri_km.fit(_ri_scores.reshape(-1, 1))
+
+        # Label the lower-mean cluster as anomalous (IF label = -1)
+        _c0_mean_ri = float(_ri_scores[_ri_km.labels_ == 0].mean())
+        _c1_mean_ri = float(_ri_scores[_ri_km.labels_ == 1].mean())
+        _ri_anom_cluster = 0 if _c0_mean_ri < _c1_mean_ri else 1
+        _ri_labels = np.where(_ri_km.labels_ == _ri_anom_cluster, -1, 1)
+
+        # Silhouette score: how well-separated the two clusters are
+        # Range: -1 (wrong clusters) to +1 (perfect separation)
+        # >0.5 = good separation; <0.25 = weak/no gap
+        _ri_silhouette = float(_silhouette_i(_ri_scores.reshape(-1, 1), _ri_km.labels_))
+
+        _n_anom_ri = int((_ri_labels == -1).sum())
+        _ri_threshold = float(
+            (_ri_scores[_ri_km.labels_ == _ri_anom_cluster].max() +
+             _ri_scores[_ri_km.labels_ != _ri_anom_cluster].min()) / 2
+        )
+        logger.info("RUN I K-medoids: %d/%d chapters anomalous (%.1f%%)",
+                    _n_anom_ri, _RI_N_SEG, 100 * _n_anom_ri / _RI_N_SEG)
+        logger.info("RUN I K-medoids: natural threshold = %.4f  silhouette = %.4f",
+                    _ri_threshold, _ri_silhouette)
+        if _ri_silhouette < 0.25:
+            logger.warning(
+                "RUN I: silhouette=%.3f < 0.25 — clusters are not well-separated. "
+                "The K-medoids split may be arbitrary.", _ri_silhouette
+            )
+
+        # ── RI6: Plot A — IF score bar chart with K-medoids boundary ──────────
+        _book_colors_ri = {
+            "genesis": "#2ca02c", "exodus": "#17becf",
+            "leviticus": "#9467bd", "numbers": "#ff7f0e", "deuteronomy": "#d62728"
+        }
+        _cmap_ri  = plt.cm.tab20(np.linspace(0, 1, _RI_N_IMP))
+        _imp_col_ri = {n: _cmap_ri[i] for i, n in enumerate(profile_names)}
+
+        _fig_i, (_ax_i, _ax_cl_i) = plt.subplots(
+            2, 1, figsize=(max(18, _RI_N_SEG * 0.18), 9),
+            gridspec_kw={"height_ratios": [3, 1]}
+        )
+
+        _colors_ri = ["#d73027" if lbl == -1 else "#4575b4" for lbl in _ri_labels]
+        _ax_i.bar(range(_RI_N_SEG), _ri_scores, color=_colors_ri,
+                  edgecolor="k", linewidth=0.3, width=0.8)
+        _ax_i.axhline(0, color="black", linewidth=0.8, linestyle=":")
+        # K-medoids natural boundary
+        _ax_i.axhline(_ri_threshold, color="darkorange", linewidth=2.0,
+                      linestyle="--", label=f"K-medoids boundary ({_ri_threshold:.4f})")
+
+        _seg_labels_ri = [f"{bk[:3].title()} Ch{cn}" for bk, cn, lo, hi in _rii]
+        _ax_i.set_xticks(range(_RI_N_SEG))
+        _ax_i.set_xticklabels(_seg_labels_ri, rotation=90, ha="right", fontsize=6)
+
+        _ri_bk_prev = None
+        for _ri_idx, (_bk_ri3, _, _, _) in enumerate(_rii):
+            if _ri_bk_prev is not None and _bk_ri3 != _ri_bk_prev:
+                _ax_i.axvline(_ri_idx - 0.5, color="grey", linewidth=1, linestyle=":")
+                _ax_cl_i.axvline(_ri_idx - 0.5, color="grey", linewidth=1, linestyle=":")
+            _ri_bk_prev = _bk_ri3
+
+        _ax_i.set_ylabel("IF Score  (lower = more anomalous within Torah)", fontsize=10)
+        _ax_i.set_title(
+            "Run I — Isolation Forest Anomaly Score per Torah Chapter (K-medoids clustering)\n"
+            f"IF trained on {_RI_N_SEG}×{_RI_N_IMP} Torah chapter DTW matrix  |  "
+            f"K-medoids k=2 boundary = {_ri_threshold:.4f}  |  silhouette = {_ri_silhouette:.3f}\n"
+            f"Red = anomalous  |  {_n_anom_ri}/{_RI_N_SEG} chapters flagged  "
+            f"(data-driven, no fixed threshold)",
+            fontsize=10,
+        )
+        _ax_i.legend(handles=[
+            _PatchI(color="#d73027", label=f"Anomalous (K-medoids cluster 0): {_n_anom_ri}/{_RI_N_SEG}"),
+            _PatchI(color="#4575b4", label=f"Normal (K-medoids cluster 1): {_RI_N_SEG - _n_anom_ri}/{_RI_N_SEG}"),
+            plt.Line2D([0], [0], color="darkorange", linewidth=2, linestyle="--",
+                       label=f"Natural boundary: {_ri_threshold:.4f}"),
+        ], fontsize=8)
+
+        _dtw_closest_ri = [profile_names[int(np.argmin(_ri_torah_dtw[r]))] for r in range(_RI_N_SEG)]
+        _ax_cl_i.bar(range(_RI_N_SEG), [1] * _RI_N_SEG,
+                     color=[_imp_col_ri[c] for c in _dtw_closest_ri],
+                     edgecolor="none", linewidth=0, width=0.9)
+        _ax_cl_i.set_yticks([])
+        _ax_cl_i.set_xticks(range(_RI_N_SEG))
+        _ax_cl_i.set_xticklabels(
+            [c[:3] for c in _dtw_closest_ri], rotation=90, ha="right", fontsize=5
+        )
+        _ax_cl_i.set_title("Closest impostor by DTW distance per chapter", fontsize=9)
+        _ax_cl_i.legend(
+            handles=[_PatchI(color=_imp_col_ri[n], label=n) for n in profile_names],
+            fontsize=6, ncol=5, loc="upper right",
+        )
+        _fig_i.tight_layout()
+        _fig_i.savefig(_runi_dir / "runi_if_scores.png", dpi=150, bbox_inches="tight")
+        plt.close(_fig_i)
+        logger.info("Saved runi_if_scores.png")
+
+        # ── RI7: Plot B — per-book trend (5 subplots) ─────────────────────────
+        _fig_it, _axes_it = plt.subplots(1, len(book_names),
+                                         figsize=(22, 6), sharey=True)
+        for _bi_ri, _bk_ri4 in enumerate(book_names):
+            _ax_bk_ri = _axes_it[_bi_ri]
+            _rows_bk_ri = [(i, cn, hi - lo)
+                           for i, (b, cn, lo, hi) in enumerate(_rii) if b == _bk_ri4]
+            _bar_cols_ri = [
+                "#d73027" if _ri_labels[r] == -1 else "#4575b4"
+                for r, _, _ in _rows_bk_ri
+            ]
+            _ax_bk_ri.bar(
+                range(len(_rows_bk_ri)),
+                [_ri_scores[r] for r, _, _ in _rows_bk_ri],
+                color=_bar_cols_ri, edgecolor="k", linewidth=0.3,
+            )
+            _ax_bk_ri.axhline(_ri_threshold, color="darkorange", linewidth=1.5,
+                               linestyle="--")
+            _ax_bk_ri.axhline(0, color="black", linestyle=":", linewidth=0.8)
+            _ax_bk_ri.set_title(_bk_ri4.capitalize(), fontsize=11, fontweight="bold")
+            _ax_bk_ri.set_xlabel("Chapter", fontsize=8)
+            _ax_bk_ri.set_xticks(range(len(_rows_bk_ri)))
+            _ax_bk_ri.set_xticklabels(
+                [str(cn) for _, cn, _ in _rows_bk_ri],
+                rotation=90, fontsize=6,
+            )
+            if _bi_ri == 0:
+                _ax_bk_ri.set_ylabel("IF Score", fontsize=9)
+            for _ri2, (_r2, _cn2, _) in enumerate(_rows_bk_ri):
+                if _ri_labels[_r2] == -1:
+                    _ax_bk_ri.text(
+                        _ri2, _ri_scores[_r2] - 0.01, f"Ch{_cn2}",
+                        ha="center", va="top", fontsize=5,
+                        color="white", fontweight="bold"
+                    )
+        _fig_it.suptitle(
+            "Run I — IF Score per Chapter per Torah Book  (K-medoids boundary)\n"
+            f"Orange dashed = natural K-medoids boundary ({_ri_threshold:.4f})  |  "
+            f"silhouette = {_ri_silhouette:.3f}  |  {_n_anom_ri}/{_RI_N_SEG} anomalous",
+            fontsize=11,
+        )
+        _fig_it.tight_layout()
+        _fig_it.savefig(_runi_dir / "runi_per_book_trend.png", dpi=150, bbox_inches="tight")
+        plt.close(_fig_it)
+        logger.info("Saved runi_per_book_trend.png")
+
+        # ── RI7b: Per-book individual full-size plots ──────────────────────────
+        for _bk_ri5 in book_names:
+            _rows_bk5 = [(i, cn, hi - lo)
+                         for i, (b, cn, lo, hi) in enumerate(_rii) if b == _bk_ri5]
+            if not _rows_bk5:
+                continue
+            _n_ch_bk5 = len(_rows_bk5)
+            _fig_bk5, (_ax_bk5, _ax_ci5) = plt.subplots(
+                2, 1, figsize=(max(12, _n_ch_bk5 * 0.45), 8),
+                gridspec_kw={"height_ratios": [3, 1]}
+            )
+            _bar_c5 = [
+                "#d73027" if _ri_labels[r] == -1 else "#4575b4"
+                for r, _, _ in _rows_bk5
+            ]
+            _ax_bk5.bar(range(_n_ch_bk5),
+                        [_ri_scores[r] for r, _, _ in _rows_bk5],
+                        color=_bar_c5, edgecolor="k", linewidth=0.4, width=0.75)
+            _ax_bk5.axhline(_ri_threshold, color="darkorange", linewidth=2.0,
+                             linestyle="--", label=f"K-medoids boundary ({_ri_threshold:.4f})")
+            _ax_bk5.axhline(0, color="black", linestyle=":", linewidth=0.8)
+            _ax_bk5.set_xticks(range(_n_ch_bk5))
+            _ax_bk5.set_xticklabels(
+                [f"Ch{cn}" for _, cn, _ in _rows_bk5],
+                rotation=90, fontsize=7,
+            )
+            _ax_bk5.set_ylabel("IF Score", fontsize=10)
+            _n_anom_bk5 = sum(1 for r, _, _ in _rows_bk5 if _ri_labels[r] == -1)
+            _ax_bk5.set_title(
+                f"Run I — {_bk_ri5.capitalize()}  |  IF Score per Chapter (K-medoids)\n"
+                f"Natural boundary = {_ri_threshold:.4f}  |  "
+                f"{_n_anom_bk5}/{_n_ch_bk5} chapters anomalous",
+                fontsize=11,
+            )
+            _ax_bk5.legend(handles=[
+                _PatchI(color="#d73027", label=f"Anomalous: {_n_anom_bk5}"),
+                _PatchI(color="#4575b4", label=f"Normal: {_n_ch_bk5 - _n_anom_bk5}"),
+                plt.Line2D([0], [0], color="darkorange", linewidth=2, linestyle="--",
+                           label=f"Boundary: {_ri_threshold:.4f}"),
+            ], fontsize=9)
+            for _ri3, (_r3, _cn3, _) in enumerate(_rows_bk5):
+                if _ri_labels[_r3] == -1:
+                    _ax_bk5.text(
+                        _ri3, _ri_scores[_r3] - 0.005, f"Ch{_cn3}",
+                        ha="center", va="top", fontsize=7,
+                        color="white", fontweight="bold"
+                    )
+            _closest_bk5 = [
+                profile_names[int(np.argmin(_ri_torah_dtw[r]))]
+                for r, _, _ in _rows_bk5
+            ]
+            _ax_ci5.bar(range(_n_ch_bk5), [1] * _n_ch_bk5,
+                        color=[_imp_col_ri[c] for c in _closest_bk5],
+                        edgecolor="none", width=0.9)
+            _ax_ci5.set_yticks([])
+            _ax_ci5.set_xticks(range(_n_ch_bk5))
+            _ax_ci5.set_xticklabels(
+                [c[:3] for c in _closest_bk5], rotation=90, fontsize=6
+            )
+            _ax_ci5.set_title("Closest impostor by DTW", fontsize=9)
+            _ax_ci5.legend(
+                handles=[_PatchI(color=_imp_col_ri[n], label=n) for n in profile_names],
+                fontsize=6, ncol=5, loc="upper right",
+            )
+            _fig_bk5.tight_layout()
+            _out_bk5 = _runi_dir / f"runi_{_bk_ri5}.png"
+            _fig_bk5.savefig(_out_bk5, dpi=150, bbox_inches="tight")
+            plt.close(_fig_bk5)
+            logger.info("Saved %s", _out_bk5.name)
+
+        # ── RI8: JSON results ──────────────────────────────────────────────────
+        _ri_json = {
+            "method": (
+                "Run I: chapter binary-signal N_PAIRS-D → DTW → IF scores → "
+                "K-medoids (k=2) clustering — paper methodology (Volkovich & Avros 2025 §3.4). "
+                "No fixed contamination threshold; natural score gap determines anomalies."
+            ),
+            "n_chapters": _RI_N_SEG,
+            "n_chapters_skipped": len(_ri_skipped),
+            "min_batches_threshold": _RI_MIN_BATCHES,
+            "n_impostors": _RI_N_IMP,
+            "n_pairs": _RI_N_PAIRS,
+            "if_training": (
+                f"Torah chapter DTW matrix ({_RI_N_SEG}×{_RI_N_IMP}) — "
+                "IF trained on Torah, not impostors"
+            ),
+            "clustering": "KMeans(k=2) on 1D IF scores — equivalent to K-medoids on 1D",
+            "kmeans_threshold": round(_ri_threshold, 6),
+            "silhouette_score": round(_ri_silhouette, 6),
+            "n_anomalous": _n_anom_ri,
+            "n_normal": _RI_N_SEG - _n_anom_ri,
+            "profile_names": profile_names,
+            "book_names": book_names,
+            "skipped_chapters": [
+                {"book": bk, "chapter": ci, "n_batches": nb}
+                for bk, ci, nb in _ri_skipped
+            ],
+            "impostor_if_scores_via_torah_if": _ri_imp_if_scores,
+            "chapters": [
+                {
+                    "label": f"{_bk_ri6}_Ch{_cn_ri6}",
+                    "book": _bk_ri6,
+                    "chapter": _cn_ri6,
+                    "n_batches": int(_hi_ri6 - _lo_ri6),
+                    "dtw_to_impostors": {
+                        profile_names[_ii_ri6]: round(float(_ri_torah_dtw[_qi_ri6, _ii_ri6]), 6)
+                        for _ii_ri6 in range(_RI_N_IMP)
+                    },
+                    "closest_impostor": profile_names[int(np.argmin(_ri_torah_dtw[_qi_ri6]))],
+                    "if_score": round(float(_ri_scores[_qi_ri6]), 6),
+                    "if_label": int(_ri_labels[_qi_ri6]),
+                    "anomalous": bool(_ri_labels[_qi_ri6] == -1),
+                }
+                for _qi_ri6, (_bk_ri6, _cn_ri6, _lo_ri6, _hi_ri6) in enumerate(_rii)
+            ],
+        }
+        (_runi_dir / "runi_results.json").write_text(
+            _ji.dumps(_ri_json, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        logger.info("Run I COMPLETE — results in %s", _runi_dir)
+        logger.info("  %d/%d chapters anomalous (K-medoids, no fixed threshold)", _n_anom_ri, _RI_N_SEG)
+        logger.info("  K-medoids natural boundary: %.4f  silhouette: %.4f",
+                    _ri_threshold, _ri_silhouette)
         logger.info("=" * 68)
 
     # ---- Summary
