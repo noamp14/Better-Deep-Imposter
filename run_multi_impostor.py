@@ -7041,30 +7041,26 @@ def main():
         _RG_N_PAIRS = len(pair_list)
 
         # ── RG0: Ensure CLS vectors available ───────────────────────────────
+        from preprocessing import clean_hebrew as _clean_heb_rg0  # noqa
+        encoder.eval()
         if torah_cls_by_book is None:
             logger.info("RUN G: torah_cls_by_book missing — recomputing from encoder")
             torah_cls_by_book = {}
-            encoder.eval()
             with torch.no_grad():
                 for _bk_rg in book_names:
-                    from preprocessing import clean_hebrew as _clean_heb_rg0  # noqa
                     _txt_rg = _clean_heb_rg0(load_corpus(f"corpora/{_bk_rg}.txt"))
+                    _tids_rg = tokenizer(_txt_rg, add_special_tokens=False)["input_ids"]
+                    _batches_rg = chunk_tokens(_tids_rg, CHUNK_SIZE)
                     _cls_rg_list = []
-                    _toks_rg = tokenizer(
-                        list(chunk_tokens(
-                            tokenizer(_txt_rg, add_special_tokens=False)["input_ids"],
-                            CHUNK_SIZE,
-                        )),
-                        return_tensors="pt", padding=True, truncation=True,
-                        max_length=CHUNK_SIZE + 2,
-                    )
-                    _ids_rg  = _toks_rg["input_ids"].to(device)
-                    _msk_rg  = _toks_rg["attention_mask"].to(device)
-                    for _si in range(0, _ids_rg.shape[0], 64):
-                        _ei = min(_si + 64, _ids_rg.shape[0])
-                        _out_rg = encoder(_ids_rg[_si:_ei], _msk_rg[_si:_ei])
-                        _cls_rg_list.append(_out_rg[:, 0, :].cpu())
-                    torah_cls_by_book[_bk_rg] = torch.cat(_cls_rg_list)
+                    for _ch_rg in _batches_rg:
+                        _pm_rg = pad_and_mask(_ch_rg, CHUNK_SIZE, pad_id=pad_id)
+                        _out_rg = encoder(
+                            _pm_rg["input_ids"].unsqueeze(0).to(device),
+                            _pm_rg["attention_mask"].unsqueeze(0).to(device),
+                        )
+                        _cls_rg_list.append(_out_rg.detach().cpu().squeeze(0))
+                    torah_cls_by_book[_bk_rg] = torch.stack(_cls_rg_list)
+                    logger.info("  %-12s -> %d CLS vectors", _bk_rg, len(_cls_rg_list))
 
         # ── RG1: Project all CLS vectors through all heads — keep ON GPU ────
         logger.info("RUN G: Projecting CLS vectors through all %d heads (GPU)...", _RG_N_IMP)
@@ -7467,31 +7463,26 @@ def main():
         _RH_N_PAIRS = len(pair_list)
 
         # ── RH0: Ensure CLS vectors available (same as RG0) ─────────────────
+        from preprocessing import clean_hebrew as _clean_heb_rh0  # noqa
+        encoder.eval()
         if torah_cls_by_book is None:
             logger.info("RUN H: torah_cls_by_book missing — recomputing from encoder")
             torah_cls_by_book = {}
-            encoder.eval()
             with torch.no_grad():
                 for _bk_rh in book_names:
-                    from preprocessing import clean_hebrew as _clean_heb_rh0  # noqa
                     _txt_rh = _clean_heb_rh0(load_corpus(f"corpora/{_bk_rh}.txt"))
+                    _tids_rh = tokenizer(_txt_rh, add_special_tokens=False)["input_ids"]
+                    _batches_rh = chunk_tokens(_tids_rh, CHUNK_SIZE)
                     _cls_rh_list = []
-                    _toks_rh = tokenizer(
-                        list(chunk_tokens(
-                            tokenizer(_txt_rh, add_special_tokens=False)["input_ids"],
-                            CHUNK_SIZE,
-                        )),
-                        return_tensors="pt", padding=True, truncation=True,
-                        max_length=CHUNK_SIZE + 2,
-                    )
-                    for _si in range(0, _toks_rh["input_ids"].shape[0], 32):
-                        _se = min(_si + 32, _toks_rh["input_ids"].shape[0])
-                        _out = encoder(
-                            input_ids=_toks_rh["input_ids"][_si:_se].to(device),
-                            attention_mask=_toks_rh["attention_mask"][_si:_se].to(device),
+                    for _ch_rh in _batches_rh:
+                        _pm_rh = pad_and_mask(_ch_rh, CHUNK_SIZE, pad_id=pad_id)
+                        _out_rh = encoder(
+                            _pm_rh["input_ids"].unsqueeze(0).to(device),
+                            _pm_rh["attention_mask"].unsqueeze(0).to(device),
                         )
-                        _cls_rh_list.append(_out.detach().cpu())
-                    torah_cls_by_book[_bk_rh] = torch.cat(_cls_rh_list)
+                        _cls_rh_list.append(_out_rh.detach().cpu().squeeze(0))
+                    torah_cls_by_book[_bk_rh] = torch.stack(_cls_rh_list)
+                    logger.info("  %-12s -> %d CLS vectors", _bk_rh, len(_cls_rh_list))
 
         # ── RH1: Build JSD lookup table (reuse Run G approach) ───────────────
         logger.info("RUN H: Projecting CLS vectors through all %d heads (GPU)...", _RH_N_IMP)
@@ -7917,31 +7908,42 @@ def main():
         _RI_N_PAIRS = len(pair_list)
 
         # ── RI0: Ensure CLS vectors available ────────────────────────────────
+        from preprocessing import clean_hebrew as _clean_heb_ri0  # noqa
+        encoder.eval()
+        if impostor_cls_train is None:
+            logger.info("RUN I: impostor_cls_train missing — recomputing from encoder")
+            impostor_cls_train = {}
+            with torch.no_grad():
+                for _nm_ri0 in profile_names:
+                    _txt_ri0 = _clean_heb_ri0(load_corpus(f"corpora/{_nm_ri0}.txt"))
+                    _tids_ri0 = tokenizer(_txt_ri0, add_special_tokens=False)["input_ids"]
+                    _batches_ri0 = chunk_tokens(_tids_ri0, CHUNK_SIZE)
+                    _cls_ri0 = []
+                    for _ch_ri0 in _batches_ri0:
+                        _pm_ri0 = pad_and_mask(_ch_ri0, CHUNK_SIZE, pad_id=pad_id)
+                        _ids_ri0  = _pm_ri0["input_ids"].unsqueeze(0).to(device)
+                        _msk_ri0  = _pm_ri0["attention_mask"].unsqueeze(0).to(device)
+                        _out_ri0  = encoder(_ids_ri0, _msk_ri0)
+                        _cls_ri0.append(_out_ri0.detach().cpu().squeeze(0))
+                    impostor_cls_train[_nm_ri0] = torch.stack(_cls_ri0)
+                    logger.info("  %-15s -> %d CLS vectors", _nm_ri0, len(_cls_ri0))
         if torah_cls_by_book is None:
             logger.info("RUN I: torah_cls_by_book missing — recomputing from encoder")
             torah_cls_by_book = {}
-            encoder.eval()
             with torch.no_grad():
                 for _bk_ri in book_names:
-                    from preprocessing import clean_hebrew as _clean_heb_ri0  # noqa
                     _txt_ri = _clean_heb_ri0(load_corpus(f"corpora/{_bk_ri}.txt"))
+                    _tids_ri = tokenizer(_txt_ri, add_special_tokens=False)["input_ids"]
+                    _batches_ri = chunk_tokens(_tids_ri, CHUNK_SIZE)
                     _cls_ri_list = []
-                    _toks_ri = tokenizer(
-                        list(chunk_tokens(
-                            tokenizer(_txt_ri, add_special_tokens=False)["input_ids"],
-                            CHUNK_SIZE,
-                        )),
-                        return_tensors="pt", padding=True, truncation=True,
-                        max_length=CHUNK_SIZE + 2,
-                    )
-                    for _si in range(0, _toks_ri["input_ids"].shape[0], 32):
-                        _se = min(_si + 32, _toks_ri["input_ids"].shape[0])
-                        _out = encoder(
-                            input_ids=_toks_ri["input_ids"][_si:_se].to(device),
-                            attention_mask=_toks_ri["attention_mask"][_si:_se].to(device),
-                        )
-                        _cls_ri_list.append(_out.detach().cpu())
-                    torah_cls_by_book[_bk_ri] = torch.cat(_cls_ri_list)
+                    for _ch_ri in _batches_ri:
+                        _pm_ri = pad_and_mask(_ch_ri, CHUNK_SIZE, pad_id=pad_id)
+                        _ids_ri  = _pm_ri["input_ids"].unsqueeze(0).to(device)
+                        _msk_ri  = _pm_ri["attention_mask"].unsqueeze(0).to(device)
+                        _out_ri  = encoder(_ids_ri, _msk_ri)
+                        _cls_ri_list.append(_out_ri.detach().cpu().squeeze(0))
+                    torah_cls_by_book[_bk_ri] = torch.stack(_cls_ri_list)
+                    logger.info("  %-12s -> %d CLS vectors", _bk_ri, len(_cls_ri_list))
 
         # ── RI1: Build JSD lookup table (reuse Run H projections if available) ─
         # Re-project if not already built (Run I may run standalone without Run H)
