@@ -39,7 +39,7 @@ class TestChunkPairDataset(unittest.TestCase):
         """Same number of labels 0 and 1 per author by construction."""
         chunks = {"a": _fake_chunks(20), "b": _fake_chunks(20)}
         ds = ChunkPairDataset(chunks, pairs_per_author=15, chunk_size=10)
-        labels = [float(ds.samples[i][2]) for i in range(len(ds))]
+        labels = [float(ds.samples[i][4]) for i in range(len(ds))]
         self.assertEqual(labels.count(1.0), 30)  # 2 authors * 15 positives
         self.assertEqual(labels.count(0.0), 30)
 
