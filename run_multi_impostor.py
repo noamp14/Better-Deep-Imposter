@@ -2418,6 +2418,14 @@ def main():
         ),
     )
     ap.add_argument(
+        "--train-only", action="store_true",
+        help=(
+            "Train BEREL + build profiles, save checkpoint, then stop. "
+            "Skips Step 11 (pair tournament) and all downstream analyses. "
+            "Use before --run-final to avoid the ~25 min tournament detour."
+        ),
+    )
+    ap.add_argument(
         "--mean-chunk-jsd", action="store_true",
         help=(
             "Run E — Mean-Chunk JSD tournament. "
@@ -3605,6 +3613,32 @@ def main():
             logger=logger,
             noise_levels=noise_levels,
         )
+
+        # ── Early checkpoint for --train-only / --run-final ──────────────────
+        if getattr(args, "train_only", False) or getattr(args, "run_final", False):
+            import pickle as _pickle_early
+            _early_ckpt_path = results / "run_wholebook_checkpoint.pkl"
+            _early_ckpt = {
+                "model_name":    MODEL_NAME,
+                "encoder_state": encoder.state_dict(),
+                "head_bank_state": head_bank.state_dict(),
+                "profiles":      profiles,
+                "pair_list":     pair_list,
+                "profile_names": profile_names,
+                "book_names":    book_names,
+                "impostor_pair_signals": {},
+                "iso_dtw":       {},
+                "imp_dtw_if_scores": [],
+            }
+            with open(_early_ckpt_path, "wb") as _f_early:
+                _pickle_early.dump(_early_ckpt, _f_early)
+            logger.info(
+                "Early checkpoint saved -> %s  (%.1f MB)",
+                _early_ckpt_path, _early_ckpt_path.stat().st_size / 1e6,
+            )
+            if getattr(args, "train_only", False):
+                logger.info("--train-only: stopping here. Run --run-final to continue.")
+                return
 
         # ---- Step 11: Pair Tournament vote aggregation
         logger.info("=" * 68)
