@@ -1,0 +1,344 @@
+\documentclass[final]{beamer}
+\usepackage[size=a0, orientation=landscape, scale=1.25]{beamerposter}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{tikz}
+\usepackage{xcolor}
+\usetikzlibrary{shapes.geometric, arrows, positioning}
+
+% ── Image paths ───────────────────────────────────────────────────────────────
+\graphicspath{{results/run_i/}{results/run_i/pairs/}{./}}
+
+% ── Colours ───────────────────────────────────────────────────────────────────
+\definecolor{braude}{RGB}{0, 56, 120}
+\definecolor{braudelight}{RGB}{220,230,245}
+\definecolor{accent}{RGB}{200, 30, 30}
+\definecolor{blockbg}{RGB}{245,248,252}
+\definecolor{bookJ}{RGB}{210,100,30}
+\definecolor{bookE}{RGB}{60,140,60}
+\definecolor{bookD}{RGB}{150,30,150}
+\definecolor{bookP}{RGB}{30,80,180}
+
+% ── Beamer theme ──────────────────────────────────────────────────────────────
+\usetheme{default}
+\setbeamercolor{headline}{fg=white, bg=braude}
+\setbeamercolor{footline}{fg=white, bg=braude}
+\setbeamercolor{block title}{fg=white, bg=braude}
+\setbeamercolor{block body}{fg=black, bg=blockbg}
+\setbeamercolor{block title alerted}{fg=white, bg=accent}
+\setbeamercolor{block body alerted}{fg=black, bg=blockbg}
+\setbeamerfont{block title}{size=\large, series=\bfseries}
+\setbeamerfont{block body}{size=\normalsize}
+\setbeamertemplate{navigation symbols}{}
+
+% ── Headline ──────────────────────────────────────────────────────────────────
+\setbeamertemplate{headline}{
+  \begin{beamercolorbox}[wd=\paperwidth]{headline}
+    \vskip1.0cm
+    \begin{columns}[T]
+      \begin{column}{0.10\paperwidth}
+        \centering\includegraphics[height=4cm]{BRAUDE_LOGO_2.jpg}
+      \end{column}
+      \begin{column}{0.80\paperwidth}
+        \centering
+        {\Huge\bfseries Deep Impostor Approach for the Old Testament\par}
+        \vskip0.3cm
+        {\large Computational Authorship Analysis of the Torah Using Gaussian Embeddings \& Contrastive Learning\par}
+        \vskip0.25cm
+        {\normalsize\textbf{Noam Anteby \ \& \ Jacob Shulman} \quad|\quad
+          Advisors: \textbf{Prof.\ Zeev Volkovich, Dr.\ Renata Avros}\par}
+        {\normalsize Braude College of Engineering — Software Engineering Department\par}
+      \end{column}
+      \begin{column}{0.10\paperwidth}
+        \centering\includegraphics[height=4cm]{BRAUDE_LOGO_2.jpg}
+      \end{column}
+    \end{columns}
+    \vskip0.7cm
+    \textcolor{white}{\rule{\paperwidth}{3pt}}
+    \vskip0.1cm
+  \end{beamercolorbox}
+}
+
+% ── Footline ──────────────────────────────────────────────────────────────────
+\setbeamertemplate{footline}{
+  \textcolor{braude}{\rule{\paperwidth}{3pt}}
+  \begin{beamercolorbox}[wd=\paperwidth, ht=1.4cm, dp=0.4cm]{footline}
+    \hskip1.5cm
+    {\small\textbf{GitHub:} github.com/noamp14/Better-Deep-Imposter}
+    \hfill
+    {\small Braude College of Engineering · Final Project Phase 2 (61998) · CODE: 26-1-R-8}
+    \hskip1.5cm
+  \end{beamercolorbox}
+}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\begin{document}
+\begin{frame}[t]{}
+\vskip0.4cm
+
+\begin{columns}[T]
+
+%% ════════ COLUMN 1  — Background & Method ════════════════════════════════════
+\begin{column}{0.235\paperwidth}
+
+  \begin{alertblock}{Research Question}
+    \textbf{Can a deep learning model detect authorial boundaries
+    inside the Torah without any labelled training data?}\\[0.3em]
+    \small
+    The \textit{Documentary Hypothesis} proposes the Torah was
+    composed by four distinct sources (J, E, D, P). We test this
+    computationally using the \textit{Deep Impostor} framework.
+  \end{alertblock}
+
+  \vskip0.35cm
+
+  \begin{block}{Background — Documentary Hypothesis}
+    \small
+    \begin{tabular}{@{}cl@{}}
+      \textcolor{bookJ}{\textbf{J}} & Jahwist — narrative, personal God \\[2pt]
+      \textcolor{bookE}{\textbf{E}} & Elohist — northern tradition \\[2pt]
+      \textcolor{bookD}{\textbf{D}} & Deuteronomist — prophetic-homiletic \\[2pt]
+      \textcolor{bookP}{\textbf{P}} & Priestly — legal, formulaic \\
+    \end{tabular}\\[0.35em]
+    Prior work (Radday \& Shore 1985; Koppel 2011) used statistical
+    linguistics. We use Transformer probabilistic embeddings +
+    unsupervised anomaly detection — \textbf{no labels required}.
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{block}{Method Pipeline}
+    \small
+    \textbf{1 — Embed:} each 50-token batch →
+    $P(t)=\mathcal{N}(\boldsymbol{\mu},\boldsymbol{\Sigma})$
+    via \textbf{BEREL} + \texttt{BookHeadBank} (one $(\mu,\sigma^2)$
+    head per impostor; 100\% classification accuracy).
+
+    \vskip0.3em
+    \textbf{2 — Tournament:} all $C(15,2)=105$ impostor pairs;
+    binary label per batch (0 = closer to A, 1 = closer to B).
+    Chapter's 105-D vector = stylistic fingerprint.
+
+    \vskip0.3em
+    \textbf{3 — DTW:} align each fingerprint against 15 impostor
+    profiles → 15-D distance vector per chapter.
+
+    \vskip0.3em
+    \textbf{4 — IF + K-Medoids:} Isolation Forest scores chapters;
+    1D K-Medoids finds natural anomaly boundary
+    (silhouette validates cluster quality).
+
+    \vskip0.4em
+    \centering
+    \resizebox{0.65\linewidth}{!}{%
+    \begin{tikzpicture}[
+      node distance=0.75cm,
+      box/.style={rectangle, draw, rounded corners, fill=braudelight,
+                  text width=2.7cm, text centered, minimum height=0.75cm,
+                  font=\small},
+      arrow/.style={thick,->,>=stealth,color=braude}]
+      \node (a) [box] {Torah + 15 Impostors};
+      \node (b) [box, below=of a] {BEREL Encoder};
+      \node (c) [box, below=of b] {BookHeadBank};
+      \node (d) [box, below=of c] {105 JSD Matchups};
+      \node (e) [box, below=of d] {DTW Alignment};
+      \node (f) [box, below=of e, fill=green!15] {Isolation Forest};
+      \node (g) [box, below=of f, fill=red!15] {K-Medoids Boundary};
+      \draw[arrow](a)--(b);\draw[arrow](b)--(c);
+      \draw[arrow](c)--(d);\draw[arrow](d)--(e);
+      \draw[arrow](e)--(f);\draw[arrow](f)--(g);
+    \end{tikzpicture}}
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{block}{Impostor Corpus — 15 Biblical Hebrew Texts}
+    \small\centering
+    \begin{tikzpicture}[every node/.style={
+        draw=braude, rounded corners, fill=braudelight,
+        font=\small, text centered, minimum height=0.6cm,
+        inner sep=3pt}]
+      \foreach \name/\col/\row in {
+        Jeremiah/0/0, Ezekiel/1/0, Amos/2/0, Psalms/3/0,
+        Proverbs/0/1, Job/1/1, Samuel/2/1, Kings/3/1,
+        Chronicles/0/2, Ben Sira/1/2, Esther/2/2, Lamentations/3/2,
+        {Song of Songs}/0/3, Ecclesiastes/1/3, {Ezra-Nehemiah}/2/3}{
+        \node[text width=2.5cm] at (\col*2.65cm, -\row*0.85cm) {\name};
+      }
+    \end{tikzpicture}
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{block}{Selected References}
+    \footnotesize
+    \textbf{[1]} Volkovich et al.\ (2025). \textit{Deep Impostors.} DSH.\\
+    \textbf{[2]} Shmidman et al.\ (2022). \textit{BEREL.} arXiv:2208.01977.\\
+    \textbf{[3]} Liu et al.\ (2008). \textit{Isolation Forest.} ICDM.\\
+    \textbf{[4]} Berndt \& Clifford (1994). \textit{DTW.} AAAI KDD.\\
+    \textbf{[5]} Friedman (1987). \textit{Who Wrote the Bible?}
+  \end{block}
+
+\end{column}
+\hskip0.008\paperwidth
+
+%% ════════ COLUMN 2  — Training & Model Validation ════════════════════════════
+\begin{column}{0.235\paperwidth}
+
+  \begin{block}{Training — Loss Curve}
+    \includegraphics[width=\linewidth]{01_loss_curve.png}\\
+    \small Contrastive JSD loss converges smoothly across 10 epochs.
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{block}{Embedding Space — PCA \& t-SNE}
+    \begin{columns}[T]
+      \begin{column}{0.49\linewidth}
+        \includegraphics[width=\linewidth]{04_multi_pca.png}\\
+        \centering\small PCA
+      \end{column}
+      \begin{column}{0.49\linewidth}
+        \includegraphics[width=\linewidth]{04b_tsne.png}\\
+        \centering\small t-SNE
+      \end{column}
+    \end{columns}
+    \small\vskip0.2em
+    Impostor Gaussian profiles are well-separated in embedding space,
+    confirming that contrastive training induces meaningful stylistic
+    clusters.
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{block}{Impostor Classification — Confusion Matrix}
+    \includegraphics[width=\linewidth]{05_confusion_matrix.png}\\
+    \small Strong diagonal = 100\% held-out test accuracy.
+    Each impostor head learned a distinct stylistic signature.
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{block}{Representative Impostor Pairs}
+    \begin{columns}[T]
+      \begin{column}{0.49\linewidth}
+        \includegraphics[width=\linewidth]{pair_01_jeremiah_vs_ezekiel.png}\\
+        \centering\small Jeremiah vs Ezekiel\\(Deuteronomy signal)
+      \end{column}
+      \begin{column}{0.49\linewidth}
+        \includegraphics[width=\linewidth]{pair_43_samuel_vs_kings.png}\\
+        \centering\small Samuel vs Kings\\(Genesis signal)
+      \end{column}
+    \end{columns}
+    \small\vskip0.2em
+    Binary signal per Torah chunk: each pair reveals a distinct
+    stylistic preference across the five books.
+  \end{block}
+
+\end{column}
+\hskip0.008\paperwidth
+
+%% ════════ COLUMN 3  — Run I Core Results ═════════════════════════════════════
+\begin{column}{0.235\paperwidth}
+
+  \begin{alertblock}{Key Results — Run I (187 Chapters)}
+    \centering\normalsize
+    \begin{tabular}{lcc}
+      \toprule
+      \textbf{Book} & \textbf{Anomalous} & \textbf{Top Impostor} \\
+      \midrule
+      Genesis     & 15/50\ (30\%) & Kings \\
+      Exodus      & 10/40\ (25\%) & Kings \\
+      Leviticus   &  8/27\ (30\%) & Kings/Ezekiel \\
+      Numbers     &  7/36\ (19\%) & Kings \\
+      Deuteronomy & \textcolor{accent}{\textbf{21/34\ (62\%)}} & Ezekiel/Jeremiah \\
+      \midrule
+      \textbf{Total} & \textbf{61/187\ (33\%)} & — \\
+      \bottomrule
+    \end{tabular}
+    \vskip0.25em
+    \small Threshold: \textbf{0.0360} \quad Silhouette: \textbf{0.623}
+  \end{alertblock}
+
+  \vskip0.35cm
+
+  \begin{block}{Isolation Forest Scores — All 187 Chapters}
+    \includegraphics[width=\linewidth]{runi_if_scores.png}\\[-0.15em]
+    \small\textcolor{accent}{Red}=anomalous · Blue=in-dist ·
+    Orange line=K-Medoids boundary
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{block}{Per-Book Anomaly Trend}
+    \includegraphics[width=\linewidth]{runi_per_book_trend.png}\\[-0.15em]
+    \small Deuteronomy overwhelmingly anomalous; Numbers most stable.
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{block}{JSD Traces — Torah vs Each Impostor}
+    \includegraphics[width=\linewidth]{10_torah_jsd_traces.png}\\[-0.15em]
+    \small JSD distance of each Torah chunk to each impostor profile.
+    Lower = stylistically closer. Clear book-level variation.
+  \end{block}
+
+\end{column}
+\hskip0.008\paperwidth
+
+%% ════════ COLUMN 4  — Deep Dive & Conclusions ════════════════════════════════
+\begin{column}{0.235\paperwidth}
+
+  \begin{block}{DTW Vote Heatmap}
+    \includegraphics[width=\linewidth]{12b_dtw_vote_heatmap.png}\\[-0.15em]
+    \small Plurality-winner impostor per Torah chunk. Colour shifts mark
+    redactional seams between the JEDP sources.
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{block}{Closest Impostor per Chapter (Run I)}
+    \includegraphics[width=\linewidth]{runi_closest_impostor.png}\\[-0.15em]
+    \small Color = closest impostor · Red overlay = anomalous chapter.
+    Kings (blue) dominates Genesis–Numbers;
+    Ezekiel/Jeremiah dominate Deuteronomy.
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{block}{DTW Distance Heatmap (Chapters × Impostors)}
+    \includegraphics[width=\linewidth]{runi_dtw_heatmap.png}\\[-0.15em]
+    \small Darker = stylistically closer. Block structure aligns with
+    JEDP source boundaries.
+  \end{block}
+
+  \vskip0.35cm
+
+  \begin{alertblock}{Conclusions}
+    \small
+    \begin{itemize}
+      \setlength\itemsep{0.2em}
+      \item \textbf{Deuteronomy} 62\% anomalous, dominant affinity to
+            Jeremiah \& Ezekiel →
+            strong evidence for \textcolor{bookD}{\textbf{D source}}.
+      \item \textbf{Leviticus} secondary affinity to Ezekiel →
+            \textcolor{bookP}{\textbf{P source}} attribution confirmed.
+      \item \textbf{Numbers} only 19\% anomalous →
+            thorough \textit{redactional smoothing} by Priestly editors.
+      \item \textbf{Genesis \& Exodus} seams align with
+            \textcolor{bookJ}{\textbf{J}}/\textcolor{bookE}{\textbf{E}}
+            editorial boundaries (dialogue cycles, Covenant Code).
+      \item \textbf{K-Medoids} silhouette = 0.623 → data-driven
+            threshold, not arbitrary contamination.
+      \item \textit{Deep Impostor} provides quantitative evidence
+            consistent with the Documentary Hypothesis
+            \textbf{without any labelled data}.
+    \end{itemize}
+  \end{alertblock}
+
+\end{column}
+\end{columns}
+\end{frame}
+\end{document}

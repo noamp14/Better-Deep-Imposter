@@ -8313,6 +8313,116 @@ def main():
             plt.close(_fig_bk5)
             logger.info("Saved %s", _out_bk5.name)
 
+        # ── RI8a: DTW distance heatmap (chapters × impostors) ────────────────
+        _imp_labels_ri = [p.replace("_", " ").title() for p in profile_names]
+        _ch_labels_ri  = [f"{_bk_ri6}_Ch{_cn_ri6}"
+                          for _bk_ri6, _cn_ri6, _, _ in _rii]
+        _fig_dtw, _ax_dtw = plt.subplots(
+            figsize=(max(10, _RI_N_IMP * 0.9), max(12, _RI_N_SEG * 0.12))
+        )
+        _im_dtw = _ax_dtw.imshow(
+            _ri_torah_dtw, aspect="auto", cmap="YlOrRd_r", interpolation="nearest"
+        )
+        _fig_dtw.colorbar(_im_dtw, ax=_ax_dtw, label="DTW distance (lower = closer)")
+        _ax_dtw.set_xticks(range(_RI_N_IMP))
+        _ax_dtw.set_xticklabels(_imp_labels_ri, rotation=45, ha="right", fontsize=9)
+        _ax_dtw.set_yticks(range(0, _RI_N_SEG, max(1, _RI_N_SEG // 30)))
+        _ax_dtw.set_yticklabels(
+            [_ch_labels_ri[i] for i in range(0, _RI_N_SEG, max(1, _RI_N_SEG // 30))],
+            fontsize=7
+        )
+        _ax_dtw.set_title("Run I — DTW Distance: Torah Chapters × Impostors\n"
+                          "(darker = stylistically closer)", fontsize=12)
+        # book dividers
+        _prev_bk_dtw = None
+        for _qi_dtw, (_bk_dtw, _, _, _) in enumerate(_rii):
+            if _prev_bk_dtw is not None and _bk_dtw != _prev_bk_dtw:
+                _ax_dtw.axhline(_qi_dtw - 0.5, color="white", linewidth=2)
+            _prev_bk_dtw = _bk_dtw
+        _fig_dtw.tight_layout()
+        _fig_dtw.savefig(_runi_dir / "runi_dtw_heatmap.png", dpi=150, bbox_inches="tight")
+        plt.close(_fig_dtw)
+        logger.info("Saved runi_dtw_heatmap.png")
+
+        # ── RI8b: Closest-impostor attribution bar chart ──────────────────────
+        _ri_closest = [profile_names[int(np.argmin(_ri_torah_dtw[_qi]))]
+                       for _qi in range(_RI_N_SEG)]
+        _ri_anom_mask = (_ri_labels == -1)
+        _fig_attr, _ax_attr = plt.subplots(figsize=(14, 5))
+        _ri_imp_colors = plt.cm.tab20(np.linspace(0, 1, _RI_N_IMP))
+        _ri_imp_color_map = {nm: _ri_imp_colors[i] for i, nm in enumerate(profile_names)}
+        _bar_colors_ri = [_ri_imp_color_map[c] for c in _ri_closest]
+        _bars_ri = _ax_attr.bar(range(_RI_N_SEG), np.ones(_RI_N_SEG),
+                                color=_bar_colors_ri, edgecolor="none", width=1.0)
+        # anomaly markers
+        for _qi_a, _anom in enumerate(_ri_anom_mask):
+            if _anom:
+                _ax_attr.axvline(_qi_a, color="red", alpha=0.35, linewidth=0.8)
+        # book dividers + labels
+        _prev_bk_attr = None
+        _bk_start_attr = 0
+        for _qi_attr, (_bk_attr, _, _, _) in enumerate(_rii):
+            if _prev_bk_attr is not None and _bk_attr != _prev_bk_attr:
+                _ax_attr.axvline(_qi_attr - 0.5, color="black", linewidth=1.5)
+                _ax_attr.text((_bk_start_attr + _qi_attr) / 2, 1.02,
+                              _prev_bk_attr.capitalize(),
+                              ha="center", va="bottom", fontsize=9, fontweight="bold",
+                              transform=_ax_attr.get_xaxis_transform())
+                _bk_start_attr = _qi_attr
+            _prev_bk_attr = _bk_attr
+        _ax_attr.text((_bk_start_attr + _RI_N_SEG) / 2, 1.02,
+                      _prev_bk_attr.capitalize(),
+                      ha="center", va="bottom", fontsize=9, fontweight="bold",
+                      transform=_ax_attr.get_xaxis_transform())
+        # legend
+        from matplotlib.patches import Patch as _Patch
+        _legend_patches = [_Patch(color=_ri_imp_color_map[nm],
+                                  label=nm.replace("_", " ").title())
+                           for nm in profile_names]
+        _ax_attr.legend(handles=_legend_patches, loc="upper right",
+                        ncol=3, fontsize=7, framealpha=0.9)
+        _ax_attr.set_xlim(-0.5, _RI_N_SEG - 0.5)
+        _ax_attr.set_ylim(0, 1)
+        _ax_attr.set_yticks([])
+        _ax_attr.set_xlabel("Chapter (left→right: Genesis … Deuteronomy)", fontsize=10)
+        _ax_attr.set_title(
+            "Run I — Closest Impostor per Chapter  "
+            "(red overlay = anomalous by K-medoids)", fontsize=12
+        )
+        _fig_attr.tight_layout()
+        _fig_attr.savefig(_runi_dir / "runi_closest_impostor.png", dpi=150, bbox_inches="tight")
+        plt.close(_fig_attr)
+        logger.info("Saved runi_closest_impostor.png")
+
+        # ── RI8c: Binary signal heatmap (chapters × N_PAIRS) ─────────────────
+        _fig_bin, _ax_bin = plt.subplots(
+            figsize=(max(14, _RI_N_PAIRS * 0.13), max(10, _RI_N_SEG * 0.10))
+        )
+        _im_bin = _ax_bin.imshow(
+            _ri_torah_npd, aspect="auto", cmap="RdBu", vmin=0, vmax=1,
+            interpolation="nearest"
+        )
+        _fig_bin.colorbar(_im_bin, ax=_ax_bin,
+                          label="Binary signal avg (0=closer to A, 1=closer to B)")
+        _ax_bin.set_xlabel("Impostor pair index (0 … 104)", fontsize=10)
+        _ax_bin.set_yticks(range(0, _RI_N_SEG, max(1, _RI_N_SEG // 30)))
+        _ax_bin.set_yticklabels(
+            [_ch_labels_ri[i] for i in range(0, _RI_N_SEG, max(1, _RI_N_SEG // 30))],
+            fontsize=7
+        )
+        _ax_bin.set_title(
+            "Run I — Binary Signal Matrix: Torah Chapters × 105 Impostor Pairs", fontsize=12
+        )
+        _prev_bk_bin = None
+        for _qi_bin, (_bk_bin, _, _, _) in enumerate(_rii):
+            if _prev_bk_bin is not None and _bk_bin != _prev_bk_bin:
+                _ax_bin.axhline(_qi_bin - 0.5, color="white", linewidth=2)
+            _prev_bk_bin = _bk_bin
+        _fig_bin.tight_layout()
+        _fig_bin.savefig(_runi_dir / "runi_binary_heatmap.png", dpi=150, bbox_inches="tight")
+        plt.close(_fig_bin)
+        logger.info("Saved runi_binary_heatmap.png")
+
         # ── RI8: JSON results ──────────────────────────────────────────────────
         _ri_json = {
             "method": (
@@ -8366,6 +8476,48 @@ def main():
         logger.info("  %d/%d chapters anomalous (K-medoids, no fixed threshold)", _n_anom_ri, _RI_N_SEG)
         logger.info("  K-medoids natural boundary: %.4f  silhouette: %.4f",
                     _ri_threshold, _ri_silhouette)
+
+        # ── RI_COPY: Consolidate all poster-relevant graphs into run_i/ ────────
+        import shutil as _shutil
+        _multi_dir = Path("results/multi")
+        _pairs_dir = _multi_dir / "pairs"
+
+        # Graphs from results/multi/ to copy into results/run_i/
+        _runi_copy_multi = [
+            "01_loss_curve.png",
+            "04_multi_pca.png",
+            "04b_tsne.png",
+            "05_confusion_matrix.png",
+            "05b_confusion_matrix_raw.png",
+            "10_torah_jsd_traces.png",
+            "12b_dtw_vote_heatmap.png",
+            "12c_dtw_attribution_summary.png",
+            "13_torah_signal.png",
+            "14_isolation_forest.png",
+            "14b_dtw_if_book_summary.png",
+            "14c_chapter_scores_per_book.png",
+            "16_final_attribution.png",
+        ]
+        for _fn_cp in _runi_copy_multi:
+            _src_cp = _multi_dir / _fn_cp
+            if _src_cp.exists():
+                _shutil.copy2(_src_cp, _runi_dir / _fn_cp)
+                logger.info("  Copied %s → run_i/", _fn_cp)
+            else:
+                logger.warning("  Not found (skipped): %s", _fn_cp)
+
+        # Copy all pair plots from results/multi/pairs/ → results/run_i/pairs/
+        _runi_pairs_dir = _runi_dir / "pairs"
+        _runi_pairs_dir.mkdir(exist_ok=True)
+        if _pairs_dir.exists():
+            _pair_files = sorted(_pairs_dir.glob("*.png"))
+            for _pf in _pair_files:
+                _shutil.copy2(_pf, _runi_pairs_dir / _pf.name)
+            logger.info("  Copied %d pair plots → run_i/pairs/", len(_pair_files))
+        else:
+            logger.warning("  results/multi/pairs/ not found — skipping pair plots")
+
+        logger.info("  All graphs consolidated in %s", _runi_dir)
         logger.info("=" * 68)
 
     # ---- Summary
