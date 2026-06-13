@@ -3640,24 +3640,6 @@ def main():
                 logger.info("--train-only: stopping here. Run --run-final to continue.")
                 return
 
-        # ---- Step 11: Pair Tournament vote aggregation
-        logger.info("=" * 68)
-        logger.info("STEP 11 -- Pair Tournament vote aggregation across all %d pairs",
-                    len(pair_list))
-        logger.info("=" * 68)
-        _vote_matrix_step11 = run_pair_tournament(
-            encoder=encoder,
-            tokenizer=tokenizer,
-            device=device,
-            profiles=profiles,
-            book_names=book_names,
-            book_boundaries=book_boundaries,
-            results_dir=results,
-            logger=logger,
-            impostor_cls_train=impostor_cls_train,
-            torah_cls_by_book=torah_cls_by_book,
-        )
-
         # ════════════════════════════════════════════════════════════════════
         # STEP 12 — DTW-IF analysis (thesis §2.1.4–2.1.5 faithful pipeline)
         #
@@ -4313,21 +4295,6 @@ def main():
                        bbox_inches="tight")
         plt.close(_fig_v)
         logger.info("Saved final attribution summary → 16_final_attribution.png")
-
-        # ---- Step 17: Final Verdict Engine (Target Quartile Splitting)
-        logger.info("=" * 68)
-        logger.info("STEP 17 -- Final Verdict Engine (quartile-level analysis, 20 segments)")
-        logger.info("=" * 68)
-        generate_final_verdict(
-            vote_matrix=_vote_matrix_step11,
-            n_pairs=len(pair_list),
-            if_labels=if_labels,
-            book_names=book_names,
-            book_lengths=book_lengths,
-            profile_names=profile_names,
-            results_dir=results,
-            logger=logger,
-        )
 
         # ══════════════════════════════════════════════════════════════════
         # CHECKPOINT SAVE  (before CT5, so --ct5-only can reload state)
