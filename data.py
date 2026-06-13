@@ -9,6 +9,7 @@ Cairo Genizah gaps) are logged and skipped. Cleaning (strip Niqqud/Teamim
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 import time
@@ -40,7 +41,7 @@ def _flatten_nested(nested: Union[str, list]) -> str:
     and `<br>` are stripped per-leaf.
     """
     if isinstance(nested, str):
-        return re.sub(r"<[^>]+>", "", nested)
+        return html.unescape(re.sub(r"<[^>]+>", "", nested))
     if isinstance(nested, list):
         return " ".join(_flatten_nested(item) for item in nested)
     return ""

@@ -7,6 +7,7 @@ batches for the Deep Impostor pipeline.
 
 from __future__ import annotations
 
+import html
 import re
 from typing import List
 
@@ -23,7 +24,7 @@ def clean_hebrew(text: str) -> str:
     preserved. Trailing whitespace is stripped; internal whitespace is not
     collapsed here — let the caller decide whether to normalize further.
     """
-    return re.sub(HEBREW_DIACRITICS, "", text).strip()
+    return re.sub(HEBREW_DIACRITICS, "", html.unescape(text)).strip()
 
 
 def normalize_whitespace(text: str) -> str:
