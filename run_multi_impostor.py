@@ -2410,6 +2410,14 @@ def main():
         ),
     )
     ap.add_argument(
+        "--run-final", action="store_true",
+        help=(
+            "Final Run — Complete pipeline using Run I methodology. "
+            "Identical to --run-i but outputs to results/final/ instead of results/run_i/. "
+            "Use this flag for the definitive paper results."
+        ),
+    )
+    ap.add_argument(
         "--mean-chunk-jsd", action="store_true",
         help=(
             "Run E — Mean-Chunk JSD tournament. "
@@ -2599,7 +2607,7 @@ def main():
     # Auto-detect checkpoint for Run D / Run F if not explicitly provided
     _wants_ckpt = (args.nn_jsd or getattr(args, "run_f", False)
                    or getattr(args, "run_g", False) or getattr(args, "run_h", False)
-                   or getattr(args, "run_i", False)
+                   or getattr(args, "run_i", False) or getattr(args, "run_final", False)
                    or getattr(args, "mean_chunk_jsd", False))
     if _wants_ckpt and not args.gran_checkpoint:
         _auto_ckpt = Path("results/run_wholebook/run_wholebook_checkpoint.pkl")
@@ -2609,7 +2617,7 @@ def main():
 
     if (args.granularity or args.nn_jsd or getattr(args, "run_f", False)
             or getattr(args, "run_g", False) or getattr(args, "run_h", False)
-            or getattr(args, "run_i", False)
+            or getattr(args, "run_i", False) or getattr(args, "run_final", False)
             or getattr(args, "mean_chunk_jsd", False)) and args.gran_checkpoint:
         import pickle as _pickle_gran
         _gran_ckpt_path = Path(args.gran_checkpoint)
@@ -7890,7 +7898,7 @@ def main():
     # The algorithm finds the natural gap in scores; no threshold is imposed.
     # Silhouette score is reported to measure cluster separation quality.
     # ══════════════════════════════════════════════════════════════════════
-    if getattr(args, "run_i", False):
+    if getattr(args, "run_i", False) or getattr(args, "run_final", False):
         import json as _ji
         from matplotlib.patches import Patch as _PatchI
         from sklearn.cluster import KMeans as _KMeansI
@@ -7901,7 +7909,7 @@ def main():
         logger.info("Algorithm: chapter binary-signal → DTW → IF scores → K-medoids (k=2)")
         logger.info("=" * 68)
 
-        _runi_dir = Path("results/run_i")
+        _runi_dir = Path("results/final") if getattr(args, "run_final", False) else Path("results/run_i")
         _runi_dir.mkdir(parents=True, exist_ok=True)
 
         _RI_MIN_BATCHES = 3
