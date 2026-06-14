@@ -3328,9 +3328,10 @@ def main():
         # Pre-compute CLS vectors for Torah batches
         logger.info("Pre-computing CLS vectors for Torah batches...")
         torah_cls_by_book: Dict[str, torch.Tensor] = {}
+        from preprocessing import clean_hebrew as _clean_heb_s9
         with torch.no_grad():
             for book in book_names:
-                text = load_corpus(f"corpora/{book}.txt")
+                text = _clean_heb_s9(load_corpus(f"corpora/{book}.txt"))
                 tokens = tokenizer(text, add_special_tokens=False)["input_ids"]
                 batches = chunk_tokens(tokens, CHUNK_SIZE)
                 cls_list = []
@@ -6659,26 +6660,21 @@ def main():
         if torah_cls_by_book is None:
             logger.info("RUN F: torah_cls_by_book missing — recomputing from encoder")
             torah_cls_by_book = {}
+            from preprocessing import clean_hebrew as _clean_heb_rf0
             encoder.eval()
             with torch.no_grad():
                 for _bk_rf in book_names:
-                    _txt_rf = clean_hebrew(load_corpus(f"corpora/{_bk_rf}.txt"))
+                    _txt_rf = _clean_heb_rf0(load_corpus(f"corpora/{_bk_rf}.txt"))
+                    _tids_rf = tokenizer(_txt_rf, add_special_tokens=False)["input_ids"]
                     _cls_rf_list = []
-                    _toks_rf = tokenizer(
-                        list(chunk_tokens(
-                            tokenizer(_txt_rf, add_special_tokens=False)["input_ids"],
-                            CHUNK_SIZE,
-                        )),
-                        return_tensors="pt", padding=True, truncation=True,
-                        max_length=CHUNK_SIZE + 2,
-                    )
-                    _ids_rf  = _toks_rf["input_ids"].to(device)
-                    _msk_rf  = _toks_rf["attention_mask"].to(device)
-                    for _si in range(0, _ids_rf.shape[0], 64):
-                        _ei = min(_si + 64, _ids_rf.shape[0])
-                        _out_rf = encoder(_ids_rf[_si:_ei], _msk_rf[_si:_ei])
-                        _cls_rf_list.append(_out_rf[:, 0, :].cpu())
-                    torah_cls_by_book[_bk_rf] = torch.cat(_cls_rf_list)
+                    for _ch_rf in chunk_tokens(_tids_rf, CHUNK_SIZE):
+                        _pm_rf = pad_and_mask(_ch_rf, CHUNK_SIZE, pad_id=pad_id)
+                        _ids_rf = _pm_rf["input_ids"].unsqueeze(0).to(device)
+                        _msk_rf = _pm_rf["attention_mask"].unsqueeze(0).to(device)
+                        _out_rf = encoder(_ids_rf, _msk_rf)
+                        _cls_rf_list.append(_out_rf.detach().cpu().squeeze(0))
+                    torah_cls_by_book[_bk_rf] = torch.stack(_cls_rf_list)
+                    logger.info("  %-12s -> %d CLS vectors", _bk_rf, len(_cls_rf_list))
 
         # ── RF1: Project all CLS vectors through all heads — keep ON GPU ────
         # _rf_tmu_gpu[book][head] → (N_b, H) GPU tensor    (Torah)
