@@ -717,9 +717,9 @@ def diagnose_exodus_spike(
     ``song_of_sea_range``, and (if pandas is available) ``spike_df`` /
     ``low_df``.
     """
-    from preprocessing import chunk_tokens
+    from preprocessing import chunk_tokens, clean_hebrew as _clean_diag
 
-    text = load_corpus(f"corpora/{book_name}.txt")
+    text = _clean_diag(load_corpus(f"corpora/{book_name}.txt"))
     token_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
     batches = chunk_tokens(token_ids, chunk_size)
     n_batches = len(batches)
