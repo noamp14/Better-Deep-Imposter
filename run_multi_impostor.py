@@ -2608,6 +2608,11 @@ def main():
     # and produce an identical BEREL model. Run B can therefore reuse Run A's
     # checkpoint via --gran-checkpoint results/run_wholebook/run_wholebook_checkpoint.pkl
     # Run C (chapters, CHUNK_SIZE=20) requires its own training run.
+    # --run-final always retrains from scratch (no checkpoint loading)
+    if getattr(args, "run_final", False) and not args.granularity:
+        args.granularity = "wholebook"
+        logger.info("--run-final: forcing full retrain (granularity=wholebook)")
+
     _gran_ckpt_loaded = False
     overall_acc = 0.0          # default — overwritten by main pipeline if it runs
     impostor_cls_train = None  # overwritten by Step 7; recomputed in Run D if needed
@@ -2615,7 +2620,7 @@ def main():
     # Auto-detect checkpoint for Run D / Run F if not explicitly provided
     _wants_ckpt = (args.nn_jsd or getattr(args, "run_f", False)
                    or getattr(args, "run_g", False) or getattr(args, "run_h", False)
-                   or getattr(args, "run_i", False) or getattr(args, "run_final", False)
+                   or getattr(args, "run_i", False)
                    or getattr(args, "mean_chunk_jsd", False))
     if _wants_ckpt and not args.gran_checkpoint:
         _auto_ckpt = Path("results/run_wholebook/run_wholebook_checkpoint.pkl")
@@ -2625,7 +2630,7 @@ def main():
 
     if (args.granularity or args.nn_jsd or getattr(args, "run_f", False)
             or getattr(args, "run_g", False) or getattr(args, "run_h", False)
-            or getattr(args, "run_i", False) or getattr(args, "run_final", False)
+            or getattr(args, "run_i", False)
             or getattr(args, "mean_chunk_jsd", False)) and args.gran_checkpoint:
         import pickle as _pickle_gran
         _gran_ckpt_path = Path(args.gran_checkpoint)
@@ -3614,8 +3619,8 @@ def main():
             noise_levels=noise_levels,
         )
 
-        # ── Early checkpoint for --train-only / --run-final ──────────────────
-        if getattr(args, "train_only", False) or getattr(args, "run_final", False):
+        # ── Early checkpoint for --train-only ────────────────────────────────
+        if getattr(args, "train_only", False):
             import pickle as _pickle_early
             _early_ckpt_path = results / "run_wholebook_checkpoint.pkl"
             _early_ckpt = {
