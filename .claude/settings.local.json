@@ -13,7 +13,16 @@
       "Bash(python build_notebook.py)",
       "Bash(python -c \"import json; nb=json.load\\(open\\('phase_b_colab.ipynb'\\)\\); print\\('Valid JSON,', len\\(nb['cells']\\), 'cells'\\)\")",
       "Bash(rm build_notebook.py)",
-      "Bash(del build_notebook.py)"
+      "Bash(del build_notebook.py)",
+      "PowerShell(git clone https://github.com/Migratingcocofruit/CrosswordGenerator.git \"$env:TEMP\\\\CrosswordGenerator\" 2>&1)",
+      "Bash(ls -la \"C:\\\\Users\\\\JACOBS~1\\\\AppData\\\\Local\\\\Temp\\\\CrosswordGenerator\" 2>&1 | head -20)",
+      "WebFetch(domain:github.com)",
+      "Bash(python fetch_corpora.py)",
+      "Bash(git commit *)",
+      "Bash(python -m unittest tests.test_chunk_pair_dataset -v)",
+      "Bash(python fix_cell85.py)",
+      "Bash(del fix_cell85.py)",
+      "Bash(python -m unittest tests.test_core -v)"
     ]
   }
 }
