@@ -3,17 +3,16 @@
 **Jacob Shulman & Noam Anteby, Braude College**  
 Advisors: Prof. Zeev Volkovich, Dr. Renata Avros
 
-Applies the Deep Impostor method (Volkovich-Avros 2025) to Hebrew biblical authorship analysis.  
-The pipeline trains MsBERT (`dicta-il/MsBERT`) with contrastive learning using Gaussian embeddings
-and Jensen-Shannon Divergence, then compares the five Torah books against a set of impostor corpora
-to produce stylometric attribution signals.
+This project applies the "Deep Impostor" framework (Volkovich-Avros 2025) to conduct a computational analysis of the Torah's authorship.
+The pipeline utilizes the BEREL (Biblical Hebrew BERT) backbone  to extract hidden states, which are then mapped to Gaussian embeddings.
+The system employs contrastive learning with Jensen-Shannon Divergence (JSD) to compare the five books of the Torah against a set of 15 contemporaneous Biblical Hebrew impostor corpora to produce high-resolution stylometric attribution signals.
 
 ---
 
 ## Architecture
 
 ```
-MsBERT backbone  →  [CLS] hidden state (768-dim)
+BEREL backbone  →  [CLS] hidden state (768-dim)
                            ↓
                   BookHeadBank (one head pair per impostor book)
                   ┌─────────────────────────────────────────────┐
@@ -39,7 +38,7 @@ MsBERT backbone  →  [CLS] hidden state (768-dim)
 
 ## Impostor Corpora
 
-10 texts spanning ~180 BCE – ~250 CE across three genre clusters:
+15 texts spanning ~180 BCE – ~250 CE across three genre clusters:
 
 | Corpus | Era | Genre |
 |--------|-----|-------|
@@ -53,6 +52,11 @@ MsBERT backbone  →  [CLS] hidden state (768-dim)
 | Tosefta Berakhot | ~250 CE | Tannaitic supplement |
 | Tosefta Shabbat | ~250 CE | Tannaitic supplement |
 | Tosefta Bava Batra | ~250 CE | Tannaitic supplement |
+|Jeremiah |	~600 BCE	| Prophetic / Narrative
+|Ezekiel |	~570 BCE |	Prophetic / Visionary
+|Amos |	~750 BCE |	Prophetic
+|Psalms |	~500 BCE |	Poetic / Liturgical
+|Proverbs |	~400 BCE |	Wisdom
 
 All corpora are fetched from the [Sefaria API](https://www.sefaria.org/developers). The `config.py` file is the single source of truth — all corpus additions/changes go there only.
 
@@ -64,7 +68,7 @@ All corpora are fetched from the [Sefaria API](https://www.sefaria.org/developer
 pip install -r requirements.txt
 ```
 
-No HuggingFace token needed — `dicta-il/MsBERT` is a public model.
+No HuggingFace token needed — `BEREL` is a public model.
 
 ---
 
@@ -105,7 +109,7 @@ python -m unittest discover tests -v
 | Module | Role |
 |--------|------|
 | `config.py` | Single source of truth for all corpora. Add/replace impostors here only. |
-| `model.py` | `MsBERTEncoder` (shared backbone) + `BookHeadBank` (per-book μ/σ² heads). Also `GaussianMsBERT` for legacy/ablations. |
+| `model.py` | `BERELBackbone` (shared backbone) + `BookHeadBank` (per-book μ/σ² heads). Also `GaussianBEREL` for legacy/ablations. |
 | `distances.py` | `jsd_gaussian`: moment-matched JSD between diagonal Gaussians. `w2_gaussian_diag`: closed-form Wasserstein-2. |
 | `losses.py` | `JSDContrastiveLoss`: hinge loss. `ChunkPairDataset`: balanced same/diff-author pair sampler (equal pairs per author). |
 | `profiles.py` | `build_profile`: aggregates chunk embeddings via law of total variance → `AuthorProfile(μ, σ², chunk_mus, chunk_vars)`. |
